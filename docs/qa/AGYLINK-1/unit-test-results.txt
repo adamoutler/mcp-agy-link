@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0
+rootdir: /home/adamoutler/gemini-agy-link
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collected 15 items
+
+tests/unit/test_config_and_models.py ...........                         [ 73%]
+tests/unit/test_state_db.py ....                                         [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                                 Stmts   Miss Branch BrPart  Cover   Missing
+--------------------------------------------------------------------------------
+src/mcp_agy_link/__init__.py             2      0      0      0   100%
+src/mcp_agy_link/__main__.py             5      5      2      0     0%   3-10
+src/mcp_agy_link/cli.py                 21      0      4      0   100%
+src/mcp_agy_link/config.py              55      0      8      0   100%
+src/mcp_agy_link/models.py              52      0      4      0   100%
+src/mcp_agy_link/store/__init__.py       2      0      0      0   100%
+src/mcp_agy_link/store/state_db.py     114      0     12      1    99%   361->359
+--------------------------------------------------------------------------------
+TOTAL                                  251      5     30      1    97%
+Required test coverage of 95.0% reached. Total coverage: 97.15%
+============================== 15 passed in 0.13s ==============================
