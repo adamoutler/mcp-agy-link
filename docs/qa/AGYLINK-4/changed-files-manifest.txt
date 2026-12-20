@@ -1,0 +1,8 @@
+ea9cd838d0afa282cdcdd67a34de052c75814d2608db597239f200c1ddf5b54a  docs/qa/AGYLINK-4/api-specialist-review.md
+dc8af0b9426166fbdc06f8727dff7769b654f18c56ef61f528bccedcd72ea1bc  docs/qa/AGYLINK-4/build-check.txt
+852c8d99f050cbf503956b3b462231b15fc72b6d2c499a38ee4cf01b535ef8fc  docs/qa/AGYLINK-4/git-diff.patch
+6b8256fd7376c5afeb7c3b2005a14dd28bbbc93b761f3d6adc70afa7a6c7e28b  docs/qa/AGYLINK-4/message-to-reality-checker.md
+776a582d06bd15aa84e9af9e6c3f8ac5f8a7f38d330aa7ed4099fa5bf1eaa46a  docs/qa/AGYLINK-4/ui-specialist-review.md
+1563e76fd606a23b237f82029c3a42bf1031bfa56d63eaf0d5bd65fde465e816  docs/qa/AGYLINK-4/unit-test-results.txt
+c02588e043d0d1f62b1d4d2c23111647cf4046b89e276c2a7af593c93727e3ba  src/mcp_agy_link/agy/catalog.py
+7927562144e1e6702f2eb3d0f911b74fb0e8c1cd6122c9d8ffdd76a0fde292a1  tests/unit/test_catalog_and_resolver.py

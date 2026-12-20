@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/gemini-agy-link/.worktrees/agylink-4/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/gemini-agy-link/.worktrees/agylink-4
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 8 items
+
+tests/unit/test_catalog_and_resolver.py::test_discover_projects_extracts_flat_nested_active_and_skips_symlinks PASSED [ 12%]
+tests/unit/test_catalog_and_resolver.py::test_resolve_workspace_normalization_fuzzy_and_errors PASSED [ 25%]
+tests/unit/test_catalog_and_resolver.py::test_open_readonly_summary_db_enforces_pragmas_and_concurrent_wal PASSED [ 37%]
+tests/unit/test_catalog_and_resolver.py::test_list_conversations_dedup_filters_and_state_overlay PASSED [ 50%]
+tests/unit/test_catalog_and_resolver.py::test_resolve_conversation_precedence_ambiguity_and_mismatch PASSED [ 62%]
+tests/unit/test_catalog_and_resolver.py::test_discover_projects_edge_cases_and_fuzzy_ambiguity PASSED [ 75%]
+tests/unit/test_catalog_and_resolver.py::test_resolve_conversation_uuid_not_found_and_duplicate_title PASSED [ 87%]
+tests/unit/test_catalog_and_resolver.py::test_catalog_helper_branches_for_full_coverage PASSED [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                              Stmts   Miss Branch BrPart  Cover   Missing
+-----------------------------------------------------------------------------
+src/mcp_agy_link/agy/catalog.py     280      1    126      6    98%   157->148, 180, 292->296, 425->429, 427->429, 502->505
+-----------------------------------------------------------------------------
+TOTAL                               280      1    126      6    98%
+Required test coverage of 95.0% reached. Total coverage: 98.28%
+============================== 8 passed in 0.14s ===============================
