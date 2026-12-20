@@ -1,0 +1,12 @@
+{
+  "healthy": true,
+  "euid": 1000,
+  "uid_check_ok": true,
+  "uid_check_detail": "verified /home/adamoutler/.gemini/antigravity-cli/conversation_summaries.db",
+  "landlock_abi": 8,
+  "bwrap_ok": true,
+  "bwrap_detail": "bwrap userns available",
+  "acp_handshake_ok": true,
+  "acp_handshake_detail": "initialize + session/new ok (sessionId=c014f544-07d3-4a5c-a29e-a5ba937ed02d)",
+  "pre_tool_use_ok": true
+}

@@ -1,0 +1,44 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/gemini-agy-link/.worktrees/agylink-3/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/gemini-agy-link/.worktrees/agylink-3
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 20 items
+
+tests/unit/test_landlock_and_sandbox.py::test_handled_fs_mask_clamping PASSED [  5%]
+tests/unit/test_landlock_and_sandbox.py::test_probe_landlock_non_linux PASSED [ 10%]
+tests/unit/test_landlock_and_sandbox.py::test_apply_landlock_fails_closed_when_unsupported PASSED [ 15%]
+tests/unit/test_landlock_and_sandbox.py::test_probe_bwrap_variants PASSED [ 20%]
+tests/unit/test_landlock_and_sandbox.py::test_build_seatbelt_profile PASSED [ 25%]
+tests/unit/test_landlock_and_sandbox.py::test_build_default_sandbox_spec_excludes_secrets PASSED [ 30%]
+tests/unit/test_landlock_and_sandbox.py::test_apply_landlock_in_child_mocked PASSED [ 35%]
+tests/unit/test_landlock_and_sandbox.py::test_real_landlock_child_enforcement PASSED [ 40%]
+tests/unit/test_locks_and_uid_guard.py::test_verify_uid_and_db_inode_passes PASSED [ 45%]
+tests/unit/test_locks_and_uid_guard.py::test_verify_uid_and_db_inode_failures PASSED [ 50%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_acquire_contention_and_release PASSED [ 55%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[] PASSED [ 60%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[../escape] PASSED [ 65%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[a/b] PASSED [ 70%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[.hidden] PASSED [ 75%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[bad space] PASSED [ 80%]
+tests/unit/test_doctor_cli.py::test_doctor_cli_json_and_human PASSED     [ 85%]
+tests/unit/test_doctor_cli.py::test_doctor_missing_binary PASSED         [ 90%]
+tests/unit/test_doctor_cli.py::test_doctor_uid_mismatch PASSED           [ 95%]
+tests/unit/test_doctor_cli.py::test_doctor_error_branches PASSED         [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                               Stmts   Miss Branch BrPart  Cover   Missing
+------------------------------------------------------------------------------
+src/mcp_agy_link/agy/__init__.py       5      0      0      0   100%
+src/mcp_agy_link/agy/doctor.py        95      5     12      4    92%   61, 76, 90->98, 94, 129-130
+src/mcp_agy_link/agy/locks.py         62      2     18      3    94%   84, 92, 97->exit
+src/mcp_agy_link/agy/sandbox.py      143      3     42      1    98%   122-123, 238
+src/mcp_agy_link/cli.py               32      0      8      0   100%
+------------------------------------------------------------------------------
+TOTAL                                337     10     80      8    96%
+Required test coverage of 95.0% reached. Total coverage: 95.68%
+============================== 20 passed in 0.35s ==============================
