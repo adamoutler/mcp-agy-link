@@ -1,0 +1,315 @@
+"""Unit and kernel-level Landlock/sandbox tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from mcp_agy_link.agy.sandbox import (
+    SandboxError,
+    SandboxSpec,
+    _handled_fs_mask_for_abi,
+    apply_landlock_in_child,
+    build_default_sandbox_spec,
+    build_seatbelt_profile,
+    probe_bwrap,
+    probe_landlock,
+)
+
+
+def test_handled_fs_mask_clamping() -> None:
+    assert _handled_fs_mask_for_abi(1) == (1 << 13) - 1
+    assert _handled_fs_mask_for_abi(2) == ((1 << 13) - 1) | (1 << 13)
+    assert _handled_fs_mask_for_abi(3) == ((1 << 13) - 1) | (1 << 13) | (1 << 14)
+    assert _handled_fs_mask_for_abi(4) == _handled_fs_mask_for_abi(3)
+    assert _handled_fs_mask_for_abi(5) == _handled_fs_mask_for_abi(3) | (1 << 15)
+
+
+def test_probe_landlock_non_linux() -> None:
+    with patch("mcp_agy_link.agy.sandbox.sys.platform", "darwin"):
+        assert probe_landlock() == 0
+
+
+def test_apply_landlock_fails_closed_when_unsupported() -> None:
+    spec = SandboxSpec(workspace_root=Path("/tmp"), read_paths=(), write_paths=())
+    with (
+        patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=0),
+        pytest.raises(SandboxError, match="Landlock LSM is unavailable"),
+    ):
+        apply_landlock_in_child(spec)
+
+
+def test_probe_bwrap_variants() -> None:
+    with patch("mcp_agy_link.agy.sandbox.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bwrap"], returncode=0, stdout="", stderr=""
+        )
+        ok, msg = probe_bwrap()
+        assert ok is True
+        assert "available" in msg
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bwrap"],
+            returncode=1,
+            stdout="",
+            stderr="bwrap: setting up uid map: Permission denied",
+        )
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "/etc/apparmor.d/bwrap" in msg
+        assert "apparmor_parser" in msg
+
+        mock_run.return_value = subprocess.CompletedProcess(
+            args=["bwrap"], returncode=2, stdout="", stderr="unknown error"
+        )
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "unknown error" in msg
+
+        mock_run.side_effect = FileNotFoundError("bwrap")
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "/etc/apparmor.d/bwrap" in msg
+
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="bwrap", timeout=5)
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "timed out" in msg
+
+
+def test_build_seatbelt_profile() -> None:
+    spec = SandboxSpec(
+        workspace_root=Path("/ws"),
+        read_paths=(Path("/ws"),),
+        write_paths=(Path("/tmp"),),
+        allow_network=False,
+    )
+    prof = build_seatbelt_profile(spec)
+    assert "(deny default)" in prof
+    assert "(deny network*)" in prof
+    assert '(allow file-read* (subpath "/ws"))' in prof
+    assert '(allow file-read* file-write* (subpath "/tmp"))' in prof
+
+    spec_net = SandboxSpec(
+        workspace_root=Path("/ws"),
+        read_paths=(),
+        write_paths=(),
+        allow_network=True,
+    )
+    assert "(allow network*)" in build_seatbelt_profile(spec_net)
+
+
+def test_build_default_sandbox_spec_excludes_secrets(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    overlay = tmp_path / "overlay"
+    state = tmp_path / "state"
+    cache = tmp_path / "cache"
+    for d in (home / ".ssh", home / ".aws", ws, overlay, state, cache):
+        d.mkdir(parents=True, exist_ok=True)
+
+    spec = build_default_sandbox_spec(
+        workspace_root=ws,
+        home_dir=home,
+        state_dir=state,
+        cache_dir=cache,
+        overlay_dir=overlay,
+    )
+    assert ws in spec.read_paths
+    assert overlay in spec.read_paths
+    assert home not in spec.read_paths
+    assert state not in spec.read_paths
+    assert state not in spec.write_paths
+    assert (cache / "mcp-agy-link" / "acp-logs") in spec.write_paths
+
+
+def test_apply_landlock_in_child_mocked(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    f = tmp_path / "file.txt"
+    f.write_text("hi", encoding="utf-8")
+    spec = SandboxSpec(
+        workspace_root=ws,
+        read_paths=(ws, f, tmp_path / "nonexistent"),
+        write_paths=(log_dir, f, tmp_path / "nonexistent_w"),
+    )
+
+    class _FakeLibc:
+        def __init__(self) -> None:
+            self.calls: list[int] = []
+
+        def syscall(self, num: int, *args: object) -> int:
+            self.calls.append(num)
+            if num == 444:
+                return 10  # fake ruleset fd
+            return 0
+
+        def prctl(self, *args: object) -> int:
+            return 0
+
+    fake_libc = _FakeLibc()
+    with (
+        patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=5),
+        patch("mcp_agy_link.agy.sandbox.ctypes.CDLL", return_value=fake_libc),
+        patch("mcp_agy_link.agy.sandbox.os.close") as mock_close,
+    ):
+        apply_landlock_in_child(spec)
+    assert 444 in fake_libc.calls
+    assert 445 in fake_libc.calls
+    assert 446 in fake_libc.calls
+    assert mock_close.called
+
+    # Test fail-closed error paths
+    for fail_num in (444, 445, 446):
+        class _FailLibc:
+            def syscall(self, num: int, *args: object, _fn: int = fail_num) -> int:
+                if num == _fn:
+                    return -1
+                return 10 if num == 444 else 0
+
+            def prctl(self, *args: object) -> int:
+                return 0
+
+        with (
+            patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=5),
+            patch("mcp_agy_link.agy.sandbox.ctypes.CDLL", return_value=_FailLibc()),
+            patch("mcp_agy_link.agy.sandbox.os.close"),
+            pytest.raises(SandboxError),
+        ):
+            apply_landlock_in_child(spec)
+
+    class _FailPrctlLibc:
+        def syscall(self, num: int, *args: object) -> int:
+            return 10 if num == 444 else 0
+
+        def prctl(self, *args: object) -> int:
+            return -1
+
+    with (
+        patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=5),
+        patch("mcp_agy_link.agy.sandbox.ctypes.CDLL", return_value=_FailPrctlLibc()),
+        patch("mcp_agy_link.agy.sandbox.os.close"),
+        pytest.raises(SandboxError, match="prctl"),
+    ):
+        apply_landlock_in_child(spec)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or probe_landlock() < 1,
+    reason="Linux Landlock LSM ABI >= 1 required",
+)
+def test_real_landlock_child_enforcement(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    git_dir = ws / ".git"
+    ssh_dir = home / ".ssh"
+    aws_dir = home / ".aws"
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    cache_dir = tmp_path / "cache"
+    acp_logs = cache_dir / "mcp-agy-link" / "acp-logs"
+
+    for d in (git_dir, ssh_dir, aws_dir, state_dir, acp_logs):
+        d.mkdir(parents=True, exist_ok=True)
+
+    (ws / "hello.txt").write_text("workspace-ok", encoding="utf-8")
+    (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (ssh_dir / "id_ed25519").write_text("SECRET-SSH", encoding="utf-8")
+    (aws_dir / "credentials").write_text("SECRET-AWS", encoding="utf-8")
+    (state_dir / "state.db").write_text("SECRET-STATE", encoding="utf-8")
+
+    child_script = """
+import json, os, sys
+from pathlib import Path
+from mcp_agy_link.agy.sandbox import (
+    SandboxSpec,
+    apply_landlock_in_child,
+    build_default_sandbox_spec,
+)
+
+ws = Path(sys.argv[1])
+home = Path(sys.argv[2])
+state = Path(sys.argv[3])
+cache = Path(sys.argv[4])
+
+spec = build_default_sandbox_spec(
+    workspace_root=ws,
+    home_dir=home,
+    state_dir=state,
+    cache_dir=cache,
+)
+# Exclude /tmp from write_paths in this test because pytest's tmp_path lives under /tmp.
+spec = SandboxSpec(
+    workspace_root=spec.workspace_root,
+    read_paths=spec.read_paths,
+    write_paths=tuple(p for p in spec.write_paths if p != Path("/tmp")),
+    allow_network=spec.allow_network,
+    overlay_dir=spec.overlay_dir,
+)
+apply_landlock_in_child(spec)
+
+results = {}
+results["read_ws"] = (ws / "hello.txt").read_text(encoding="utf-8")
+
+for name, target in [
+    ("ssh", home / ".ssh" / "id_ed25519"),
+    ("aws", home / ".aws" / "credentials"),
+    ("state", state / "mcp-agy-link" / "state.db"),
+]:
+    try:
+        target.read_text(encoding="utf-8")
+        results[f"read_{name}"] = "UNEXPECTED_OK"
+    except PermissionError as exc:
+        results[f"read_{name}"] = f"EACCES:{exc.errno}"
+
+for name, target in [
+    ("write_ws", ws / "new.txt"),
+    ("write_git", ws / ".git" / "evil"),
+    ("unlink_ws", ws / "hello.txt"),
+]:
+    try:
+        if name == "unlink_ws":
+            target.unlink()
+        else:
+            target.write_text("x", encoding="utf-8")
+        results[name] = "UNEXPECTED_OK"
+    except PermissionError as exc:
+        results[name] = f"EACCES:{exc.errno}"
+
+log_out = cache / "mcp-agy-link" / "acp-logs" / "probe.log"
+log_out.write_text("ok", encoding="utf-8")
+results["write_logs"] = log_out.read_text(encoding="utf-8")
+print(json.dumps(results))
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child_script,
+            str(ws),
+            str(home),
+            str(tmp_path / "state"),
+            str(cache_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+        env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")},
+    )
+    data = json.loads(proc.stdout.strip())
+    assert data["read_ws"] == "workspace-ok"
+    assert data["read_ssh"].startswith("EACCES:")
+    assert data["read_aws"].startswith("EACCES:")
+    assert data["read_state"].startswith("EACCES:")
+    assert data["write_ws"].startswith("EACCES:")
+    assert data["write_git"].startswith("EACCES:")
+    assert data["unlink_ws"].startswith("EACCES:")
+    assert data["write_logs"] == "ok"

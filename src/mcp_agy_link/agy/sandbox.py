@@ -1,0 +1,307 @@
+"""Fail-closed Landlock LSM, bwrap, and Seatbelt sandboxing for Pathway 1 (send_msg)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+# Linux syscall numbers (identical on x86_64 and aarch64)
+_SYS_LANDLOCK_CREATE_RULESET = 444
+_SYS_LANDLOCK_ADD_RULE = 445
+_SYS_LANDLOCK_RESTRICT_SELF = 446
+_LANDLOCK_CREATE_RULESET_VERSION = 1
+_LANDLOCK_RULE_PATH_BENEATH = 1
+_PR_SET_NO_NEW_PRIVS = 38
+_O_PATH = getattr(os, "O_PATH", 0x200000)
+
+# Landlock FS access flags
+_FS_EXECUTE = 1 << 0
+_FS_WRITE_FILE = 1 << 1
+_FS_READ_FILE = 1 << 2
+_FS_READ_DIR = 1 << 3
+_FS_REMOVE_DIR = 1 << 4
+_FS_REMOVE_FILE = 1 << 5
+_FS_MAKE_CHAR = 1 << 6
+_FS_MAKE_DIR = 1 << 7
+_FS_MAKE_REG = 1 << 8
+_FS_MAKE_SOCK = 1 << 9
+_FS_MAKE_FIFO = 1 << 10
+_FS_MAKE_BLOCK = 1 << 11
+_FS_MAKE_SYM = 1 << 12
+_FS_REFER = 1 << 13
+_FS_TRUNCATE = 1 << 14
+_FS_IOCTL_DEV = 1 << 15
+
+_READ_EXEC_DIR = _FS_EXECUTE | _FS_READ_FILE | _FS_READ_DIR
+_READ_EXEC_FILE = _FS_EXECUTE | _FS_READ_FILE
+_WRITE_DIR = (
+    _FS_WRITE_FILE
+    | _FS_REMOVE_DIR
+    | _FS_REMOVE_FILE
+    | _FS_MAKE_CHAR
+    | _FS_MAKE_DIR
+    | _FS_MAKE_REG
+    | _FS_MAKE_SOCK
+    | _FS_MAKE_FIFO
+    | _FS_MAKE_BLOCK
+    | _FS_MAKE_SYM
+    | _FS_REFER
+    | _FS_TRUNCATE
+)
+_WRITE_FILE = _FS_WRITE_FILE | _FS_TRUNCATE
+
+_BWRAP_APPARMOR_REMEDIATION = (
+    "bwrap userns blocked or missing. Install/configure /etc/apparmor.d/bwrap:\n"
+    "  abi <abi/4.0>,\n"
+    "  include <tunables/global>\n"
+    "  profile bwrap /usr/bin/bwrap flags=(unconfined) {\n"
+    "    userns,\n"
+    "    include if exists <local/bwrap>\n"
+    "  }\n"
+    "Then run: sudo apparmor_parser -r /etc/apparmor.d/bwrap"
+)
+
+
+class SandboxError(RuntimeError):
+    """Raised when a fail-closed sandbox prerequisite or enforcement step fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxSpec:
+    """Declarative filesystem and network allowlist for a sandboxed child process."""
+
+    workspace_root: Path
+    read_paths: tuple[Path, ...]
+    write_paths: tuple[Path, ...]
+    allow_network: bool = False
+    overlay_dir: Path | None = None
+
+
+class _LandlockRulesetAttr(ctypes.Structure):
+    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+
+class _LandlockPathBeneathAttr(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("allowed_access", ctypes.c_uint64),
+        ("parent_fd", ctypes.c_int32),
+    ]
+
+
+def _handled_fs_mask_for_abi(abi: int) -> int:
+    """Clamp handled_access_fs bits to those supported by the running kernel ABI."""
+    mask = (1 << 13) - 1  # ABI 1: bits 0..12
+    if abi >= 2:
+        mask |= _FS_REFER
+    if abi >= 3:
+        mask |= _FS_TRUNCATE
+    if abi >= 5:
+        mask |= _FS_IOCTL_DEV
+    return mask
+
+
+def probe_landlock() -> int:
+    """Return the active Linux Landlock ABI version, or 0 if unsupported."""
+    if sys.platform != "linux":
+        return 0
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        abi = int(
+            libc.syscall(
+                _SYS_LANDLOCK_CREATE_RULESET,
+                None,
+                ctypes.c_size_t(0),
+                ctypes.c_uint32(_LANDLOCK_CREATE_RULESET_VERSION),
+            )
+        )
+    except OSError:
+        return 0
+    return abi if abi >= 1 else 0
+
+
+def probe_bwrap() -> tuple[bool, str]:
+    """Probe bubblewrap user-namespace execution and return (ok, detail)."""
+    try:
+        proc = subprocess.run(
+            ["bwrap", "--ro-bind", "/", "/", "/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except FileNotFoundError:
+        return False, _BWRAP_APPARMOR_REMEDIATION
+    except subprocess.TimeoutExpired:
+        return False, "bwrap probe timed out after 5s"
+
+    if proc.returncode == 0:
+        return True, "bwrap userns available"
+
+    stderr = (proc.stderr or "").strip()
+    if any(tok in stderr.lower() for tok in ("eacces", "permission denied", "uid map", "userns")):
+        return False, f"{stderr}\n{_BWRAP_APPARMOR_REMEDIATION}"
+    return False, stderr or f"bwrap exited with status {proc.returncode}"
+
+
+def build_seatbelt_profile(spec: SandboxSpec) -> str:
+    """Generate a macOS sandbox-exec (SBPL) profile from a SandboxSpec."""
+    lines: list[str] = [
+        "(version 1)",
+        "(deny default)",
+        "(allow process-exec)",
+        "(allow process-fork)",
+        "(allow sysctl-read)",
+    ]
+    if spec.allow_network:
+        lines.append("(allow network*)")
+    else:
+        lines.append("(deny network*)")
+
+    for path in spec.read_paths:
+        escaped = str(path).replace('"', '\\"')
+        lines.append(f'(allow file-read* (subpath "{escaped}"))')
+    for path in spec.write_paths:
+        escaped = str(path).replace('"', '\\"')
+        lines.append(f'(allow file-read* file-write* (subpath "{escaped}"))')
+    return "\n".join(lines) + "\n"
+
+
+def build_default_sandbox_spec(
+    workspace_root: Path,
+    home_dir: Path | None = None,
+    state_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    overlay_dir: Path | None = None,
+) -> SandboxSpec:
+    """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
+    home = home_dir if home_dir is not None else Path.home()
+    cache = (
+        cache_dir
+        if cache_dir is not None
+        else Path(os.environ.get("XDG_CACHE_HOME", home / ".cache"))
+    )
+    _ = state_dir  # Explicitly excluded from read/write allowlists.
+
+    agy_cli_dir = home / ".gemini" / "antigravity-cli"
+
+    read_candidates: list[Path] = [
+        workspace_root,
+        Path(sys.prefix),
+        Path(sys.base_prefix),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/opt"),
+        Path("/etc/resolv.conf"),
+        Path("/etc/hosts"),
+        Path("/etc/ssl"),
+        Path("/etc/ca-certificates"),
+        Path("/etc/ld.so.cache"),
+        Path("/etc/passwd"),
+        Path("/etc/group"),
+    ]
+    if overlay_dir is not None:
+        read_candidates.append(overlay_dir)
+
+    write_candidates: list[Path] = [
+        agy_cli_dir / "conversations",
+        agy_cli_dir / "brain",
+        agy_cli_dir / "annotations",
+        agy_cli_dir / "antigravity-oauth-token",
+        agy_cli_dir / "conversation_summaries.db",
+        agy_cli_dir / "conversation_summaries.db-wal",
+        agy_cli_dir / "conversation_summaries.db-shm",
+        cache / "mcp-agy-link" / "acp-logs",
+        Path("/tmp"),
+        Path("/dev/null"),
+        Path("/dev/urandom"),
+    ]
+
+    return SandboxSpec(
+        workspace_root=workspace_root,
+        read_paths=tuple(read_candidates),
+        write_paths=tuple(write_candidates),
+        allow_network=False,
+        overlay_dir=overlay_dir,
+    )
+
+
+def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access_mask: int) -> None:
+    """Open path with O_PATH|O_CLOEXEC and attach a Landlock path_beneath rule."""
+    if not path.exists():
+        return
+    fd = os.open(path, _O_PATH | os.O_CLOEXEC)
+    try:
+        attr = _LandlockPathBeneathAttr(
+            allowed_access=ctypes.c_uint64(access_mask),
+            parent_fd=ctypes.c_int32(fd),
+        )
+        rc = int(
+            libc.syscall(
+                _SYS_LANDLOCK_ADD_RULE,
+                ctypes.c_int(ruleset_fd),
+                ctypes.c_int(_LANDLOCK_RULE_PATH_BENEATH),
+                ctypes.byref(attr),
+                ctypes.c_uint32(0),
+            )
+        )
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise SandboxError(f"landlock_add_rule failed for {path}: errno={err}")
+    finally:
+        os.close(fd)
+
+
+def apply_landlock_in_child(spec: SandboxSpec) -> None:
+    """Enforce Landlock LSM ruleset on the current process; fail closed if unsupported."""
+    abi = probe_landlock()
+    if abi < 1:
+        raise SandboxError("Landlock LSM is unavailable on this host (ABI < 1)")
+
+    handled_fs = _handled_fs_mask_for_abi(abi)
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    ruleset_attr = _LandlockRulesetAttr(handled_access_fs=ctypes.c_uint64(handled_fs))
+    ruleset_fd = int(
+        libc.syscall(
+            _SYS_LANDLOCK_CREATE_RULESET,
+            ctypes.byref(ruleset_attr),
+            ctypes.c_size_t(ctypes.sizeof(ruleset_attr)),
+            ctypes.c_uint32(0),
+        )
+    )
+    if ruleset_fd < 0:
+        err = ctypes.get_errno()
+        raise SandboxError(f"landlock_create_ruleset failed: errno={err}")
+
+    try:
+        for path in spec.read_paths:
+            if not path.exists():
+                continue
+            mask = (_READ_EXEC_DIR if path.is_dir() else _READ_EXEC_FILE) & handled_fs
+            _add_path_rule(libc, ruleset_fd, path, mask)
+
+        for path in spec.write_paths:
+            if not path.exists():
+                continue
+            if path.is_dir():
+                mask = (_READ_EXEC_DIR | _WRITE_DIR) & handled_fs
+            else:
+                mask = (_READ_EXEC_FILE | _WRITE_FILE) & handled_fs
+            _add_path_rule(libc, ruleset_fd, path, mask)
+
+        if int(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0:
+            err = ctypes.get_errno()
+            raise SandboxError(f"prctl(PR_SET_NO_NEW_PRIVS) failed: errno={err}")
+
+        if int(libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(ruleset_fd), 0)) != 0:
+            err = ctypes.get_errno()
+            raise SandboxError(f"landlock_restrict_self failed: errno={err}")
+    finally:
+        os.close(ruleset_fd)

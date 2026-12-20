@@ -32,7 +32,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
     for name, help_text in _SUBCOMMANDS:
-        subparsers.add_parser(name, help=help_text)
+        sub = subparsers.add_parser(name, help=help_text)
+        if name == "doctor":
+            sub.add_argument(
+                "--json",
+                action="store_true",
+                dest="json_output",
+                help="Output diagnostic report as JSON.",
+            )
+            sub.add_argument(
+                "--agy-bin",
+                default=None,
+                help="Path or command for the agy CLI binary.",
+            )
+            sub.add_argument(
+                "--workspace",
+                type=str,
+                default=None,
+                help="Workspace root to use for the sandboxed ACP probe.",
+            )
     return parser
 
 
@@ -43,5 +61,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         parser.print_help()
         return 2
+    if args.command == "doctor":
+        from pathlib import Path
+
+        from mcp_agy_link.agy.doctor import run_doctor
+
+        ws = Path(args.workspace) if args.workspace else None
+        report = run_doctor(agy_bin=args.agy_bin, workspace_root=ws)
+        print(report.to_json() if args.json_output else report.to_human())
+        return 0 if report.healthy else 1
     print(f"{args.command}: not yet implemented", file=sys.stderr)
     return 1
