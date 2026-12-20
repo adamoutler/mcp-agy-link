@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-agy-link"
+version = "0.1.0"
+description = "Auditable pure-Python MCP server and local async supervisor bridging remote/local AI clients to Google Antigravity."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11,<3.14"
+authors = [
+  { name = "Adam Outler" },
+]
+dependencies = [
+  "mcp>=1.28.1,<2.0.0",
+  "starlette",
+  "uvicorn",
+  "httpx",
+  "pydantic",
+]
+
+[project.scripts]
+mcp-agy-link = "mcp_agy_link.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest",
+  "pytest-asyncio",
+  "pytest-cov",
+  "ruff",
+  "mypy",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_agy_link"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+warn_unreachable = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+addopts = "--strict-markers"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["src/mcp_agy_link"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
