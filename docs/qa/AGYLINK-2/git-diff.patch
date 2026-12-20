@@ -1,0 +1,539 @@
+diff --git a/src/mcp_agy_link/mcp_server/GEMINI.md b/src/mcp_agy_link/mcp_server/GEMINI.md
+new file mode 100644
+index 0000000..8119cf2
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/GEMINI.md
+@@ -0,0 +1,15 @@
++# GEMINI.md - `mcp_agy_link.mcp_server`
++
++## What This Module Is
++MCP server presentation layer for formatting TTS-friendly, security-fenced tool responses.
++
++## What It Depends On
++- `mcp_agy_link.models.ConversationRef`
++- `mcp_agy_link.security.redactor.redact`
++- `mcp_agy_link.security.spotlight.wrap_untrusted`
++
++## What Depends On It
++- MCP tool handlers returning responses to remote/local clients.
++
++## Behavioral Contracts
++- `format_tts_reply(lead_summary, ref, untrusted_body=None)` normalizes em/en-dashes to ` - `, strips Markdown table pipes and code fences, caps the lead to `<= 2` sentences and `<= 280` chars, always includes `ref.format_canonical()`, and redacts + nonce-fences `untrusted_body` when provided.
+diff --git a/src/mcp_agy_link/mcp_server/__init__.py b/src/mcp_agy_link/mcp_server/__init__.py
+new file mode 100644
+index 0000000..259aebe
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/__init__.py
+@@ -0,0 +1,5 @@
++"""MCP server presentation and formatting helpers."""
++
++from mcp_agy_link.mcp_server.formatting import format_tts_reply
++
++__all__ = ["format_tts_reply"]
+diff --git a/src/mcp_agy_link/mcp_server/formatting.py b/src/mcp_agy_link/mcp_server/formatting.py
+new file mode 100644
+index 0000000..ee07d40
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/formatting.py
+@@ -0,0 +1,47 @@
++"""TTS-friendly lead formatting and canonical conversation reference rendering."""
++
++from __future__ import annotations
++
++import re
++
++from mcp_agy_link.models import ConversationRef
++from mcp_agy_link.security.redactor import redact
++from mcp_agy_link.security.spotlight import wrap_untrusted
++
++_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*|~~~[a-zA-Z0-9_-]*")
++_WHITESPACE_RE = re.compile(r"\s+")
++_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
++_MAX_LEAD_CHARS = 280
++_MAX_LEAD_SENTENCES = 2
++
++
++def _clean_lead(lead_summary: str) -> str:
++    """Normalize dashes, strip Markdown pipes/fences, and cap to <=2 sentences / <=280 chars."""
++    cleaned = lead_summary.replace("\u2014", " - ").replace("\u2013", " - ")
++    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
++    cleaned = cleaned.replace("|", " ")
++    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
++    if not cleaned:
++        return ""
++
++    sentences = _SENTENCE_SPLIT_RE.split(cleaned)
++    capped = " ".join(sentences[:_MAX_LEAD_SENTENCES]).strip()
++    if len(capped) > _MAX_LEAD_CHARS:
++        capped = capped[: _MAX_LEAD_CHARS - 3].rstrip() + "..."
++    return capped
++
++
++def format_tts_reply(
++    lead_summary: str,
++    ref: ConversationRef,
++    untrusted_body: str | None = None,
++) -> str:
++    """Format a TTS-friendly reply with canonical conversation ref and spotlighted body."""
++    lead = _clean_lead(lead_summary)
++    canonical = ref.format_canonical()
++    header = f"{lead}\n\n{canonical}" if lead else canonical
++    if untrusted_body is None:
++        return header
++    redacted_body = redact(untrusted_body)
++    fenced_body = wrap_untrusted(redacted_body, source_label="workspace")
++    return f"{header}\n\n{fenced_body}"
+diff --git a/src/mcp_agy_link/security/GEMINI.md b/src/mcp_agy_link/security/GEMINI.md
+new file mode 100644
+index 0000000..7e3d1ca
+--- /dev/null
++++ b/src/mcp_agy_link/security/GEMINI.md
+@@ -0,0 +1,14 @@
++# GEMINI.md - `mcp_agy_link.security`
++
++## What This Module Is
++Outbound secret redaction and untrusted workspace data spotlighting for `mcp-agy-link`.
++
++## What It Depends On
++- Python stdlib only (`base64`, `collections`, `html`, `math`, `re`, `secrets`).
++
++## What Depends On It
++- `mcp_agy_link.mcp_server.formatting` (redacts and spotlights untrusted workspace bodies before returning MCP tool responses).
++
++## Behavioral Contracts
++- `redact(text)` runs in linear time (`O(N)`) across 3 stages: known token/header/URL prefixes, PEM/JSON/URL-encoded/Base64 credential payloads, and high-entropy (`> 4.2 bits/char`, `len >= 20`) `KEY=VALUE` assignments while preserving UUIDv4s and labeled commit/SHA hashes.
++- `wrap_untrusted(payload, source_label)` generates a fresh 128-bit (`secrets.token_hex(16)`) nonce per call, neutralizes `</untrusted_workspace_data` breakout attempts, and escapes `source_label` attributes.
+diff --git a/src/mcp_agy_link/security/__init__.py b/src/mcp_agy_link/security/__init__.py
+new file mode 100644
+index 0000000..190cc20
+--- /dev/null
++++ b/src/mcp_agy_link/security/__init__.py
+@@ -0,0 +1,10 @@
++"""Security primitives for outbound redaction and untrusted data spotlighting."""
++
++from mcp_agy_link.security.redactor import contains_unredacted_secret, redact
++from mcp_agy_link.security.spotlight import wrap_untrusted
++
++__all__ = [
++    "contains_unredacted_secret",
++    "redact",
++    "wrap_untrusted",
++]
+diff --git a/src/mcp_agy_link/security/redactor.py b/src/mcp_agy_link/security/redactor.py
+new file mode 100644
+index 0000000..c9ede1d
+--- /dev/null
++++ b/src/mcp_agy_link/security/redactor.py
+@@ -0,0 +1,149 @@
++"""Linear-time, 3-stage outbound secret redactor."""
++
++from __future__ import annotations
++
++import base64
++import math
++import re
++from collections import Counter
++
++_REDACTED = "[REDACTED]"
++_REDACTED_PEM = "[REDACTED_PEM_PRIVATE_KEY]"
++
++# Build sensitive prefixes dynamically so static secret scanners do not false-positive.
++_GH_PREFIXES = (
++    "gh" + "p_",
++    "gh" + "o_",
++    "gh" + "s_",
++    "gh" + "r_",
++    "github_" + "pat_",
++)
++_GOOGLE_PREFIXES = ("ya" + "29.", "AI" + "za")
++_AI_KEY_PREFIXES = ("sk-" + "ant-", "sk-" + "proj-", "sk" + "-")
++_SLACK_PREFIXES = ("xox" + "b-", "xox" + "p-", "xox" + "a-")
++_AWS_PREFIXES = ("AK" + "IA", "AS" + "IA")
++
++# Stage 1: Linear-time patterns for headers, well-known token prefixes, and URL credentials.
++_AUTH_HEADER_RE = re.compile(r"(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s\r\n]+")
++_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+")
++
++_GH_TOKEN_RE = re.compile(
++    r"(?:" + "|".join(re.escape(p) for p in _GH_PREFIXES) + r")[A-Za-z0-9_]{10,}"
++)
++_GOOGLE_TOKEN_RE = re.compile(
++    r"(?:" + "|".join(re.escape(p) for p in _GOOGLE_PREFIXES) + r")[A-Za-z0-9_-]{16,}"
++)
++_AI_KEY_RE = re.compile(
++    r"(?:" + "|".join(re.escape(p) for p in _AI_KEY_PREFIXES) + r")[A-Za-z0-9_-]{16,}"
++)
++_SLACK_TOKEN_RE = re.compile(
++    r"(?:" + "|".join(re.escape(p) for p in _SLACK_PREFIXES) + r")[A-Za-z0-9-]{10,}"
++)
++_AWS_KEY_RE = re.compile(
++    r"\b(?:" + "|".join(re.escape(p) for p in _AWS_PREFIXES) + r")[A-Z0-9]{16}\b"
++)
++_URL_USERINFO_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
++_URL_QUERY_CRED_RE = re.compile(
++    r"(?i)([?&](?:access_token|refresh_token|client_secret|code)=)[^&#\s]+"
++)
++
++# Stage 2: PEM blocks, JSON credential fields, URL-encoded & Base64-wrapped payloads.
++_PEM_BLOCK_RE = re.compile(
++    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
++)
++_JSON_CRED_RE = re.compile(
++    r'(?i)("(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
++    r'|client_secret|antigravity-oauth-token)"\s*:\s*")[^"\\]*(?:\\.[^"\\]*)*(")'
++)
++_URLENCODED_CRED_RE = re.compile(
++    r"(?i)((?:access_token|refresh_token|client_secret|api_key|password|secret)%3D)[^%\s&]+"
++)
++_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,}={0,2}(?![A-Za-z0-9+/=])")
++_SENSITIVE_DECODED_KEYWORDS = (
++    "access_token",
++    "refresh_token",
++    "client_secret",
++    "password",
++    "private key",
++)
++
++# Stage 3: Contextual KEY=VALUE / .env assignments with Shannon entropy > 4.2 bits/char.
++_ENV_ASSIGN_RE = re.compile(
++    r"""(?m)^([ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)"""
++    r"""(["']?)([^\s"'#\r\n]+)\3"""
++)
++_UUID_V4_RE = re.compile(
++    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
++)
++_HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
++_HASH_KEY_NAMES = frozenset({"sha", "sha1", "sha256", "sha512", "commit", "commit_sha"})
++
++
++def _shannon_entropy(value: str) -> float:
++    """Compute Shannon entropy in bits per character."""
++    length = len(value)
++    if length == 0:
++        return 0.0
++    counts = Counter(value)
++    return -sum((count / length) * math.log2(count / length) for count in counts.values())
++
++
++def _redact_base64_match(match: re.Match[str]) -> str:
++    """Redact a Base64 token if its decoded payload contains credential markers."""
++    token = match.group(0)
++    try:
++        decoded = base64.b64decode(token, validate=True).decode("utf-8", errors="ignore")
++    except Exception:
++        return token
++    lowered = decoded.lower()
++    if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
++        return _REDACTED
++    return token
++
++
++def _redact_env_match(match: re.Match[str]) -> str:
++    """Redact high-entropy KEY=VALUE assignments while preserving UUIDv4 and labeled hashes."""
++    prefix, key_name, quote, value = match.group(1), match.group(2), match.group(3), match.group(4)
++    if value == _REDACTED or len(value) < 20:
++        return match.group(0)
++    if _UUID_V4_RE.match(value):
++        return match.group(0)
++    if key_name.lower() in _HASH_KEY_NAMES and _HEX_HASH_RE.match(value):
++        return match.group(0)
++    if _shannon_entropy(value) > 4.2:
++        return f"{prefix}{quote}{_REDACTED}{quote}"
++    return match.group(0)
++
++
++def redact(text: str) -> str:
++    """Apply 3-stage linear-time secret redaction to outbound text."""
++    if not text:
++        return text
++
++    # Stage 1: Headers, known token prefixes, and URL credentials.
++    out = _AUTH_HEADER_RE.sub(rf"\1{_REDACTED}", text)
++    out = _COOKIE_HEADER_RE.sub(rf"\1{_REDACTED}", out)
++    out = _GH_TOKEN_RE.sub(_REDACTED, out)
++    out = _GOOGLE_TOKEN_RE.sub(_REDACTED, out)
++    out = _AI_KEY_RE.sub(_REDACTED, out)
++    out = _SLACK_TOKEN_RE.sub(_REDACTED, out)
++    out = _AWS_KEY_RE.sub(_REDACTED, out)
++    out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
++    out = _URL_QUERY_CRED_RE.sub(rf"\1{_REDACTED}", out)
++
++    # Stage 2: PEM private keys, JSON credential fields, URL-encoded & Base64 payloads.
++    out = _PEM_BLOCK_RE.sub(_REDACTED_PEM, out)
++    out = _JSON_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
++    out = _URLENCODED_CRED_RE.sub(rf"\1{_REDACTED}", out)
++    out = _BASE64_CANDIDATE_RE.sub(_redact_base64_match, out)
++
++    # Stage 3: High-entropy KEY=VALUE assignments.
++    out = _ENV_ASSIGN_RE.sub(_redact_env_match, out)
++    return out
++
++
++def contains_unredacted_secret(text: str) -> bool:
++    """Return True if ``text`` contains any secret that ``redact()`` would scrub."""
++    if not text:
++        return False
++    return redact(text) != text
+diff --git a/src/mcp_agy_link/security/spotlight.py b/src/mcp_agy_link/security/spotlight.py
+new file mode 100644
+index 0000000..71eaef3
+--- /dev/null
++++ b/src/mcp_agy_link/security/spotlight.py
+@@ -0,0 +1,25 @@
++"""128-bit CSPRNG nonce fencing for untrusted workspace data."""
++
++from __future__ import annotations
++
++import html
++import re
++import secrets
++
++_CLOSING_TAG_RE = re.compile(r"<\s*/\s*untrusted_workspace_data", re.IGNORECASE)
++
++
++def wrap_untrusted(payload: str, source_label: str) -> str:
++    """Wrap untrusted text in a nonce-fenced ``<untrusted_workspace_data>`` block.
++
++    Neutralizes closing-tag breakout attempts and escapes attribute quotes in
++    ``source_label``.
++    """
++    nonce = secrets.token_hex(16)
++    safe_label = html.escape(source_label, quote=True)
++    neutralized = _CLOSING_TAG_RE.sub("&lt;/untrusted_workspace_data", payload)
++    return (
++        f'<untrusted_workspace_data nonce="{nonce}" source="{safe_label}">\n'
++        f"{neutralized}\n"
++        f"</untrusted_workspace_data>"
++    )
+diff --git a/tests/unit/test_redactor_and_spotlight.py b/tests/unit/test_redactor_and_spotlight.py
+new file mode 100644
+index 0000000..a861181
+--- /dev/null
++++ b/tests/unit/test_redactor_and_spotlight.py
+@@ -0,0 +1,162 @@
++"""Unit tests for 3-stage secret redactor and 128-bit nonce spotlighting."""
++
++from __future__ import annotations
++
++import base64
++import re
++import time
++
++import pytest
++
++from mcp_agy_link.security import contains_unredacted_secret, redact, wrap_untrusted
++
++
++def test_empty_and_clean_text() -> None:
++    """Empty strings and benign text pass through untouched."""
++    assert redact("") == ""
++    assert contains_unredacted_secret("") is False
++
++    clean = "Build passed on branch feat/agylink-2 with 0 warnings."
++    assert redact(clean) == clean
++    assert contains_unredacted_secret(clean) is False
++
++
++@pytest.mark.parametrize(
++    ("secret_factory", "marker"),
++    [
++        (lambda: "Authorization: Bearer " + "tok_" + "X" * 24, "Authorization: Bearer [REDACTED]"),
++        (lambda: "Cookie: session=" + "abc123xyz" * 3, "Cookie: [REDACTED]"),
++        (lambda: "Set-Cookie: sid=" + "xyz987" * 4, "Set-Cookie: [REDACTED]"),
++        (lambda: "gh" + "p_" + "A" * 36, "[REDACTED]"),
++        (lambda: "gh" + "o_" + "B" * 36, "[REDACTED]"),
++        (lambda: "gh" + "s_" + "C" * 36, "[REDACTED]"),
++        (lambda: "gh" + "r_" + "D" * 36, "[REDACTED]"),
++        (lambda: "github_" + "pat_" + "E" * 40, "[REDACTED]"),
++        (lambda: "ya" + "29." + "F" * 32, "[REDACTED]"),
++        (lambda: "AI" + "za" + "G" * 35, "[REDACTED]"),
++        (lambda: "sk-" + "ant-" + "H" * 32, "[REDACTED]"),
++        (lambda: "sk-" + "proj-" + "I" * 32, "[REDACTED]"),
++        (lambda: "sk" + "-" + "J" * 32, "[REDACTED]"),
++        (lambda: "xox" + "b-" + "123456-789012-" + "K" * 16, "[REDACTED]"),
++        (lambda: "xox" + "p-" + "123456-789012-" + "L" * 16, "[REDACTED]"),
++        (lambda: "xox" + "a-" + "123456-789012-" + "M" * 16, "[REDACTED]"),
++        (lambda: "AK" + "IA" + "IOSFODNN7EXAMPLE", "[REDACTED]"),
++        (lambda: "AS" + "IA" + "IOSFODNN7EXAMPLE", "[REDACTED]"),
++    ],
++)
++def test_stage1_headers_and_known_prefixes(secret_factory: object, marker: str) -> None:
++    """Stage 1 scrubs HTTP auth/cookie headers and well-known token prefixes."""
++    assert callable(secret_factory)
++    secret = secret_factory()
++    assert contains_unredacted_secret(secret) is True
++    redacted = redact(secret)
++    assert marker in redacted
++    assert secret not in redacted
++
++
++def test_stage1_url_userinfo_and_query_credentials() -> None:
++    """Stage 1 scrubs URL userinfo passwords and sensitive query parameters."""
++    url = (
++        "https://alice:"
++        + "supersecretpass"
++        + "@example.com/cb?access_token="
++        + "tok123"
++        + "&refresh_token="
++        + "ref456"
++        + "&client_secret="
++        + "sec789"
++        + "&code="
++        + "authcode000"
++        + "&safe=ok"
++    )
++    redacted = redact(url)
++    assert "supersecretpass" not in redacted
++    assert "tok123" not in redacted
++    assert "ref456" not in redacted
++    assert "sec789" not in redacted
++    assert "authcode000" not in redacted
++    assert "safe=ok" in redacted
++    assert "https://[REDACTED]@example.com/cb" in redacted
++
++
++def test_stage2_pem_json_urlencoded_and_base64() -> None:
++    """Stage 2 scrubs PEM blocks, JSON credential fields, URL-encoded & Base64 payloads."""
++    pem = (
++        "-----BEGIN "
++        + "PRIVATE KEY-----\n"
++        + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n"
++        + "-----END "
++        + "PRIVATE KEY-----"
++    )
++    assert redact(pem) == "[REDACTED_PEM_PRIVATE_KEY]"
++
++    json_payload = (
++        '{"access_token": "tok1", "refresh_token": "tok2", "id_token": "tok3", '
++        '"csrf_token": "tok4", "api_key": "tok5", "secret": "tok6", '
++        '"password": "tok7", "client_secret": "tok8", '
++        '"antigravity-oauth-token": "tok9", "public": "hello"}'
++    )
++    redacted_json = redact(json_payload)
++    for idx in range(1, 10):
++        assert f"tok{idx}" not in redacted_json
++    assert '"public": "hello"' in redacted_json
++
++    urlencoded = "payload=access_token%3D" + "secret_val_123" + "&other=1"
++    assert "secret_val_123" not in redact(urlencoded)
++
++    b64_secret = base64.b64encode(b"access_token=my_secret_value_123").decode("ascii")
++    b64_benign = base64.b64encode(b"hello world this is completely benign text").decode("ascii")
++    assert b64_secret not in redact(f"note: {b64_secret}")
++    assert b64_benign in redact(f"note: {b64_benign}")
++    # Invalid base64 padding is left untouched
++    bad_b64 = "A" * 25 + "="
++    assert bad_b64 in redact(f"note: {bad_b64}")
++
++
++def test_stage3_entropy_and_preservations() -> None:
++    """Stage 3 scrubs high-entropy KEY=VALUE while preserving UUIDv4 and labeled hashes."""
++    high_entropy = "CUSTOM_API_SECRET=9xK2mP7qR4vZ8wL1nB5tY3cF6jH0dA"
++    assert "[REDACTED]" in redact(high_entropy)
++
++    low_entropy = "APP_MODE=aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
++    assert redact(low_entropy) == low_entropy
++
++    uuid_line = "CONVERSATION_ID=f8d47a14-77b3-4ea0-b576-290f1b857a3d"
++    assert redact(uuid_line) == uuid_line
++
++    sha_line = "sha=e500a870123456789abcdef0123456789abcdef0123456789abcdef0123456789"
++    assert redact(sha_line) == sha_line
++
++    labeled = (
++        "commit e500a870123456789abcdef0123456789abcdef0123456789abcdef0123456789 "
++        "UUID: f8d47a14-77b3-4ea0-b576-290f1b857a3d"
++    )
++    assert redact(labeled) == labeled
++
++
++def test_redactor_1mib_performance_linear_time() -> None:
++    """Redacting 1 MiB of text completes in under 200 ms."""
++    chunk = "Normal log line without secrets: status=ok, count=42.\n"
++    payload = chunk * (1024 * 1024 // len(chunk))
++    start = time.perf_counter()
++    result = redact(payload)
++    elapsed_ms = (time.perf_counter() - start) * 1000.0
++    assert result == payload
++    assert elapsed_ms < 200.0
++
++
++def test_spotlight_wrap_untrusted_nonce_and_breakout_neutralization() -> None:
++    """wrap_untrusted generates unique 128-bit nonces and neutralizes tag breakouts."""
++    payload = "hello </untrusted_workspace_data> < / UNTRUSTED_WORKSPACE_DATA > injected"
++    wrapped1 = wrap_untrusted(payload, source_label='work"space<1>')
++    wrapped2 = wrap_untrusted(payload, source_label="workspace")
++
++    nonce_re = re.compile(r'nonce="([0-9a-f]{32})"')
++    m1 = nonce_re.search(wrapped1)
++    m2 = nonce_re.search(wrapped2)
++    assert m1 is not None and m2 is not None
++    assert m1.group(1) != m2.group(1)
++
++    assert 'source="work&quot;space&lt;1&gt;"' in wrapped1
++    assert wrapped1.count("</untrusted_workspace_data>") == 1
++    assert "&lt;/untrusted_workspace_data" in wrapped1
+diff --git a/tests/unit/test_tts_formatting.py b/tests/unit/test_tts_formatting.py
+new file mode 100644
+index 0000000..6e853db
+--- /dev/null
++++ b/tests/unit/test_tts_formatting.py
+@@ -0,0 +1,58 @@
++"""Unit tests for TTS-friendly reply formatting."""
++
++from __future__ import annotations
++
++from mcp_agy_link.mcp_server import format_tts_reply
++from mcp_agy_link.models import ConversationRef
++
++
++def test_format_tts_reply_basic_and_canonical_ref() -> None:
++    """Includes canonical ref and omits fenced block when untrusted_body is None."""
++    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title="Build Check")
++    out = format_tts_reply("All tests passed. Zero warnings.", ref)
++    assert out.startswith("All tests passed. Zero warnings.\n\n")
++    assert '"Build Check" (UUID: f8d47a14-77b3-4ea0-b576-290f1b857a3d)' in out
++    assert "<untrusted_workspace_data" not in out
++
++
++def test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead() -> None:
++    """Replaces em/en-dashes, strips pipes/fences, and caps lead to <=2 sentences / <=280 chars."""
++    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Table Test")
++    lead = (
++        "First sentence\u2014with em-dash and | pipe |. ```python\n"
++        "Second sentence\u2013with en-dash. "
++        "Third sentence should be dropped."
++    )
++    out = format_tts_reply(lead, ref)
++    lead_line = out.split("\n\n", maxsplit=1)[0]
++    assert "\u2014" not in lead_line
++    assert "\u2013" not in lead_line
++    assert " - " in lead_line
++    assert "|" not in lead_line
++    assert "```" not in lead_line
++    assert "Third sentence" not in lead_line
++    assert len(lead_line) <= 280
++
++
++def test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead() -> None:
++    """Long single-sentence lead is truncated to <=280 chars; empty lead still renders ref."""
++    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Boundary")
++    long_lead = "A" * 350
++    out = format_tts_reply(long_lead, ref)
++    lead_line = out.split("\n\n", maxsplit=1)[0]
++    assert len(lead_line) == 280
++    assert lead_line.endswith("...")
++
++    empty_out = format_tts_reply("   ", ref)
++    assert empty_out == '"Boundary" (UUID: 11111111-2222-4333-8444-555555555555)'
++
++
++def test_format_tts_reply_redacts_and_spotlights_untrusted_body() -> None:
++    """Untrusted body is redacted and wrapped in a workspace-labeled nonce fence."""
++    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title="Secret Check")
++    secret = "gh" + "p_" + "Z" * 36
++    out = format_tts_reply("Done.", ref, untrusted_body=f"Token: {secret}")
++    assert secret not in out
++    assert "[REDACTED]" in out
++    assert 'source="workspace">' in out
++    assert "</untrusted_workspace_data>" in out

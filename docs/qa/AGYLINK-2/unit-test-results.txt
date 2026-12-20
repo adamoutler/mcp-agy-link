@@ -1,0 +1,52 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/gemini-agy-link/.worktrees/agylink-2/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/gemini-agy-link/.worktrees/agylink-2
+configfile: pyproject.toml
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 28 items
+
+tests/unit/test_redactor_and_spotlight.py::test_empty_and_clean_text PASSED [  3%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Authorization: Bearer [REDACTED]] PASSED [  7%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Cookie: [REDACTED]] PASSED [ 10%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Set-Cookie: [REDACTED]] PASSED [ 14%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]0] PASSED [ 17%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]1] PASSED [ 21%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]2] PASSED [ 25%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]3] PASSED [ 28%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]4] PASSED [ 32%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]5] PASSED [ 35%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]6] PASSED [ 39%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]7] PASSED [ 42%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]8] PASSED [ 46%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]9] PASSED [ 50%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]10] PASSED [ 53%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]11] PASSED [ 57%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]12] PASSED [ 60%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]13] PASSED [ 64%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]14] PASSED [ 67%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_url_userinfo_and_query_credentials PASSED [ 71%]
+tests/unit/test_redactor_and_spotlight.py::test_stage2_pem_json_urlencoded_and_base64 PASSED [ 75%]
+tests/unit/test_redactor_and_spotlight.py::test_stage3_entropy_and_preservations PASSED [ 78%]
+tests/unit/test_redactor_and_spotlight.py::test_redactor_1mib_performance_linear_time PASSED [ 82%]
+tests/unit/test_redactor_and_spotlight.py::test_spotlight_wrap_untrusted_nonce_and_breakout_neutralization PASSED [ 85%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_basic_and_canonical_ref PASSED [ 89%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead PASSED [ 92%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead PASSED [ 96%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_redacts_and_spotlights_untrusted_body PASSED [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                                        Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------------------------------------
+src/mcp_agy_link/mcp_server/__init__.py         2      0      0      0   100%
+src/mcp_agy_link/mcp_server/formatting.py      31      0      6      0   100%
+src/mcp_agy_link/security/__init__.py           3      0      0      0   100%
+src/mcp_agy_link/security/redactor.py          79      3     16      3    94%   88, 110, 114
+src/mcp_agy_link/security/spotlight.py         10      0      0      0   100%
+---------------------------------------------------------------------------------------
+TOTAL                                         125      3     22      3    96%
+Required test coverage of 95.0% reached. Total coverage: 95.92%
+============================== 28 passed in 0.24s ==============================
