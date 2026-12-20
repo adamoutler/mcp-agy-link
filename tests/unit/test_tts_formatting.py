@@ -1,0 +1,58 @@
+"""Unit tests for TTS-friendly reply formatting."""
+
+from __future__ import annotations
+
+from mcp_agy_link.mcp_server import format_tts_reply
+from mcp_agy_link.models import ConversationRef
+
+
+def test_format_tts_reply_basic_and_canonical_ref() -> None:
+    """Includes canonical ref and omits fenced block when untrusted_body is None."""
+    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title="Build Check")
+    out = format_tts_reply("All tests passed. Zero warnings.", ref)
+    assert out.startswith("All tests passed. Zero warnings.\n\n")
+    assert '"Build Check" (UUID: f8d47a14-77b3-4ea0-b576-290f1b857a3d)' in out
+    assert "<untrusted_workspace_data" not in out
+
+
+def test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead() -> None:
+    """Replaces em/en-dashes, strips pipes/fences, and caps lead to <=2 sentences / <=280 chars."""
+    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Table Test")
+    lead = (
+        "First sentence\u2014with em-dash and | pipe |. ```python\n"
+        "Second sentence\u2013with en-dash. "
+        "Third sentence should be dropped."
+    )
+    out = format_tts_reply(lead, ref)
+    lead_line = out.split("\n\n", maxsplit=1)[0]
+    assert "\u2014" not in lead_line
+    assert "\u2013" not in lead_line
+    assert " - " in lead_line
+    assert "|" not in lead_line
+    assert "```" not in lead_line
+    assert "Third sentence" not in lead_line
+    assert len(lead_line) <= 280
+
+
+def test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead() -> None:
+    """Long single-sentence lead is truncated to <=280 chars; empty lead still renders ref."""
+    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Boundary")
+    long_lead = "A" * 350
+    out = format_tts_reply(long_lead, ref)
+    lead_line = out.split("\n\n", maxsplit=1)[0]
+    assert len(lead_line) == 280
+    assert lead_line.endswith("...")
+
+    empty_out = format_tts_reply("   ", ref)
+    assert empty_out == '"Boundary" (UUID: 11111111-2222-4333-8444-555555555555)'
+
+
+def test_format_tts_reply_redacts_and_spotlights_untrusted_body() -> None:
+    """Untrusted body is redacted and wrapped in a workspace-labeled nonce fence."""
+    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title="Secret Check")
+    secret = "gh" + "p_" + "Z" * 36
+    out = format_tts_reply("Done.", ref, untrusted_body=f"Token: {secret}")
+    assert secret not in out
+    assert "[REDACTED]" in out
+    assert 'source="workspace">' in out
+    assert "</untrusted_workspace_data>" in out
