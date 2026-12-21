@@ -34,6 +34,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mcp_agy_link"]
+artifacts = [
+  "src/mcp_agy_link/assets/*.svg",
+  "src/mcp_agy_link/assets/*.png",
+  "src/mcp_agy_link/assets/*.ico",
+]
 
 [tool.ruff]
 target-version = "py311"

@@ -32,6 +32,7 @@ from mcp_agy_link.agy.catalog import (
     resolve_workspace,
 )
 from mcp_agy_link.agy.quota import get_quota_status
+from mcp_agy_link.assets import build_server_icons
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.mcp_server.formatting import format_tts_reply
 from mcp_agy_link.mcp_server.yolo_gate import (
@@ -535,9 +536,14 @@ def create_mcp_server(
     desktop_data_dir: Path | None = None,
     projects_dir: Path | None = None,
     default_auth_ctx: ClientAuthContext | None = None,
+    public_issuer: str | None = None,
 ) -> Server[object, object]:
     """Create the 7-tool MCP lowlevel Server instance."""
-    server: Server[object, object] = Server("mcp-agy-link", version=__version__)
+    server: Server[object, object] = Server(
+        "mcp-agy-link",
+        version=__version__,
+        icons=build_server_icons(public_issuer=public_issuer or config.public_url),
+    )
     cli_home = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
     desk_home = desktop_data_dir or (Path.home() / ".gemini" / "antigravity")
     cli_db_path = cli_home / "conversation_summaries.db"

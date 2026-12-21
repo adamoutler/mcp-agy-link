@@ -1,4 +1,4 @@
-# `mcp-agy-link`
+# <img src="src/mcp_agy_link/assets/icon.svg" width="36" height="36" alt="mcp-agy-link icon" align="top"> `mcp-agy-link`
 
 Auditable pure-Python **Model Context Protocol (MCP)** bridge (`uvx --no-build mcp-agy-link` / `python3` / `docker pull`) connecting **Google Gemini App** (Web, Task/Agent mode, Android Auto, and off-desk voice), **Open WebUI**, **Claude / Claude Code**, and **OpenAI Codex** to your local **Google Antigravity (`agy`)** personal assistant folder (such as **Meatloaf-Bot**), named project workspaces, `brain/` FTS5 knowledge base, and model quotas.
 

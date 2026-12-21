@@ -9,7 +9,7 @@ Top-level package entrypoints, runtime configuration, and shared domain models f
 
 ## What It Depends On
 - Python stdlib (`argparse`, `dataclasses`, `enum`, `json`, `os`, `pathlib`, `re`, `sys`, `typing`).
-- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.mcp_server`, `mcp_agy_link.oauth`, `mcp_agy_link.runner`, `mcp_agy_link.security`, `mcp_agy_link.store`, and `mcp_agy_link.tunnel`.
+- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.assets`, `mcp_agy_link.mcp_server`, `mcp_agy_link.oauth`, `mcp_agy_link.runner`, `mcp_agy_link.security`, `mcp_agy_link.store`, and `mcp_agy_link.tunnel`.
 
 ## What Depends On It
 - Console script `mcp-agy-link = "mcp_agy_link.cli:main"` (`pyproject.toml`), `python3 -m mcp_agy_link`, and all internal subpackages.

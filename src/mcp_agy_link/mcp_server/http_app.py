@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import hashlib
 import ipaddress
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Sequence
@@ -21,6 +23,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from mcp_agy_link.assets import ASSET_SPECS, read_asset_bytes
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client
 from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE
@@ -47,6 +50,51 @@ _CORS_ALLOW_HEADERS = (
     "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
 )
 _CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate, Link"
+
+PUBLIC_ASSET_ROUTE_MAP: dict[str, str] = {
+    "/favicon.ico": "favicon.ico",
+    "/favicon.png": "icon-64.png",
+    "/icon.svg": "icon.svg",
+    "/icon.png": "icon-512.png",
+    "/apple-touch-icon.png": "icon-192.png",
+    "/assets/icon.svg": "icon.svg",
+    "/assets/icon-64.png": "icon-64.png",
+    "/assets/icon-192.png": "icon-192.png",
+    "/assets/icon-512.png": "icon-512.png",
+}
+PUBLIC_ASSET_PATHS: frozenset[str] = frozenset(PUBLIC_ASSET_ROUTE_MAP.keys())
+
+
+@functools.lru_cache(maxsize=16)
+def _asset_etag(asset_name: str) -> str:
+    digest = hashlib.sha256(read_asset_bytes(asset_name)).hexdigest()[:16]
+    return f'"{digest}"'
+
+
+def _make_public_asset_handler(asset_name: str) -> Callable[[Request], Response]:
+    content_type = ASSET_SPECS[asset_name]
+
+    def _handler(request: Request) -> Response:
+        raw = read_asset_bytes(asset_name)
+        etag = _asset_etag(asset_name)
+        headers: dict[str, str] = {
+            "Cache-Control": "public, max-age=3600",
+            "ETag": etag,
+            "Access-Control-Allow-Origin": "*",
+            "Cross-Origin-Resource-Policy": "cross-origin",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if asset_name.endswith(".svg"):
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+            )
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        headers["Content-Length"] = str(len(raw))
+        body = b"" if request.method.upper() == "HEAD" else raw
+        return Response(content=body, status_code=200, media_type=content_type, headers=headers)
+
+    return _handler
 
 
 def _parse_trusted_networks(
@@ -212,8 +260,9 @@ class _ProxyHostOriginCORSFirewall:
         origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
         path = str(scope.get("path") or "/")
         method = str(scope.get("method") or "GET").upper()
+        is_public_asset = path in PUBLIC_ASSET_PATHS and method in ("GET", "HEAD", "OPTIONS")
 
-        if origin_bytes is not None:
+        if origin_bytes is not None and not is_public_asset:
             if not _origin_is_allowed(origin_str, self.issuer):
                 resp = JSONResponse(
                     {"error": "invalid_origin", "error_description": "Origin not permitted."},
@@ -237,6 +286,17 @@ class _ProxyHostOriginCORSFirewall:
                 return
 
         if method == "OPTIONS":
+            if is_public_asset:
+                asset_preflight = Response(
+                    status_code=204,
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                        "Access-Control-Max-Age": "3600",
+                    },
+                )
+                await asset_preflight(scope, receive, send)
+                return
             cors_headers: dict[str, str] = {
                 "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
                 "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
@@ -257,7 +317,7 @@ class _ProxyHostOriginCORSFirewall:
         mutated_scope["state"] = state_dict
 
         async def _send_with_cors(message: Any) -> None:
-            if message["type"] == "http.response.start":
+            if message["type"] == "http.response.start" and not is_public_asset:
                 headers = list(message.get("headers") or [])
                 headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
                 if origin_str:
@@ -415,6 +475,7 @@ def create_http_app(
                     app_data_dir=app_data_dir,
                     desktop_data_dir=desktop_data_dir,
                     projects_dir=projects_dir,
+                    public_issuer=issuer,
                 )
                 mgr = StreamableHTTPSessionManager(
                     app=mcp_srv,
@@ -441,6 +502,7 @@ def create_http_app(
                         app_data_dir=app_data_dir,
                         desktop_data_dir=desktop_data_dir,
                         projects_dir=projects_dir,
+                        public_issuer=issuer,
                     )
                     mgr = StreamableHTTPSessionManager(
                         app=mcp_srv,
@@ -462,8 +524,13 @@ def create_http_app(
         client_ip_getter=_client_ip,
         consent_renderer=consent_renderer,
     )
+    asset_routes = [
+        Route(route_path, endpoint=_make_public_asset_handler(asset_name), methods=["GET", "HEAD"])
+        for route_path, asset_name in PUBLIC_ASSET_ROUTE_MAP.items()
+    ]
     mcp_methods = ["GET", "HEAD", "POST", "DELETE"]
     routes = [
+        *asset_routes,
         *oauth_routes,
         Route("/", endpoint=mcp_endpoint, methods=mcp_methods),
         Route("/mcp", endpoint=mcp_endpoint, methods=mcp_methods),

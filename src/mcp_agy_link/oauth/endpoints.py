@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import hmac
-import html
 import ipaddress
 import json
 import re
@@ -36,6 +36,7 @@ from starlette.routing import Route
 
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
+from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
 from mcp_agy_link.store.state_db import StateDB, hash_token
 
 _MAX_DCR_URIS = 16
@@ -782,57 +783,6 @@ def _compute_csrf_hmac(
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _render_consent_html(
-    *,
-    client_name: str,
-    client_id: str,
-    redirect_uri: str,
-    code_challenge: str,
-    state: str | None,
-    resource: str,
-    csrf_token: str,
-    allow_yolo: bool,
-) -> str:
-    esc_name = html.escape(client_name, quote=True)
-    esc_cid = html.escape(client_id, quote=True)
-    esc_redir = html.escape(redirect_uri, quote=True)
-    esc_cc = html.escape(code_challenge, quote=True)
-    esc_res = html.escape(resource, quote=True)
-    esc_csrf = html.escape(csrf_token, quote=True)
-    state_input = (
-        f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
-        if state is not None
-        else ""
-    )
-    yolo_box = (
-        '<label><input type="checkbox" name="scope_yolo" value="agy:yolo" checked> '
-        "Enable Pathway 2: YOLO Mode (agy:yolo - Re-Approved Every Launch)</label><br>"
-        if allow_yolo
-        else ""
-    )
-    return (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>Link {esc_name} - mcp-agy-link</title></head><body>"
-        f"<h1>Authorize {esc_name}</h1>"
-        '<form method="post" action="/oauth/authorize">'
-        f'<input type="hidden" name="csrf_token" value="{esc_csrf}">'
-        f'<input type="hidden" name="client_id" value="{esc_cid}">'
-        f'<input type="hidden" name="redirect_uri" value="{esc_redir}">'
-        f'<input type="hidden" name="code_challenge" value="{esc_cc}">'
-        '<input type="hidden" name="code_challenge_method" value="S256">'
-        f'<input type="hidden" name="resource" value="{esc_res}">'
-        f"{state_input}"
-        '<label>Pairing Code: <input type="text" name="pairing_code" required></label><br>'
-        '<label><input type="checkbox" name="scope_read" value="agy:read" checked disabled>'
-        " Pathway 1: Low Permissions (agy:read)</label><br>"
-        f"{yolo_box}"
-        '<button type="submit" name="decision" value="approve">Approve</button>'
-        '<button type="submit" name="decision" value="deny">Deny</button>'
-        "</form></body></html>"
-    )
-
-
 def build_oauth_routes(
     provider: AgyOAuthProvider,
     rate_limiter: SlidingWindowRateLimiter,
@@ -841,7 +791,12 @@ def build_oauth_routes(
     consent_renderer: Callable[..., str] | None = None,
 ) -> list[Route]:
     """Create Starlette Routes for RFC 9728 / RFC 8414 / OIDC discovery and /oauth/*."""
-    render_html = consent_renderer or _render_consent_html
+    folder_name = provider.config.default_dir.name or str(provider.config.default_dir)
+    render_html: Callable[..., str] = (
+        consent_renderer
+        if consent_renderer is not None
+        else functools.partial(render_consent_page, default_dir_name=folder_name)
+    )
     issuer = provider.public_issuer
 
     async def protected_resource_metadata(_request: Request) -> JSONResponse:
@@ -863,7 +818,7 @@ def build_oauth_routes(
                 "token_endpoint": f"{issuer}/oauth/token",
                 "registration_endpoint": f"{issuer}/oauth/register",
                 "revocation_endpoint": f"{issuer}/oauth/revoke",
-                "logo_uri": f"{issuer}/assets/icon.svg",
+                "logo_uri": f"{issuer}/icon.svg",
                 "scopes_supported": provider.supported_scopes(),
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -1041,10 +996,9 @@ def build_oauth_routes(
                     headers={
                         "Cache-Control": "no-store",
                         "X-Frame-Options": "DENY",
-                        "Content-Security-Policy": (
-                            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                            "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
-                        ),
+                        "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "no-referrer",
+                        "Content-Security-Policy": CONSENT_CSP_HEADER,
                     },
                 )
                 resp.set_cookie(
