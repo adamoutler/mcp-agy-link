@@ -653,7 +653,7 @@ class RunnerDaemon:
                 await writer.wait_closed()
 
     async def start(self) -> None:
-        """Validate UID/inode, reconcile stale RUNNING rows, bind 0600 Unix socket, start scheduler."""
+        """Validate UID/inode, reconcile stale jobs, bind 0600 Unix socket, and start scheduler."""
         if not self.skip_uid_check and self.cli_db_path.exists():
             verify_uid_and_db_inode(self.cli_db_path)
         _ensure_socket_parent(self.socket_path)
