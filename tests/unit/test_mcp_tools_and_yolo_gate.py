@@ -574,11 +574,15 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
                     {"message": "slow background turn", "wait_seconds": 0},
                 )
                 assert started.isError is False
-                # Wait briefly for session_bound to bind UUID
-                await asyncio.sleep(0.1)
+                # Deterministically wait until runnerd binds conversation_uuid to the RUNNING job
+                for _ in range(60):
+                    if sdb_emb.get_runner_telemetry().active_turns:
+                        break
+                    await asyncio.sleep(0.05)
+                assert len(sdb_emb.get_runner_telemetry().active_turns) == 1
                 polled_conv = await cl.call_tool(
                     "get_conversation",
-                    {"conversation_id": "latest", "wait_seconds": 2},
+                    {"conversation_id": "latest", "wait_seconds": 5},
                 )
                 assert polled_conv.isError is False
                 assert "prompt=slow background turn" in _extract_text(polled_conv)
