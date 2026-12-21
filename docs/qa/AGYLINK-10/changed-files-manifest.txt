@@ -20,3 +20,4 @@ cf80a54cd0d776490ce96a20144c71fa3ce344eb67b15aa3fbe1835479933290  docs/qa/AGYLIN
 776a582d06bd15aa84e9af9e6c3f8ac5f8a7f38d330aa7ed4099fa5bf1eaa46a  docs/qa/AGYLINK-10/ui-specialist-review.md
 4a85e46b8339da22acfea0996b0a65037f108864537b05d8dd053f1ff701aa9b  docs/qa/AGYLINK-10/message-to-reality-checker.md
 7363113e27a415004dcd5ff3944818c1d45ed1d6f6549a853187002d62f3f858  docs/qa/AGYLINK-10/pair-cli-transcript.txt
+14fcc98edfb1a481b67837b82db8d8659c3c28e192e7f543889f768ad5f9d06c  docs/qa/AGYLINK-10/reality-checker-report.md
