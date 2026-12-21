@@ -18,14 +18,63 @@ When an idea strikes while chatting with Gemini App and you have available `agy`
 
 ---
 
-## Design Documents
+## 60-Second Quickstart (`uvx` / `pipx` / `python3`)
 
-1. **[01 - Deep Research Survey (Build vs. Find)](./docs/01-deep-research-survey.md)**
-   - 229-source ecosystem survey, `.101` `agy remote-control` coexistence proofs, `/proc/locks` bidirectional `presence/<uuid>.lock` (`FLOCK`) discovery, Ubuntu 24.04 AppArmor `bwrap` vs. Landlock ABI v8 findings, and Antigravity ToS Section 6 boundaries.
-2. **[02 - Product & Architecture Brainstorm (Personas A & B + Two-Pathway Flow)](./docs/02-brainstorm.md)**
-   - **Persona A** (60-second `uvx` Discord builder) and **Persona B** (Meatloaf-Bot + multi-host self-hosted architect), Low-Permissions vs. per-launch-approved YOLO mode, new-vs-existing chat and default-folder rules, and off-desk voice UX (`wait_seconds=8`, 2-sentence TTS lead, `MCP_AGY_WEBHOOK_URL`).
-3. **[03 - Unwavering Requirements, Security Architecture & Implementation Plan](./docs/03-architecture-and-implementation-plan.md)**
-   - `REQ-01` through `REQ-09`, the 7-tool `agy`-native MCP catalog, Low-Perm Landlock/vault isolation vs. full YOLO MCP-preserving execution, OAuth 2.1 Persistent Linking, `src/mcp_agy_link/` layout, and Milestones `M0` through `M4` (`AGYLINK-1`..`AGYLINK-12`).
+1. **Verify local Antigravity runtime, `$UID` alignment, and Landlock VFS sandbox:**
+   ```bash
+   uvx --no-build mcp-agy-link doctor --workspace ~/MeatloafBot
+   ```
+2. **Expose a persistent HTTPS origin for OAuth 2.1 Persistent Linking:**
+   - **Tailscale Funnel:** `tailscale funnel --bg 8787` (`https://<node>.<tailnet>.ts.net`)
+   - **Named Cloudflare Tunnel:** Configure `originRequest.httpHostHeader: <fqdn>` (or `--http-host-header <fqdn>`) -> `http://127.0.0.1:8787`. Avoid ephemeral `*.trycloudflare.com` quick tunnels because hostname rotation invalidates the OAuth 2.1 issuer on reboot.
+   - **Nginx Proxy Manager / Caddy:** Forward `Host` and `X-Forwarded-Proto: https` to `127.0.0.1:8787` and pass `--trusted-proxy <proxy-ip>` to `mcp-agy-link up`.
+3. **Start the Streamable HTTP `/mcp` server and open the 10-minute pairing window:**
+   ```bash
+   # Terminal 1: Start Streamable HTTP /mcp + OAuth 2.1 Persistent Linking server
+   uvx --no-build mcp-agy-link up \
+     --public-url https://agy.example.com \
+     --default-dir ~/MeatloafBot \
+     --bind 127.0.0.1 --port 8787
+
+   # Terminal 2: Run pre-flight checks and issue a single-use XXXX-XXXX pairing code
+   uvx --no-build mcp-agy-link pair \
+     --public-url https://agy.example.com \
+     --default-dir ~/MeatloafBot
+   ```
+4. **Link Google Gemini App (`https://gemini.google.com/devmode` or Connected Apps):**
+   - Add custom MCP connector URL `https://<your-domain>/mcp`.
+   - Enter the `XXXX-XXXX` code on the 375px mobile `/oauth/authorize` consent page and tap **Approve** (`agy:read` + `agy:yolo`, or uncheck `agy:yolo` for read-only linking).
+   - Inspect or revoke linked OAuth 2.1 clients anytime via `mcp-agy-link auth list` and `mcp-agy-link auth revoke {<client_id>|--all}`.
+
+---
+
+## 5-Second Local `stdio` Mode (Zero Tunnel - Claude Code & OpenAI Codex)
+
+```bash
+claude mcp add agy-link -- uvx --no-build mcp-agy-link stdio --default-dir ~/MeatloafBot
+```
+
+Local `stdio` clients share live job state, `when_quota_ready` scheduling, and `~/.gemini/antigravity-cli/presence/<uuid>.lock` coordination through the `0600` local `runnerd` Unix socket.
+
+---
+
+## Rootless Docker Deployment (`USER 1000:1000`)
+
+```bash
+docker build -t mcp-agy-link:local .
+
+docker run -d --name mcp-agy-link \
+  --user "$(id -u):$(id -g)" \
+  -p 127.0.0.1:8787:8787 \
+  -e MCP_AGY_PUBLIC_URL="https://agy.example.com" \
+  -e MCP_AGY_TRUSTED_PROXIES="172.17.0.1" \
+  -v "$HOME/.gemini:/home/agylink/.gemini" \
+  -v "$(which agy):/usr/local/bin/agy:ro" \
+  -v "$HOME/MeatloafBot:/workspace" \
+  -v mcp-agy-link-state:/var/lib/mcp-agy-link/state \
+  mcp-agy-link:local \
+  up --bind 0.0.0.0 --port 8787 --public-url https://agy.example.com
+```
 
 ---
 
@@ -38,3 +87,20 @@ When an idea strikes while chatting with Gemini App and you have available `agy`
 5. **`list_conversations` (`readOnlyHint: true`):** Lists `--default-dir`, discovered projects, and top-level user threads (`"<Human Title>" (UUID: <uuid>)`).
 6. **`search_brain` (`readOnlyHint: true`):** Dual-home SQLite FTS5 (`conversations_fts` + `brain/*.md` fallback) returning `"<Human Title>" (UUID: <uuid>)` excerpts.
 7. **`get_quota_status` (`readOnlyHint: true`):** Zero-token `agy usage --json` remaining percentages, reset countdowns, active `runnerd` turns, and `when_quota_ready` queue depth.
+
+---
+
+## Design Documents & Verification Gates
+
+- **[01 - Deep Research Survey (Build vs. Find)](./docs/01-deep-research-survey.md)**
+- **[02 - Product & Architecture Brainstorm (Personas A & B + Two-Pathway Flow)](./docs/02-brainstorm.md)**
+- **[03 - Unwavering Requirements, Security Architecture & Implementation Plan](./docs/03-architecture-and-implementation-plan.md)**
+- **Local Verification Suite:**
+  ```bash
+  uv run python scripts/check_no_sigkill.py
+  uv run python scripts/check_licenses.py --include-dev
+  uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
+  uv run mypy --strict src tests scripts
+  uv run pytest -W error --cov=mcp_agy_link --cov=scripts --cov-branch
+  uv run python scripts/verify_live_e2e.py docs/qa/AGYLINK-12
+  ```

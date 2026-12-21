@@ -32,10 +32,10 @@ _AUTH_HEADER_RE = re.compile(
 )
 _QUOTED_COOKIE_RE = re.compile(
     r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))"""
-    r"""(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
+    r"""(?!\[REDACTED\](?:\\"|["']))(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
 )
 _COOKIE_HEADER_RE = re.compile(
-    r"""(?i)((?:(?<=\\[nrt])|\b)(?:Set-Cookie|Cookie)\s*:\s*)(?!["'\\])"""
+    r"""(?i)((?:(?<=\\[nrt])|\b)(?:Set-Cookie|Cookie)\s*:\s*)(?!\s|["'\\]|\[REDACTED\](?:[\r\n]|$))"""
     r"""(?:(?!\\[nrt"'])[^"'\r\n])+"""
 )
 
@@ -58,7 +58,7 @@ _URL_USERINFO_RE = re.compile(
 )
 _URL_QUERY_CRED_RE = re.compile(
     r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)"""
-    r"""[^&#\s"'\r\n\\)>\]]+"""
+    r"""(?!\[REDACTED\])[^&#\s"'\r\n\\)>\]]+"""
 )
 
 # Stage 2: PEM blocks, JSON/dict credential fields, URL-encoded & Base64-wrapped payloads.
@@ -67,19 +67,19 @@ _PEM_END_PREFIX = "-----END "
 _PEM_SUFFIX = "PRIVATE KEY-----"
 _JSON_CRED_RE = re.compile(
     r'(?i)("(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?:\\[^\r\n]|[^"\\\r\n])*(")'
+    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?!\[REDACTED\]")(?:\\[^\r\n]|[^"\\\r\n])*(")'
 )
 _SINGLE_QUOTED_CRED_RE = re.compile(
     r"(?i)('(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
-    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?:\\[^\r\n]|[^'\\\r\n])*(')"
+    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?!\[REDACTED\]')(?:\\[^\r\n]|[^'\\\r\n])*(')"
 )
 _ESCAPED_JSON_CRED_RE = re.compile(
     r'(?i)(\\"(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?:(?!\\")[^\r\n])*(\\")'
+    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?!\[REDACTED\]\\")(?:(?!\\")[^\r\n])*(\\")'
 )
 _URLENCODED_CRED_RE = re.compile(
     r"""(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"""
-    r"""|password|secret|antigravity-oauth-token)%3D)[^\s&#"'\r\n\\)>\]]+"""
+    r"""|password|secret|antigravity-oauth-token)%3D)(?!\[REDACTED\]|%5BREDACTED%5D)[^\s&#"'\r\n\\)>\]]+"""
 )
 _URLENCODED_JSON_CRED_RE = re.compile(
     r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"

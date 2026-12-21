@@ -313,9 +313,59 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                     )
                     assert bad_pair.status_code == 403
 
-                    # Valid approval issues 302 with verbatim 1500-byte state & ?keep=1&blank=
+                    # Cross-site sandboxed iframe POST with Origin: null is blocked (403)
+                    cross_site_null = await tls_client.post(
+                        "/oauth/authorize",
+                        headers={
+                            "Origin": "null",
+                            "Sec-Fetch-Site": "cross-site",
+                            "Sec-Fetch-Mode": "navigate",
+                        },
+                        data={
+                            "csrf_token": csrf_tok,
+                            "client_id": client_id,
+                            "redirect_uri": redir_target,
+                            "code_challenge": challenge,
+                            "code_challenge_method": "S256",
+                            "state": big_state,
+                            "resource": "https://agy.hackedyour.info/mcp",
+                            "pairing_code": pair_code,
+                            "scope_yolo": "agy:yolo",
+                            "decision": "approve",
+                        },
+                    )
+                    assert cross_site_null.status_code == 403
+                    assert "access-control-allow-origin" not in cross_site_null.headers
+
+                    # Origin: null on /mcp remains strictly blocked (403)
+                    mcp_null = await tls_client.post(
+                        "/mcp",
+                        headers={
+                            "Origin": "null",
+                            "Sec-Fetch-Site": "same-origin",
+                            "Sec-Fetch-Mode": "navigate",
+                        },
+                    )
+                    assert mcp_null.status_code == 403
+
+                    # Same-origin Chromium form POST with Origin: null + Sec-Fetch-Site: same-origin
+                    # + Sec-Fetch-Mode: navigate issues 302 with verbatim 1500-byte state & zero
+                    # Access-Control-Allow-Origin: null reflection!
+                    assert (
+                        "form-action 'self' https://oauth-redirect.googleusercontent.com"
+                        " https://myaccount.google.com https://gemini.google.com"
+                        " https://accounts.google.com https://vertexaisearch.cloud.google.com;"
+                        in auth_get.headers["content-security-policy"]
+                    )
+                    assert auth_get.headers["referrer-policy"] == "same-origin"
                     auth_post = await tls_client.post(
                         "/oauth/authorize",
+                        headers={
+                            "Origin": "null",
+                            "Sec-Fetch-Site": "same-origin",
+                            "Sec-Fetch-Mode": "navigate",
+                            "Sec-Fetch-Dest": "document",
+                        },
                         data={
                             "csrf_token": csrf_tok,
                             "client_id": client_id,
@@ -330,6 +380,8 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                         },
                     )
                     assert auth_post.status_code == 302
+                    assert auth_post.headers["referrer-policy"] == "no-referrer"
+                    assert "access-control-allow-origin" not in auth_post.headers
                     loc = auth_post.headers["location"]
                     assert "?keep=1&blank=&code=" in loc
                     loc_qs = dict(
@@ -1192,6 +1244,16 @@ async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
                 )
             ).status_code == 200
             assert (await cl.options("/mcp")).status_code == 204
+            # Multiple Origin headers smuggled -> 403 invalid_origin
+            dup_orig_req = cl.build_request(
+                "GET",
+                "/.well-known/oauth-protected-resource",
+                headers=[
+                    ("Origin", "http://127.0.0.1:8787"),
+                    ("Origin", "https://evil.attacker.tld"),
+                ],
+            )
+            assert (await cl.send(dup_orig_req)).status_code == 403
             assert (
                 await cl.post(
                     "/oauth/authorize",

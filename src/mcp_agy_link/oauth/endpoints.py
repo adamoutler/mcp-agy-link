@@ -36,7 +36,11 @@ from starlette.routing import Route
 
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
-from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
+from mcp_agy_link.oauth.consent_ui import (
+    CONSENT_CSP_HEADER,
+    build_consent_csp_header,
+    render_consent_page,
+)
 from mcp_agy_link.store.state_db import StateDB, hash_token
 
 _MAX_DCR_URIS = 16
@@ -997,8 +1001,11 @@ def build_oauth_routes(
                         "Cache-Control": "no-store",
                         "X-Frame-Options": "DENY",
                         "X-Content-Type-Options": "nosniff",
-                        "Referrer-Policy": "no-referrer",
-                        "Content-Security-Policy": CONSENT_CSP_HEADER,
+                        "Referrer-Policy": "same-origin",
+                        "Content-Security-Policy": (
+                            build_consent_csp_header(redirect_uri, issuer=issuer)
+                            or CONSENT_CSP_HEADER
+                        ),
                     },
                 )
                 resp.set_cookie(
@@ -1065,7 +1072,7 @@ def build_oauth_routes(
                 return RedirectResponse(
                     append_query_params_verbatim(redirect_uri, err_q),
                     status_code=302,
-                    headers={"Cache-Control": "no-store"},
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
                 )
 
             pairing_code = form_map.get("pairing_code") or ""
@@ -1092,7 +1099,7 @@ def build_oauth_routes(
             return RedirectResponse(
                 append_query_params_verbatim(redirect_uri, ok_q),
                 status_code=302,
-                headers={"Cache-Control": "no-store"},
+                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
             )
         except OAuthFlowError as exc:
             return _json_no_store(

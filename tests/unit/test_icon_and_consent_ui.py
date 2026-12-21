@@ -32,7 +32,11 @@ from mcp_agy_link.assets import (
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.mcp_server.http_app import PUBLIC_ASSET_ROUTE_MAP, create_http_app
 from mcp_agy_link.mcp_server.server import create_mcp_server
-from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
+from mcp_agy_link.oauth.consent_ui import (
+    CONSENT_CSP_HEADER,
+    build_consent_csp_header,
+    render_consent_page,
+)
 from mcp_agy_link.oauth.endpoints import compute_s256_challenge
 from mcp_agy_link.runner.client import RunnerClient
 from mcp_agy_link.store.state_db import StateDB, hash_token
@@ -130,9 +134,10 @@ def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> Non
     assert len(stdio_icons) == 2
     assert stdio_icons[0].src.startswith("data:image/svg+xml;base64,")
     http_icons = build_server_icons("https://agy.hackedyour.info/")
-    assert len(http_icons) == 4
-    assert http_icons[0].src == "https://agy.hackedyour.info/icon.svg"
-    assert http_icons[3].sizes == ["512x512"]
+    assert len(http_icons) == 5
+    assert http_icons[0].src.startswith("data:image/svg+xml;base64,")
+    assert http_icons[2].src == "https://agy.hackedyour.info/icon.svg"
+    assert http_icons[4].sizes == ["512x512"]
 
 
 @pytest.mark.asyncio
@@ -161,9 +166,9 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
         async with create_connected_server_and_client_session(mcp_srv) as session:
             init_res = await session.initialize()
             assert init_res.serverInfo.icons is not None
-            assert len(init_res.serverInfo.icons) == 4
-            assert init_res.serverInfo.icons[0].mimeType == "image/svg+xml"
-            assert init_res.serverInfo.icons[1].mimeType == "image/png"
+            assert len(init_res.serverInfo.icons) == 5
+            assert init_res.serverInfo.icons[0].src.startswith("data:image/svg+xml;base64,")
+            assert init_res.serverInfo.icons[1].src.startswith("data:image/png;base64,")
 
         # 2. Verify all public HTTP icon routes + CORS `*` + ETag 304 + RFC 8414 `logo_uri`
         app = create_http_app(
@@ -239,7 +244,13 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
                 },
             )
             assert consent.status_code == 200
-            assert consent.headers["content-security-policy"] == CONSENT_CSP_HEADER
+            assert consent.headers["content-security-policy"] == build_consent_csp_header(
+                xss_redir, issuer="https://agy.hackedyour.info"
+            )
+            assert (
+                "form-action 'self' http://localhost:8080;"
+                in (consent.headers["content-security-policy"])
+            )
             assert consent.headers["x-frame-options"] == "DENY"
             body = consent.text
             assert "<script>alert(1)</script>" not in body
@@ -265,6 +276,24 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
     assert "scope_read" in no_yolo_html
     assert "scope_yolo" not in no_yolo_html
     assert 'name="state"' not in no_yolo_html
+
+    # 5. Verify build_consent_csp_header edge cases (None, bad scheme, userinfo, bad port,
+    #    no host, IPv6, unsafe netloc chars, and same-issuer deduplication)
+    assert build_consent_csp_header(None) == CONSENT_CSP_HEADER
+    assert build_consent_csp_header("ftp://example.com/cb") == CONSENT_CSP_HEADER
+    assert build_consent_csp_header("https://u:p@example.com/cb") == CONSENT_CSP_HEADER
+    assert build_consent_csp_header("https://example.com:abc/cb") == CONSENT_CSP_HEADER
+    assert build_consent_csp_header("https:///cb") == CONSENT_CSP_HEADER
+    assert build_consent_csp_header("https://exa;mple.com/cb") == CONSENT_CSP_HEADER
+    assert (
+        build_consent_csp_header(
+            "https://agy.hackedyour.info/cb", issuer="https://agy.hackedyour.info"
+        )
+        == CONSENT_CSP_HEADER
+    )
+    assert "form-action 'self' http://[::1]:8080;" in build_consent_csp_header(
+        "http://[::1]:8080/cb", issuer="https://agy.hackedyour.info"
+    )
 
 
 def test_built_wheel_bundles_all_brand_assets() -> None:

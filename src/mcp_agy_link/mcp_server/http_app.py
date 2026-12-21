@@ -256,34 +256,58 @@ class _ProxyHostOriginCORSFirewall:
             await resp(scope, receive, send)
             return
 
-        origin_bytes = hdr_map.get(b"origin")
+        origin_headers = [v for k, v in raw_headers if k.lower() == b"origin"]
+        if len(origin_headers) > 1:
+            resp = JSONResponse(
+                {
+                    "error": "invalid_origin",
+                    "error_description": "Multiple Origin headers rejected.",
+                },
+                status_code=403,
+            )
+            await resp(scope, receive, send)
+            return
+
+        origin_bytes = origin_headers[0] if origin_headers else None
         origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
         path = str(scope.get("path") or "/")
         method = str(scope.get("method") or "GET").upper()
         is_public_asset = path in PUBLIC_ASSET_PATHS and method in ("GET", "HEAD", "OPTIONS")
+        sec_fetch_site = hdr_map.get(b"sec-fetch-site", b"").decode("latin-1").strip().lower()
+        sec_fetch_mode = hdr_map.get(b"sec-fetch-mode", b"").decode("latin-1").strip().lower()
 
         if origin_bytes is not None and not is_public_asset:
-            if not _origin_is_allowed(origin_str, self.issuer):
-                resp = JSONResponse(
-                    {"error": "invalid_origin", "error_description": "Origin not permitted."},
-                    status_code=403,
-                )
-                await resp(scope, receive, send)
-                return
-            if (
+            is_same_origin_null_form_post = (
                 path == "/oauth/authorize"
                 and method == "POST"
-                and origin_str.rstrip("/").lower() != self.issuer.lower()
-            ):
-                resp = JSONResponse(
-                    {
-                        "error": "invalid_origin",
-                        "error_description": "Cross-origin POST to /oauth/authorize denied.",
-                    },
-                    status_code=403,
-                )
-                await resp(scope, receive, send)
-                return
+                and origin_str.lower() == "null"
+                and sec_fetch_site == "same-origin"
+                and sec_fetch_mode == "navigate"
+            )
+            if not is_same_origin_null_form_post:
+                if not _origin_is_allowed(origin_str, self.issuer):
+                    resp = JSONResponse(
+                        {"error": "invalid_origin", "error_description": "Origin not permitted."},
+                        status_code=403,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                if (
+                    path == "/oauth/authorize"
+                    and method == "POST"
+                    and origin_str.rstrip("/").lower() != self.issuer.lower()
+                ):
+                    resp = JSONResponse(
+                        {
+                            "error": "invalid_origin",
+                            "error_description": "Cross-origin POST to /oauth/authorize denied.",
+                        },
+                        status_code=403,
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        cors_reflect_origin = origin_str if origin_str and origin_str.lower() != "null" else ""
 
         if method == "OPTIONS":
             if is_public_asset:
@@ -303,8 +327,8 @@ class _ProxyHostOriginCORSFirewall:
                 "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
                 "Access-Control-Max-Age": "600",
             }
-            if origin_str:
-                cors_headers["Access-Control-Allow-Origin"] = origin_str
+            if cors_reflect_origin:
+                cors_headers["Access-Control-Allow-Origin"] = cors_reflect_origin
                 cors_headers["Vary"] = "Origin"
             preflight = Response(status_code=204, headers=cors_headers)
             await preflight(scope, receive, send)
@@ -320,8 +344,8 @@ class _ProxyHostOriginCORSFirewall:
             if message["type"] == "http.response.start" and not is_public_asset:
                 headers = list(message.get("headers") or [])
                 headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
-                if origin_str:
-                    headers.append((b"access-control-allow-origin", origin_str.encode()))
+                if cors_reflect_origin:
+                    headers.append((b"access-control-allow-origin", cors_reflect_origin.encode()))
                     headers.append((b"vary", b"Origin"))
                 message = {**message, "headers": headers}
             await send(message)

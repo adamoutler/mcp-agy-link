@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import re
+import urllib.parse
 
 from mcp_agy_link.assets import icon_svg_markup
 from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
@@ -15,6 +17,77 @@ CONSENT_CSP_HEADER = (
     "frame-ancestors 'none'; "
     "base-uri 'none'"
 )
+
+_SAFE_CSP_NETLOC_RE = re.compile(r"^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$")
+_GOOGLE_OAUTH_REDIRECT_HOST_RE = re.compile(
+    r"^oauth-redirect(?:-[a-z0-9-]+)?\.googleusercontent\.com$"
+)
+_GOOGLE_CALLBACK_CHAIN_ORIGINS: tuple[str, ...] = (
+    "https://myaccount.google.com",
+    "https://gemini.google.com",
+    "https://accounts.google.com",
+    "https://vertexaisearch.cloud.google.com",
+)
+
+
+def build_consent_csp_header(
+    redirect_uri: str | None = None,
+    *,
+    issuer: str | None = None,
+) -> str:
+    """Build strict consent CSP header including validated ``redirect_uri`` in ``form-action``.
+
+    Under W3C CSP3 and Chromium Blink, ``form-action`` governs not only the initial
+    ``<form method="post" action="/oauth/authorize">`` submission target, it also governs
+    EVERY ``302 Found`` hop in the post-submission redirect chain! When Google Account
+    Linking receives ``302 -> https://oauth-redirect.googleusercontent.com/r/...``,
+    Google's endpoint responds with a second ``302`` hop back to
+    ``https://myaccount.google.com/...`` / ``https://gemini.google.com/...``. Including
+    the client's validated ``redirect_uri`` origin (plus Google's downstream account-linking
+    origins when ``redirect_uri`` is a Google ``oauth-redirect*.googleusercontent.com`` URI)
+    unblocks the complete multi-hop OAuth 2.1 callback chain cleanly.
+    """
+    if not redirect_uri:
+        return CONSENT_CSP_HEADER
+    parsed = urllib.parse.urlsplit(redirect_uri.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or parsed.username or parsed.password:
+        return CONSENT_CSP_HEADER
+    try:
+        port = parsed.port
+    except ValueError:
+        return CONSENT_CSP_HEADER
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return CONSENT_CSP_HEADER
+    host_tok = f"[{host}]" if ":" in host else host
+    netloc = f"{host_tok}:{port}" if port is not None else host_tok
+    if not _SAFE_CSP_NETLOC_RE.fullmatch(netloc):
+        return CONSENT_CSP_HEADER
+    redirect_origin = f"{scheme}://{netloc}"
+    clean_issuer = issuer.strip().rstrip("/").lower() if issuer else ""
+    extra_origins: list[str] = []
+    if redirect_origin != clean_issuer:
+        extra_origins.append(redirect_origin)
+    if scheme == "https" and (
+        _GOOGLE_OAUTH_REDIRECT_HOST_RE.fullmatch(host)
+        or host in ("gemini.google.com", "vertexaisearch.cloud.google.com")
+    ):
+        for g_orig in _GOOGLE_CALLBACK_CHAIN_ORIGINS:
+            if g_orig not in extra_origins and g_orig != clean_issuer:
+                extra_origins.append(g_orig)
+    if not extra_origins:
+        return CONSENT_CSP_HEADER
+    joined = " ".join(extra_origins)
+    return (
+        "default-src 'none'; "
+        "img-src 'self' data:; "
+        "style-src 'unsafe-inline'; "
+        f"form-action 'self' {joined}; "
+        "frame-ancestors 'none'; "
+        "base-uri 'none'"
+    )
+
 
 _CONSENT_CSS = """
 :root {
