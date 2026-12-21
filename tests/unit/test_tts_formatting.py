@@ -48,11 +48,37 @@ def test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead() -> None:
 
 
 def test_format_tts_reply_redacts_and_spotlights_untrusted_body() -> None:
-    """Untrusted body is redacted and wrapped in a workspace-labeled nonce fence."""
-    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title="Secret Check")
+    """Untrusted body, lead_summary, and ref.title are redacted and wrapped in a nonce fence."""
     secret = "gh" + "p_" + "Z" * 36
-    out = format_tts_reply("Done.", ref, untrusted_body=f"Token: {secret}")
+    ref = ConversationRef(uuid="f8d47a14-77b3-4ea0-b576-290f1b857a3d", title=f"Title {secret}")
+    out = format_tts_reply(f"Done {secret}.", ref, untrusted_body=f"Token: {secret}")
     assert secret not in out
     assert "[REDACTED]" in out
+    assert "f8d47a14-77b3-4ea0-b576-290f1b857a3d" in out
     assert 'source="workspace">' in out
     assert "</untrusted_workspace_data>" in out
+
+    empty_body_out = format_tts_reply("Clean.", ref, untrusted_body="")
+    assert 'source="workspace">' in empty_body_out
+
+
+def test_format_tts_reply_drops_table_rows_and_fenced_code_bodies() -> None:
+    """Markdown table rows, separator rows, and fenced code bodies are dropped before capping."""
+    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Tables")
+    lead = (
+        "Summary sentence one.\n"
+        "| Col1 | Col2 |\n"
+        "| :--- | ---: |\n"
+        "| val1 | val2 |\n"
+        "```python\n"
+        "print('secret_code_body')\n"
+        "```\n"
+        "Summary sentence two."
+    )
+    out = format_tts_reply(lead, ref)
+    lead_line = out.split("\n\n", maxsplit=1)[0]
+    assert "Summary sentence one." in lead_line
+    assert "Summary sentence two." in lead_line
+    assert "Col1" not in lead_line
+    assert "val1" not in lead_line
+    assert "secret_code_body" not in lead_line

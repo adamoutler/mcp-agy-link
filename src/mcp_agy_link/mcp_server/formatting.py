@@ -8,7 +8,10 @@ from mcp_agy_link.models import ConversationRef
 from mcp_agy_link.security.redactor import redact
 from mcp_agy_link.security.spotlight import wrap_untrusted
 
+_FENCED_BLOCK_RE = re.compile(r"(?ms)^[ \t]*(?:```|~~~)[^\n]*\n.*?(?:^[ \t]*(?:```|~~~)[ \t]*$|\Z)")
 _CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*|~~~[a-zA-Z0-9_-]*")
+_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
+_TABLE_SEP_RE = re.compile(r"(?m)^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|?)+[ \t]*$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _MAX_LEAD_CHARS = 280
@@ -16,9 +19,13 @@ _MAX_LEAD_SENTENCES = 2
 
 
 def _clean_lead(lead_summary: str) -> str:
-    """Normalize dashes, strip Markdown pipes/fences, and cap to <=2 sentences / <=280 chars."""
-    cleaned = lead_summary.replace("\u2014", " - ").replace("\u2013", " - ")
+    """Redact, normalize dashes, drop fenced code/tables, and cap to <=2 sentences / <=280 chars."""
+    cleaned = redact(lead_summary)
+    cleaned = _FENCED_BLOCK_RE.sub(" ", cleaned)
     cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
+    cleaned = _TABLE_ROW_RE.sub(" ", cleaned)
+    cleaned = _TABLE_SEP_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
     cleaned = cleaned.replace("|", " ")
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     if not cleaned:
@@ -38,7 +45,8 @@ def format_tts_reply(
 ) -> str:
     """Format a TTS-friendly reply with canonical conversation ref and spotlighted body."""
     lead = _clean_lead(lead_summary)
-    canonical = ref.format_canonical()
+    safe_ref = ConversationRef(uuid=ref.uuid, title=redact(ref.title))
+    canonical = safe_ref.format_canonical()
     header = f"{lead}\n\n{canonical}" if lead else canonical
     if untrusted_body is None:
         return header

@@ -6,18 +6,27 @@ import html
 import re
 import secrets
 
-_CLOSING_TAG_RE = re.compile(r"<\s*/\s*untrusted_workspace_data", re.IGNORECASE)
+_SPOOFED_TAG_RE = re.compile(
+    r"<\s*(/?)\s*untrusted_workspace_data([^>\r\n]*)(>?)",
+    re.IGNORECASE,
+)
+
+
+def _neutralize_tag(match: re.Match[str]) -> str:
+    slash, attrs, closing = match.group(1), match.group(2), match.group(3)
+    end = "&gt;" if closing else ""
+    return f"&lt;{slash}untrusted_workspace_data{attrs}{end}"
 
 
 def wrap_untrusted(payload: str, source_label: str) -> str:
     """Wrap untrusted text in a nonce-fenced ``<untrusted_workspace_data>`` block.
 
-    Neutralizes closing-tag breakout attempts and escapes attribute quotes in
-    ``source_label``.
+    Neutralizes opening and closing ``untrusted_workspace_data`` tag breakout
+    attempts and escapes attribute quotes in ``source_label``.
     """
     nonce = secrets.token_hex(16)
     safe_label = html.escape(source_label, quote=True)
-    neutralized = _CLOSING_TAG_RE.sub("&lt;/untrusted_workspace_data", payload)
+    neutralized = _SPOOFED_TAG_RE.sub(_neutralize_tag, payload)
     return (
         f'<untrusted_workspace_data nonce="{nonce}" source="{safe_label}">\n'
         f"{neutralized}\n"
