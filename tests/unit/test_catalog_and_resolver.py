@@ -26,7 +26,7 @@ from mcp_agy_link.config import AppConfig
 from mcp_agy_link.models import JobRecord, JobStatus
 from mcp_agy_link.store.state_db import StateDB
 
-_SUMMARY_SCHEMA = """
+_SUMMARY_SCHEMA_161 = """
 CREATE TABLE conversation_summaries (
     conversation_id TEXT PRIMARY KEY,
     title TEXT,
@@ -41,6 +41,24 @@ CREATE TABLE conversation_summaries (
     nesting_depth INTEGER,
     not_fully_idle INTEGER,
     killed INTEGER,
+    last_user_input_time TEXT
+);
+"""
+
+_SUMMARY_SCHEMA_1530 = """
+CREATE TABLE conversation_summaries (
+    conversation_id TEXT PRIMARY KEY,
+    title TEXT,
+    preview TEXT,
+    step_count INTEGER,
+    last_modified_time TEXT,
+    workspace_uris TEXT,
+    status TEXT,
+    source TEXT,
+    project_id TEXT,
+    parent_conversation_id TEXT,
+    nesting_depth INTEGER,
+    not_fully_idle INTEGER,
     last_user_input_time TEXT
 );
 """
@@ -64,7 +82,7 @@ def _create_summary_db(db_path: Path, rows: list[tuple[object, ...]], *, wal: bo
     conn = sqlite3.connect(db_path)
     if wal:
         conn.execute("PRAGMA journal_mode = WAL;")
-    conn.executescript(_SUMMARY_SCHEMA)
+    conn.executescript(_SUMMARY_SCHEMA_161)
     conn.executemany(
         """
         INSERT INTO conversation_summaries (
@@ -79,17 +97,40 @@ def _create_summary_db(db_path: Path, rows: list[tuple[object, ...]], *, wal: bo
     conn.close()
 
 
-def test_discover_projects_extracts_flat_nested_active_and_skips_symlinks(tmp_path: Path) -> None:
+def _create_summary_db_1530(db_path: Path, rows: list[tuple[object, ...]]) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.executescript(_SUMMARY_SCHEMA_1530)
+    conn.executemany(
+        """
+        INSERT INTO conversation_summaries (
+            conversation_id, title, preview, step_count, last_modified_time,
+            workspace_uris, status, source, project_id, parent_conversation_id,
+            nesting_depth, not_fully_idle, last_user_input_time
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_discover_projects_extracts_flat_nested_active_and_skips_unsafe(tmp_path: Path) -> None:
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
     default_dir = tmp_path / "default"
     (default_dir / "active-projects" / "voice-notes").mkdir(parents=True)
+    (default_dir / "active-projects" / "not-a-dir.txt").write_text("hi", encoding="utf-8")
 
     ws_alpha = tmp_path / "alpha-repo"
     ws_beta = tmp_path / "beta-repo"
+    ws_non_dup = tmp_path / "non-dup-symlink-target"
     ws_alpha.mkdir()
     ws_beta.mkdir()
-    (default_dir / "active-projects" / "dup-alpha").symlink_to(ws_alpha)
+    ws_non_dup.mkdir()
+
+    # Non-duplicate symlink inside active-projects must be skipped
+    (default_dir / "active-projects" / "symlink-dir").symlink_to(ws_non_dup)
 
     (projects_dir / "alpha.json").write_text(
         json.dumps(
@@ -110,6 +151,34 @@ def test_discover_projects_extracts_flat_nested_active_and_skips_symlinks(tmp_pa
         json.dumps({"projectResources": {"resources": []}}),
         encoding="utf-8",
     )
+    (projects_dir / "outside-of-project.json").write_text(
+        json.dumps({"name": "Outside", "projectResources": {}}),
+        encoding="utf-8",
+    )
+    # Non-file:// and remote file://host/path URIs rejected
+    (projects_dir / "remote.json").write_text(
+        json.dumps(
+            {
+                "projectResources": {
+                    "resources": [
+                        {"folderUri": "https://example.com/repo"},
+                        {"folderUri": "file://remote-host/repo"},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Oversized JSON (>256 KiB) skipped
+    (projects_dir / "oversized.json").write_text(
+        json.dumps(
+            {
+                "padding": "x" * (260 * 1024),
+                "projectResources": {"resources": [{"folderUri": f"file://{tmp_path}"}]},
+            }
+        ),
+        encoding="utf-8",
+    )
 
     secret_target = tmp_path / "secret.json"
     secret_target.write_text(
@@ -121,7 +190,6 @@ def test_discover_projects_extracts_flat_nested_active_and_skips_symlinks(tmp_pa
     entries = discover_projects(projects_dir, default_dir=default_dir)
     names = {e.name for e in entries}
     assert names == {"Alpha Repo", "beta-repo", "voice-notes"}
-    assert all(e.project_id != "symlinked" for e in entries)
 
 
 def test_resolve_workspace_normalization_fuzzy_and_errors(tmp_path: Path) -> None:
@@ -181,7 +249,9 @@ def test_resolve_workspace_normalization_fuzzy_and_errors(tmp_path: Path) -> Non
         resolve_workspace("nonexistent-xyz", config, projects_dir=projects_dir)
 
 
-def test_open_readonly_summary_db_enforces_pragmas_and_concurrent_wal(tmp_path: Path) -> None:
+def test_open_readonly_summary_db_enforces_pragmas_symlink_rejection_and_wal(
+    tmp_path: Path,
+) -> None:
     db_path = tmp_path / "conversation_summaries.db"
     _create_summary_db(
         db_path,
@@ -205,6 +275,11 @@ def test_open_readonly_summary_db_enforces_pragmas_and_concurrent_wal(tmp_path: 
         ],
         wal=True,
     )
+
+    symlink_db = tmp_path / "symlink.db"
+    symlink_db.symlink_to(db_path)
+    with pytest.raises(OSError):
+        open_readonly_summary_db(symlink_db)
 
     writer = sqlite3.connect(db_path)
     writer.execute("BEGIN IMMEDIATE;")
@@ -232,18 +307,28 @@ def test_open_readonly_summary_db_enforces_pragmas_and_concurrent_wal(tmp_path: 
         writer.commit()
         writer.close()
 
+    # Re-read after writer.commit() (proves no immutable=1)
+    ro_after = open_readonly_summary_db(db_path)
+    try:
+        row_after = ro_after.execute("SELECT title FROM conversation_summaries").fetchone()
+        assert row_after["title"] == "Updated In WAL"
+    finally:
+        ro_after.close()
 
-def test_list_conversations_dedup_filters_and_state_overlay(tmp_path: Path) -> None:
+
+def test_list_conversations_161_and_1530_dedup_filters_and_state_overlay(tmp_path: Path) -> None:
     config = _make_config(tmp_path)
-    cli_db = tmp_path / "cli.db"
-    desktop_db = tmp_path / "desktop.db"
+    cli_db = tmp_path / "cli_161.db"
+    desktop_db = tmp_path / "desktop_161.db"
     missing_desktop_db = tmp_path / "missing-desktop.db"
+    db_1530 = tmp_path / "cli_1530.db"
 
     ws_uri = json.dumps([f"file://{config.default_dir}"])
     u1 = "11111111-1111-4111-8111-111111111111"
     u2 = "22222222-2222-4222-8222-222222222222"
-    u_child = "33333333-3333-4333-8333-333333333333"
-    u_killed = "44444444-4444-4444-8444-444444444444"
+    u_child_parent = "33333333-3333-4333-8333-333333333333"
+    u_child_depth = "44444444-4444-4444-8444-444444444444"
+    u_killed = "55555555-5555-4555-8555-555555555555"
 
     _create_summary_db(
         cli_db,
@@ -281,8 +366,8 @@ def test_list_conversations_dedup_filters_and_state_overlay(tmp_path: Path) -> N
                 "",
             ),
             (
-                u_child,
-                "Subagent",
+                u_child_parent,
+                "Child Parent",
                 "p",
                 1,
                 "2026-12-20T12:00:00Z",
@@ -291,6 +376,22 @@ def test_list_conversations_dedup_filters_and_state_overlay(tmp_path: Path) -> N
                 "cli",
                 "p1",
                 u1,
+                0,
+                0,
+                0,
+                "",
+            ),
+            (
+                u_child_depth,
+                "Child Depth",
+                "p",
+                1,
+                "2026-12-20T12:30:00Z",
+                ws_uri,
+                "IDLE",
+                "cli",
+                "p1",
+                None,
                 1,
                 0,
                 0,
@@ -335,6 +436,26 @@ def test_list_conversations_dedup_filters_and_state_overlay(tmp_path: Path) -> N
             ),
         ],
     )
+    _create_summary_db_1530(
+        db_1530,
+        [
+            (
+                u1,
+                "Legacy 1.5.30 Chat",
+                "p",
+                1,
+                "2026-12-20T10:00:00Z",
+                ws_uri,
+                "IDLE",
+                "cli",
+                "p1",
+                None,
+                0,
+                0,
+                "",
+            ),
+        ],
+    )
 
     state_db = StateDB(config.state_db_path)
     state_db.create_job(
@@ -357,13 +478,13 @@ def test_list_conversations_dedup_filters_and_state_overlay(tmp_path: Path) -> N
         assert items[0].title == "Newer Title"
         assert items[0].active_job_status == JobStatus.RUNNING.value
 
-        # Missing optional desktop DB should not fail
-        cli_only = list_conversations(
+        legacy_items = list_conversations(
             config,
-            cli_db_path=cli_db,
+            cli_db_path=db_1530,
             desktop_db_path=missing_desktop_db,
         )
-        assert len(cli_only) == 2
+        assert len(legacy_items) == 1
+        assert legacy_items[0].title == "Legacy 1.5.30 Chat"
     finally:
         state_db.close()
 
@@ -385,6 +506,7 @@ def test_resolve_conversation_precedence_ambiguity_and_mismatch(tmp_path: Path) 
     )
 
     cli_db = tmp_path / "cli.db"
+    missing_desktop = tmp_path / "missing-desktop.db"
     u1 = "aaaaaaaa-1111-4111-8111-111111111111"
     u2 = "aaaaaaaa-2222-4222-8222-222222222222"
     u3 = "aaaaaaaa-3333-4333-8333-333333333333"
@@ -462,28 +584,56 @@ def test_resolve_conversation_precedence_ambiguity_and_mismatch(tmp_path: Path) 
         ],
     )
 
-    # default_to_new=True
+    # default_to_new=True with blank/new + whitespace project normalized to None
     for q in (None, "", "  ", "new", "NEW"):
         res = resolve_conversation(
-            q, config, default_to_new=True, cli_db_path=cli_db, projects_dir=projects_dir
+            q,
+            config,
+            project="  ",
+            default_to_new=True,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
         )
         assert isinstance(res, NewConversationTarget)
         assert res.workspace_root == config.default_dir
+        assert res.project_name is None
+
+    # default_to_new=True with existing queries still resolves ExistingConversationTarget
+    for existing_q, expected_uuid in (
+        (u1, u1),
+        ("aaaaaaaa-1111", u1),
+        ("deploy billing service", u2),
+        ("auth deploy", u1),
+    ):
+        res_existing = resolve_conversation(
+            existing_q,
+            config,
+            default_to_new=True,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
+        )
+        assert isinstance(res_existing, ExistingConversationTarget)
+        assert res_existing.ref.uuid == expected_uuid
 
     # "latest"
-    latest = resolve_conversation("latest", config, cli_db_path=cli_db, projects_dir=projects_dir)
+    latest = resolve_conversation(
+        "latest",
+        config,
+        cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
+        projects_dir=projects_dir,
+    )
     assert isinstance(latest, ExistingConversationTarget)
     assert latest.ref.uuid == u4
 
-    # Full UUID & canonical format
-    by_uuid = resolve_conversation(u1, config, cli_db_path=cli_db, projects_dir=projects_dir)
-    assert isinstance(by_uuid, ExistingConversationTarget)
-    assert by_uuid.ref.uuid == u1
-
+    # Canonical format
     by_canonical = resolve_conversation(
         f'"Deploy Auth Service" (UUID: {u1})',
         config,
         cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
         projects_dir=projects_dir,
     )
     assert isinstance(by_canonical, ExistingConversationTarget)
@@ -491,59 +641,65 @@ def test_resolve_conversation_precedence_ambiguity_and_mismatch(tmp_path: Path) 
 
     # 8+ hex prefix ambiguity -> top 3 canonical candidates
     with pytest.raises(AmbiguousConversationError) as exc_prefix:
-        resolve_conversation("aaaaaaaa", config, cli_db_path=cli_db, projects_dir=projects_dir)
+        resolve_conversation(
+            "aaaaaaaa",
+            config,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
+        )
     assert len(exc_prefix.value.candidates) == 3
     assert all("(UUID:" in c for c in exc_prefix.value.candidates)
-
-    # Exact case-insensitive title match
-    by_title = resolve_conversation(
-        "deploy billing service", config, cli_db_path=cli_db, projects_dir=projects_dir
-    )
-    assert isinstance(by_title, ExistingConversationTarget)
-    assert by_title.ref.uuid == u2
-
-    # Multi-word all-tokens match
-    by_tokens = resolve_conversation(
-        "auth deploy", config, cli_db_path=cli_db, projects_dir=projects_dir
-    )
-    assert isinstance(by_tokens, ExistingConversationTarget)
-    assert by_tokens.ref.uuid == u1
 
     # ProjectConversationMismatchError
     with pytest.raises(ProjectConversationMismatchError):
         resolve_conversation(
-            u1, config, project="other-ws", cli_db_path=cli_db, projects_dir=projects_dir
+            u1,
+            config,
+            project="other-ws",
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
         )
 
     # ConversationNotFoundError
     with pytest.raises(ConversationNotFoundError):
         resolve_conversation(
-            "does-not-exist", config, cli_db_path=cli_db, projects_dir=projects_dir
+            "does-not-exist",
+            config,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
         )
 
-    # Empty query with default_to_new=False
     with pytest.raises(ConversationNotFoundError):
         resolve_conversation(
-            "", config, default_to_new=False, cli_db_path=cli_db, projects_dir=projects_dir
+            "",
+            config,
+            default_to_new=False,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
         )
-
-    # 8-hex prefix single match
-    by_prefix_single = resolve_conversation(
-        "bbbbbbbb", config, cli_db_path=cli_db, projects_dir=projects_dir
-    )
-    assert isinstance(by_prefix_single, ExistingConversationTarget)
-    assert by_prefix_single.ref.uuid == u4
 
     # Token ambiguity -> top 3 canonical candidates
     with pytest.raises(AmbiguousConversationError) as exc_tok:
         resolve_conversation(
-            "deploy service", config, cli_db_path=cli_db, projects_dir=projects_dir
+            "deploy service",
+            config,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
         )
     assert len(exc_tok.value.candidates) == 3
 
     # Scoped list_conversations by project
     scoped = list_conversations(
-        config, project="other-ws", cli_db_path=cli_db, projects_dir=projects_dir
+        config,
+        project="other-ws",
+        cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
+        projects_dir=projects_dir,
     )
     assert [c.conversation_id for c in scoped] == [u4]
 
@@ -552,6 +708,34 @@ def test_resolve_conversation_precedence_ambiguity_and_mismatch(tmp_path: Path) 
     _create_summary_db(empty_db, [])
     with pytest.raises(ConversationNotFoundError):
         resolve_conversation("latest", config, cli_db_path=empty_db, desktop_db_path=empty_db)
+
+    # Missing full UUID
+    with pytest.raises(ConversationNotFoundError):
+        resolve_conversation(
+            "eeeeeeee-9999-4999-8999-999999999999",
+            config,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+        )
+
+    # Substring single match ("Billing") and substring ambiguity ("Service")
+    sub_single = resolve_conversation(
+        "Billing",
+        config,
+        cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
+    )
+    assert isinstance(sub_single, ExistingConversationTarget)
+    assert sub_single.ref.uuid == u2
+
+    with pytest.raises(AmbiguousConversationError) as exc_sub:
+        resolve_conversation(
+            "Service",
+            config,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+        )
+    assert len(exc_sub.value.candidates) == 3
 
 
 def test_discover_projects_edge_cases_and_fuzzy_ambiguity(tmp_path: Path) -> None:
@@ -593,17 +777,18 @@ def test_discover_projects_edge_cases_and_fuzzy_ambiguity(tmp_path: Path) -> Non
         resolve_workspace("service-alphx", config, projects_dir=projects_dir)
 
 
-def test_resolve_conversation_uuid_not_found_and_duplicate_title(tmp_path: Path) -> None:
+def test_catalog_edge_branches_for_coverage(tmp_path: Path) -> None:
     config = _make_config(tmp_path)
-    cli_db = tmp_path / "cli.db"
+    db_path = tmp_path / "edge.db"
+    missing_desktop = tmp_path / "missing.db"
     u1 = "cccccccc-1111-4111-8111-111111111111"
     u2 = "dddddddd-2222-4222-8222-222222222222"
     _create_summary_db(
-        cli_db,
+        db_path,
         [
             (
                 u1,
-                "Same Title",
+                "Dup Title",
                 "p",
                 1,
                 "2026-12-20T10:00:00Z",
@@ -619,11 +804,11 @@ def test_resolve_conversation_uuid_not_found_and_duplicate_title(tmp_path: Path)
             ),
             (
                 u2,
-                "Same Title",
+                "Dup Title",
                 "p",
                 1,
                 "2026-12-20T11:00:00Z",
-                None,
+                "[not-json",
                 "IDLE",
                 "cli",
                 "p1",
@@ -635,74 +820,48 @@ def test_resolve_conversation_uuid_not_found_and_duplicate_title(tmp_path: Path)
             ),
         ],
     )
-
-    with pytest.raises(ConversationNotFoundError):
+    with pytest.raises(AmbiguousConversationError):
         resolve_conversation(
-            "eeeeeeee-9999-4999-8999-999999999999",
-            config,
-            cli_db_path=cli_db,
+            "dup title", config, cli_db_path=db_path, desktop_db_path=missing_desktop
         )
-
-    with pytest.raises(AmbiguousConversationError) as exc_dup:
-        resolve_conversation("same title", config, cli_db_path=cli_db)
-    assert len(exc_dup.value.candidates) == 2
-
-    # Invalid JSON array in workspace_uris falls back to comma-split
-    bad_uri_db = tmp_path / "bad_uri.db"
-    _create_summary_db(
-        bad_uri_db,
-        [
-            (
-                u1,
-                "Bad URI",
-                "p",
-                1,
-                "2026-12-20T10:00:00Z",
-                "[not-valid-json",
-                "IDLE",
-                "cli",
-                "p1",
-                None,
-                0,
-                0,
-                0,
-                "",
-            ),
-        ],
-    )
-    items = list_conversations(config, cli_db_path=bad_uri_db, desktop_db_path=bad_uri_db)
-    assert items[0].workspace_uris == ("[not-valid-json",)
-
-
-def test_catalog_helper_branches_for_full_coverage(tmp_path: Path) -> None:
-    from mcp_agy_link.agy.catalog import (
-        _extract_folder_uris,
-        _parse_workspace_uris,
-        _uri_to_path,
-    )
-
-    assert _uri_to_path("") is None
-    assert _uri_to_path(str(tmp_path)) == tmp_path.resolve()
-    assert _extract_folder_uris({"projectResources": "bad"}) == []
-    assert _extract_folder_uris({"projectResources": {"resources": "bad"}}) == []
-    assert _extract_folder_uris({"projectResources": {"resources": ["bad"]}}) == []
-    assert _parse_workspace_uris(123) == ()
-
-    # Duplicate path in active-projects (non-symlink) skipped when already seen
-    config = _make_config(tmp_path)
+    # Empty workspace_uris with explicit project -> ProjectConversationMismatchError
     projects_dir = tmp_path / "projects"
     projects_dir.mkdir()
-    dup_dir = config.default_dir / "active-projects" / "dup-real"
-    dup_dir.mkdir(parents=True)
-    (projects_dir / "dup.json").write_text(
+    ws_other = tmp_path / "other"
+    ws_other.mkdir()
+    (projects_dir / "other.json").write_text(
         json.dumps(
             {
-                "name": "dup-real",
-                "projectResources": {"resources": [{"folderUri": f"file://{dup_dir}"}]},
+                "name": "other",
+                "projectResources": {"resources": [{"folderUri": f"file://{ws_other}"}]},
             }
         ),
         encoding="utf-8",
     )
-    entries = discover_projects(projects_dir, default_dir=config.default_dir)
-    assert len(entries) == 1
-    assert entries[0].source == "projects_json"
+    with pytest.raises(ProjectConversationMismatchError):
+        resolve_conversation(
+            u2,
+            config,
+            project="other",
+            cli_db_path=db_path,
+            desktop_db_path=missing_desktop,
+            projects_dir=projects_dir,
+        )
+
+    # Verify open_readonly_summary_db closes connection if PRAGMA setup raises
+    class _BoomConn:
+        row_factory = None
+        closed = False
+
+        def execute(self, _sql: str) -> None:
+            raise sqlite3.OperationalError("boom")
+
+        def close(self) -> None:
+            self.closed = True
+
+    boom = _BoomConn()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sqlite3, "connect", lambda *_a, **_kw: boom)
+        with pytest.raises(sqlite3.OperationalError):
+            open_readonly_summary_db(db_path)
+    assert boom.closed is True

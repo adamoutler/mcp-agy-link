@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +27,9 @@ _CANONICAL_UUID_RE = re.compile(
     r"\(UUID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)\s*$",
     re.IGNORECASE,
 )
-_HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{8,}$", re.IGNORECASE)
+_HEX_PREFIX_RE = re.compile(r"^[0-9a-f][0-9a-f-]{7,}$", re.IGNORECASE)
 _SEP_RE = re.compile(r"[-_\s]+")
+_MAX_PROJECT_JSON_BYTES = 256 * 1024
 
 
 class CatalogError(Exception):
@@ -116,22 +118,33 @@ def _normalize_name(raw: str) -> str:
 def _uri_to_path(uri: str) -> Path | None:
     if not uri:
         return None
-    if uri.startswith("file://"):
-        parsed = urllib.parse.urlparse(uri)
+    parsed = urllib.parse.urlparse(uri)
+    if parsed.scheme:
+        if parsed.scheme.lower() != "file":
+            return None
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            return None
         decoded = urllib.parse.unquote(parsed.path)
         return Path(decoded).expanduser().resolve() if decoded else None
     return Path(uri).expanduser().resolve()
 
 
 def _read_json_nofollow(path: Path) -> dict[str, object] | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
         return None
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_PROJECT_JSON_BYTES:
+            os.close(fd)
+            return None
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+            raw = handle.read(_MAX_PROJECT_JSON_BYTES + 1)
+        if len(raw.encode("utf-8")) > _MAX_PROJECT_JSON_BYTES:
+            return None
+        data = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
@@ -175,7 +188,11 @@ def discover_projects(
             uris = _extract_folder_uris(data)
             if not uris:
                 continue
-            resolved = _uri_to_path(uris[0])
+            resolved: Path | None = None
+            for uri in uris:
+                resolved = _uri_to_path(uri)
+                if resolved is not None:
+                    break
             if resolved is None or resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
@@ -270,31 +287,37 @@ def resolve_workspace(
 
 def open_readonly_summary_db(db_path: Path) -> sqlite3.Connection:
     """Open ``conversation_summaries.db`` strictly read-only without ``immutable=1``."""
+    st = os.lstat(db_path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(f"Refusing to open symlinked summary DB: {db_path}")
+
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 3000;")
-    conn.execute("PRAGMA query_only = ON;")
-    conn.execute("PRAGMA trusted_schema = OFF;")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 3000;")
+        conn.execute("PRAGMA query_only = ON;")
+        conn.execute("PRAGMA trusted_schema = OFF;")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
 def _parse_workspace_uris(raw: object) -> tuple[str, ...]:
-    if raw is None:
+    if not isinstance(raw, str):
         return ()
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return ()
-        if text.startswith("["):
-            try:
-                loaded = json.loads(text)
-                if isinstance(loaded, list):
-                    return tuple(str(item).strip() for item in loaded if str(item).strip())
-            except json.JSONDecodeError:
-                pass
-        return tuple(part.strip() for part in text.split(",") if part.strip())
-    return ()
+    text = raw.strip()
+    if not text:
+        return ()
+    if text.startswith("["):
+        try:
+            loaded = json.loads(text)
+            if isinstance(loaded, list):
+                return tuple(str(item).strip() for item in loaded if str(item).strip())
+        except json.JSONDecodeError:
+            pass
+    return tuple(part.strip() for part in text.split(",") if part.strip())
 
 
 def _workspace_matches(workspace_uris: tuple[str, ...], workspace_root: Path) -> bool:
@@ -308,21 +331,39 @@ def _workspace_matches(workspace_uris: tuple[str, ...], workspace_root: Path) ->
     return False
 
 
+_SELECT_SUMMARIES_WITH_KILLED_SQL = """
+    SELECT conversation_id, title, preview, last_modified_time,
+           workspace_uris, project_id, status
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+       AND COALESCE(killed, 0) = 0
+"""
+
+_SELECT_SUMMARIES_NO_KILLED_SQL = """
+    SELECT conversation_id, title, preview, last_modified_time,
+           workspace_uris, project_id, status
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+"""
+
+
 def _query_db_conversations(db_path: Path) -> list[ConversationSummary]:
-    if not db_path.is_file():
+    if not db_path.exists():
         return []
     conn = open_readonly_summary_db(db_path)
     try:
-        rows = conn.execute(
-            """
-            SELECT conversation_id, title, preview, last_modified_time,
-                   workspace_uris, project_id, status
-              FROM conversation_summaries
-             WHERE COALESCE(parent_conversation_id, '') = ''
-               AND COALESCE(nesting_depth, 0) = 0
-               AND COALESCE(killed, 0) = 0
-            """
-        ).fetchall()
+        cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(conversation_summaries);").fetchall()
+        }
+        sql = (
+            _SELECT_SUMMARIES_WITH_KILLED_SQL
+            if "killed" in cols
+            else _SELECT_SUMMARIES_NO_KILLED_SQL
+        )
+        rows = conn.execute(sql).fetchall()
     finally:
         conn.close()
 
@@ -444,11 +485,16 @@ def resolve_conversation(
     state_db: StateDB | None = None,
     projects_dir: Path | None = None,
 ) -> NewConversationTarget | ExistingConversationTarget:
-    """Resolve a conversation query to a New or Existing conversation target."""
+    """Resolve a conversation query to a New or Existing conversation target.
+
+    When ``project`` is ``None``, ``"latest"`` and non-scoped queries search across all
+    discovered conversations; when ``project`` is provided, results are scoped to that workspace.
+    """
     stripped = query.strip() if query is not None else ""
     if default_to_new and (stripped == "" or stripped.lower() == "new"):
         workspace = resolve_workspace(project, config, projects_dir=projects_dir)
-        return NewConversationTarget(workspace_root=workspace, project_name=project)
+        norm_project = project.strip() if project and project.strip() else None
+        return NewConversationTarget(workspace_root=workspace, project_name=norm_project)
 
     if not stripped:
         raise ConversationNotFoundError("Conversation query is empty.")
@@ -484,10 +530,8 @@ def resolve_conversation(
         if not matches:
             raise ConversationNotFoundError(f"Conversation not found: {exact_uuid}")
         chosen = matches[0]
-        if (
-            explicit_workspace is not None
-            and chosen.workspace_uris
-            and not _workspace_matches(chosen.workspace_uris, explicit_workspace)
+        if explicit_workspace is not None and not _workspace_matches(
+            chosen.workspace_uris, explicit_workspace
         ):
             raise ProjectConversationMismatchError(
                 f"Conversation {chosen.conversation_id} does not belong to project {project!r}."
@@ -511,12 +555,16 @@ def resolve_conversation(
             [c.to_ref().format_canonical() for c in exact_title_matches[:3]]
         )
 
+    substring_matches = [c for c in scoped_convs if lowered in c.title.lower()]
+    if len(substring_matches) == 1:
+        return _to_existing_target(substring_matches[0], explicit_workspace or config.default_dir)
+    if len(substring_matches) > 1:
+        raise AmbiguousConversationError(
+            [c.to_ref().format_canonical() for c in substring_matches[:3]]
+        )
+
     tokens = [tok for tok in lowered.split() if tok]
-    token_matches = [
-        c
-        for c in scoped_convs
-        if lowered in c.title.lower() or all(tok in c.title.lower() for tok in tokens)
-    ]
+    token_matches = [c for c in scoped_convs if all(tok in c.title.lower() for tok in tokens)]
     if len(token_matches) == 1:
         return _to_existing_target(token_matches[0], explicit_workspace or config.default_dir)
     if len(token_matches) > 1:
