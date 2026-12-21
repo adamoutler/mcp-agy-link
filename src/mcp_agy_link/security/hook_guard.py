@@ -41,34 +41,6 @@ _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{1,31}:")
 _STATE_SPLIT_RE = re.compile(r"[\s<>|;&`\"'(),=]+")
 _MAX_GIT_CONFIG_BYTES = 262_144
 
-_DANGEROUS_GIT_CONFIG_TOKENS: tuple[str, ...] = (
-    "[filter",
-    "[include",
-    "[pager]",
-    "[diff",
-    "[alias",
-    "[credential",
-    "textconv",
-    "external",
-    "fsmonitor",
-    "sshcommand",
-    "gitproxy",
-    "askpass",
-    "editor",
-    "hookspath",
-    "uploadpack",
-    "receivepack",
-    "credential",
-    "helper",
-    "command",
-    "driver",
-    "pager.",
-    "pager",
-    "gpg",
-    "showsignature",
-    "alternaterefscommand",
-)
-
 _ALLOWED_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
     {
         "core",
@@ -95,11 +67,13 @@ _ALLOWED_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
 _FORBIDDEN_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "fsmonitor",
+        "fsmonitorhookversion",
         "hookspath",
         "sshcommand",
         "gitproxy",
         "askpass",
         "editor",
+        "sequenceeditor",
         "pager",
         "alternaterefscommand",
         "command",
@@ -114,6 +88,7 @@ _FORBIDDEN_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
         "program",
         "uploadpack",
         "receivepack",
+        "worktree",
     }
 )
 
@@ -275,8 +250,19 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 def _default_state_dir(home: Path) -> Path:
     xdg = os.environ.get("XDG_STATE_HOME", "").strip()
-    base = Path(xdg) if xdg else home / ".local" / "state"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".local" / "state"
     return Path(os.path.realpath(base / "mcp-agy-link"))
+
+
+def _protected_state_dirs(real_home: Path, real_state_dir: Path) -> tuple[Path, ...]:
+    """Return both configured ``real_state_dir`` and canonical ``~/.local/state/mcp-agy-link``."""
+    canonical_home_state = Path(os.path.realpath(real_home / ".local" / "state" / "mcp-agy-link"))
+    env_default_state = _default_state_dir(real_home)
+    unique: list[Path] = []
+    for candidate in (real_state_dir, canonical_home_state, env_default_state):
+        if candidate not in unique:
+            unique.append(candidate)
+    return tuple(unique)
 
 
 def _iter_string_values(obj: Any) -> list[str]:
@@ -426,19 +412,167 @@ def _matches_secret_pattern(path_str: str) -> bool:
     normalized = path_str.replace("\\", "/")
     parts = [p for p in normalized.split("/") if p]
     lower_parts = [p.lower() for p in parts]
-    lower_name = lower_parts[-1] if lower_parts else ""
 
     if any(seg in _PROTECTED_DIR_SEGMENTS_LOWER for seg in lower_parts):
         return True
     if "antigravity-oauth-token" in normalized.lower():
         return True
-    if lower_name == "config" and ".git" in lower_parts[:-1]:
-        return True
+    if ".git" in lower_parts:
+        git_idx = lower_parts.index(".git")
+        if any(seg == "config" or seg.startswith("config.") for seg in lower_parts[git_idx + 1 :]):
+            return True
     if any(seg.startswith("credentials") or seg.startswith(".env") for seg in lower_parts):
         return True
-    return bool(
-        lower_name.endswith("_key") or lower_name.endswith(".pem") or lower_name.endswith(".key")
+    return any(
+        seg.endswith("_key") or seg.endswith(".pem") or seg.endswith(".key") for seg in lower_parts
     )
+
+
+def _skip_backslash_newline(raw: str, idx: int) -> int:
+    """Return index past ``\\n`` or ``\\r\\n`` continuation at *idx*, or *idx* if none."""
+    if raw[idx : idx + 2] == "\\\n":
+        return idx + 2
+    if raw[idx : idx + 3] == "\\\r\n":
+        return idx + 3
+    return idx
+
+
+def _parse_and_validate_git_config(raw: str) -> str | None:
+    """Validate ``.git/config`` via Git ``config.c`` token rules (single-line headers & quotes)."""
+    text = raw.lstrip("\ufeff")
+    if "\x00" in text:
+        return "Blocked null byte in .git/config."
+
+    i = 0
+    n = len(text)
+    current_section: str | None = None
+
+    while i < n:
+        nxt = _skip_backslash_newline(text, i)
+        if nxt != i:
+            i = nxt
+            continue
+        ch = text[i]
+        if ch in (" ", "\t", "\r", "\n", "\f", "\v"):
+            i += 1
+            continue
+        # Comments in Git config.c run strictly to '\n' (ignoring trailing backslashes).
+        if ch in ("#", ";"):
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "[":
+            i += 1
+            sec_chars: list[str] = []
+            while i < n:
+                nxt = _skip_backslash_newline(text, i)
+                if nxt != i:
+                    i = nxt
+                    continue
+                if text[i].isalnum() or text[i] in (".", "-"):
+                    sec_chars.append(text[i])
+                    i += 1
+                else:
+                    break
+            sec_raw = "".join(sec_chars)
+            sec_name = sec_raw.split(".", 1)[0].lower()
+            if not sec_name:
+                return "Blocked malformed section header in .git/config."
+            while i < n:
+                nxt = _skip_backslash_newline(text, i)
+                if nxt != i:
+                    i = nxt
+                elif text[i] in (" ", "\t"):
+                    i += 1
+                else:
+                    break
+            if i < n and text[i] == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == "\\":
+                        nxt = _skip_backslash_newline(text, i)
+                        i = nxt if nxt != i else min(i + 2, n)
+                    elif text[i] in ("\r", "\n"):
+                        return "Blocked unclosed subsection quote in .git/config."
+                    else:
+                        i += 1
+                if i >= n:
+                    return "Blocked unclosed subsection quote in .git/config."
+                i += 1
+                while i < n:
+                    nxt = _skip_backslash_newline(text, i)
+                    if nxt != i:
+                        i = nxt
+                    elif text[i] in (" ", "\t"):
+                        i += 1
+                    else:
+                        break
+            if i >= n or text[i] != "]":
+                return "Blocked malformed section header in .git/config."
+            i += 1
+            if sec_name not in _ALLOWED_GIT_CONFIG_SECTIONS:
+                return f"Blocked disallowed .git/config section: [{sec_name}]"
+            current_section = sec_name
+            # Do NOT skip the rest of the line: Git config.c permits '[section] key = value'.
+            continue
+
+        if current_section is None:
+            return "Blocked directive outside section in .git/config."
+
+        key_chars: list[str] = []
+        while i < n:
+            nxt = _skip_backslash_newline(text, i)
+            if nxt != i:
+                i = nxt
+                continue
+            if text[i].isalnum() or text[i] == "-":
+                key_chars.append(text[i])
+                i += 1
+            else:
+                break
+        if not key_chars or not key_chars[0].isalpha():
+            return "Blocked malformed key in .git/config."
+        key_name = "".join(key_chars).lower()
+        if key_name in _FORBIDDEN_GIT_CONFIG_KEYS:
+            return f"Blocked disallowed .git/config key: {key_name!r}"
+
+        while i < n:
+            nxt = _skip_backslash_newline(text, i)
+            if nxt != i:
+                i = nxt
+            elif text[i] in (" ", "\t"):
+                i += 1
+            else:
+                break
+
+        if i >= n or text[i] in ("\r", "\n", "#", ";"):
+            continue
+        if text[i] != "=":
+            return "Blocked malformed key-value assignment in .git/config."
+        i += 1
+        in_quotes = False
+        while i < n:
+            vch = text[i]
+            if vch == "\\":
+                nxt = _skip_backslash_newline(text, i)
+                i = nxt if nxt != i else min(i + 2, n)
+                continue
+            if vch == '"':
+                in_quotes = not in_quotes
+                i += 1
+                continue
+            if not in_quotes and vch in ("#", ";"):
+                break
+            if vch == "\n":
+                if in_quotes:
+                    return "Blocked unclosed quote in .git/config value."
+                i += 1
+                break
+            i += 1
+        if in_quotes:
+            return "Blocked unclosed quote in .git/config value."
+
+    return None
 
 
 def _inspect_git_config(workspace_root: Path) -> str | None:
@@ -472,30 +606,7 @@ def _inspect_git_config(workspace_root: Path) -> str | None:
     if len(raw) > _MAX_GIT_CONFIG_BYTES:
         return "Blocked oversized .git/config exceeding 256 KiB inspection limit."
 
-    # Fold Git C lexer backslash-newline continuations BEFORE scanning/parsing INI directives.
-    folded = re.sub(r"\\\r?\n", "", raw)
-    content = folded.lower()
-    for token in _DANGEROUS_GIT_CONFIG_TOKENS:
-        if token in content:
-            return f"Blocked .git/config containing dangerous directive: {token}"
-
-    for raw_line in folded.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped[0] in ("#", ";"):
-            continue
-        if stripped.startswith("["):
-            close_idx = stripped.find("]")
-            if close_idx == -1:
-                return "Blocked malformed section header in .git/config."
-            header_body = stripped[1:close_idx].strip()
-            sec_name = re.split(r"[\s\".]+", header_body, maxsplit=1)[0].lower()
-            if sec_name not in _ALLOWED_GIT_CONFIG_SECTIONS:
-                return f"Blocked disallowed .git/config section: [{sec_name}]"
-            continue
-        key_part = stripped.split("=", 1)[0].strip().lower()
-        if not key_part or key_part in _FORBIDDEN_GIT_CONFIG_KEYS:
-            return f"Blocked disallowed .git/config key: {key_part!r}"
-    return None
+    return _parse_and_validate_git_config(raw)
 
 
 def _is_allowed_git_flag(arg: str) -> bool:
@@ -628,7 +739,7 @@ def _token_targets_state_dir(
     *,
     scan_bases: list[Path],
     real_home: Path,
-    real_state_dir: Path,
+    protected_dirs: tuple[Path, ...],
 ) -> bool:
     """Return True if *token* (literal, ~user, env, URI, glob, or Cwd-relative) hits state_dir."""
     low_tok = token.lower()
@@ -640,29 +751,31 @@ def _token_targets_state_dir(
     ):
         return True
 
-    expanded = _expand_env_and_home(token, real_home=real_home, real_state_dir=real_state_dir)
-    if expanded is None:
-        return has_state_marker
-
-    state_targets = (
-        str(real_state_dir),
-        str(real_state_dir / "state.db"),
-        str(real_state_dir / ".hmac_key"),
-    )
-    has_glob = any(g in str(expanded) for g in _GLOB_META_CHARS)
-    for base in scan_bases:
-        candidate = expanded if expanded.is_absolute() else base / expanded
-        cand_str = os.path.normpath(str(candidate))
-        if has_glob:
-            if any(fnmatch.fnmatchcase(t, cand_str) for t in state_targets):
+    for state_dir in protected_dirs:
+        expanded = _expand_env_and_home(token, real_home=real_home, real_state_dir=state_dir)
+        if expanded is None:
+            if has_state_marker:
                 return True
-            for matched in glob.glob(cand_str):
-                if _is_within(Path(os.path.realpath(matched)), real_state_dir):
+            continue
+        state_targets = (
+            str(state_dir),
+            str(state_dir / "state.db"),
+            str(state_dir / ".hmac_key"),
+        )
+        has_glob = any(g in str(expanded) for g in _GLOB_META_CHARS)
+        for base in scan_bases:
+            candidate = expanded if expanded.is_absolute() else base / expanded
+            cand_str = os.path.normpath(str(candidate))
+            if has_glob:
+                if any(fnmatch.fnmatchcase(t, cand_str) for t in state_targets):
                     return True
-        else:
-            resolved = Path(os.path.realpath(candidate))
-            if _is_within(resolved, real_state_dir):
-                return True
+                for matched in glob.glob(cand_str):
+                    if _is_within(Path(os.path.realpath(matched)), state_dir):
+                        return True
+            else:
+                resolved = Path(os.path.realpath(candidate))
+                if _is_within(resolved, state_dir):
+                    return True
     return False
 
 
@@ -768,10 +881,11 @@ def evaluate_pre_tool_use(
         if state_dir is not None
         else _default_state_dir(real_home)
     )
+    protected_dirs = _protected_state_dirs(real_home, real_state_dir)
     real_workspace = Path(os.path.realpath(workspace_root))
 
     # Universal guard (low and yolo): block paths, URIs, env vars, globs, ~user, or Cwd-relative
-    # references targeting state_dir ($XDG_STATE_HOME/mcp-agy-link/**).
+    # references targeting state_dir ($XDG_STATE_HOME/mcp-agy-link and ~/.local/state/mcp-agy-link).
     scan_bases = _collect_scan_base_dirs(
         tool_input,
         real_workspace=real_workspace,
@@ -787,7 +901,7 @@ def evaluate_pre_tool_use(
                 token,
                 scan_bases=scan_bases,
                 real_home=real_home,
-                real_state_dir=real_state_dir,
+                protected_dirs=protected_dirs,
             ):
                 return _deny("Access to mcp-agy-link state_dir is forbidden.")
 

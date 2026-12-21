@@ -108,6 +108,15 @@ _SENSITIVE_DECODED_KEYWORDS = (
     "cookie",
     "antigravity-oauth-token",
 )
+_DECODED_CRED_RE = re.compile(
+    r"(?i:"
+    + "|".join(re.escape(kw) for kw in _SENSITIVE_DECODED_KEYWORDS)
+    + r")|"
+    + _KNOWN_TOKEN_RE.pattern
+    + r"|"
+    + _AWS_KEY_RE.pattern
+)
+_LOWER_IDENT_RE = re.compile(r"^[a-z][a-z_-]+$")
 
 # Stage 3: Contextual KEY=VALUE / .env assignments with length >= 20 and entropy > 4.2 bits/char.
 # Character-disjoint escape (\\[^\r\n]) vs literal ((?!\3)[^\\\r\n]) guarantees O(N) runtime,
@@ -198,7 +207,15 @@ def _redact_pem_blocks(text: str) -> str:
 def _redact_base64_match(match: re.Match[str]) -> str:
     """Redact a standard or URL-safe Base64 token if decoded payload holds credential markers."""
     token = match.group(0)
-    if _HEX_HASH_RE.match(token):
+    tok_len = len(token)
+    if (tok_len == 36 and token[8] == "-" and _UUID_V4_RE.match(token)) or (
+        40 <= tok_len <= 128 and _HEX_HASH_RE.match(token)
+    ):
+        return token
+    if ("_" in token or "-" in token) and _LOWER_IDENT_RE.match(token):
+        return token
+    stripped_len = len(token.rstrip("="))
+    if stripped_len % 4 == 1:
         return token
     normalized = token.replace("-", "+").replace("_", "/")
     padded = normalized + "=" * (-len(normalized) % 4)
@@ -207,14 +224,7 @@ def _redact_base64_match(match: re.Match[str]) -> str:
     except (binascii.Error, ValueError):
         return token
     decoded = raw_bytes.decode("utf-8", errors="ignore")
-    if not decoded:
-        return token
-    lowered = decoded.lower()
-    if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
-        return _REDACTED
-    if any(p in decoded for p in _ALL_KNOWN_PREFIXES) and _KNOWN_TOKEN_RE.search(decoded):
-        return _REDACTED
-    if any(p in decoded for p in _AWS_PREFIXES) and _AWS_KEY_RE.search(decoded):
+    if decoded and _DECODED_CRED_RE.search(decoded):
         return _REDACTED
     return token
 

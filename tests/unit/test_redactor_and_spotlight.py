@@ -307,6 +307,19 @@ def test_redactor_1mib_performance_linear_time() -> None:
     assert redact(path_payload) == path_payload
     assert (time.perf_counter() - p_start) * 1000.0 < 200.0
 
+    # 1 MiB of 36-char UUIDv4 lines and >=24-char snake_case identifiers (< 200 ms each)
+    uuid_chunk = "f8d47a14-77b3-4ea0-b576-290f1b857a3d\n"
+    uuid_payload = (uuid_chunk * (1_048_576 // len(uuid_chunk) + 1))[:1_048_576]
+    u_start = time.perf_counter()
+    assert redact(uuid_payload) == uuid_payload
+    assert (time.perf_counter() - u_start) * 1000.0 < 200.0
+
+    snake_chunk = "untrusted_workspace_data_ok\n"
+    snake_payload = (snake_chunk * (1_048_576 // len(snake_chunk) + 1))[:1_048_576]
+    s_start = time.perf_counter()
+    assert redact(snake_payload) == snake_payload
+    assert (time.perf_counter() - s_start) * 1000.0 < 200.0
+
     # Adversarial unclosed quote + 5,000 backslashes (CWE-1333 Fibonacci ReDoS probe < 50 ms)
     backslash_probe = 'KEY="' + ("\\" * 5_000)
     bs_start = time.perf_counter()

@@ -14,13 +14,14 @@ _BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)(`{3,}+).*?(?:\1|\Z)")
 _CODE_FENCE_RE = re.compile(r"`{3,}[a-zA-Z0-9_-]*|~{3,}[a-zA-Z0-9_-]*|`+")
 
 # C-level linear-time Markdown table patterns (outer-piped rows + outer-pipeless GFM tables).
-_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|[^\n]*\|[ \t]*$")
+# All intra-line quantifiers are possessive (*+ / ++) with zero character-class overlap (CWE-1333).
+_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*+\|(?:[^\n|]*+\|)++[ \t]*+$")
 _GFM_PIPELESS_TABLE_RE = re.compile(
-    r"(?m)(?:^[ \t]*[^\n|]+\|[^\n]*\n)?"
-    r"^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?"
-    r"(?:\n[ \t]*[^\n]*\|[^\n]*)*$"
+    r"(?m)(?:^[^\n|]*+\|[^\n]*+\n)?"
+    r"^[ \t]*+(?:\|[ \t]*+)?+:?-{3,}+:?[ \t]*+(?:\|[ \t]*+:?-{3,}+:?[ \t]*+)++(?:\|[ \t]*+)?+"
+    r"(?:\n[^\n|]*+\|[^\n]*+)*+$"
 )
-_HRULE_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
+_HRULE_RE = re.compile(r"(?m)^[ \t]*+-{3,}+[ \t]*+$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _MAX_LEAD_CHARS = 280

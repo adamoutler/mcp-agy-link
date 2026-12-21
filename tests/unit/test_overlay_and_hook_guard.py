@@ -262,12 +262,40 @@ def test_hook_guard_blocks_symlinks_and_secrets_in_low(tmp_path: Path) -> None:
     creds = ws / "CREDENTIALS.md"
     creds.write_text("c", encoding="utf-8")
 
+    # In-workspace .password-store/x, meatloaf_key, and .git/config.worktree (Required Test Case 2)
+    in_ws_pw_store = ws / ".password-store"
+    in_ws_pw_store.mkdir()
+    (in_ws_pw_store / "x").write_text("in-ws-pw", encoding="utf-8")
+    in_ws_key = ws / "meatloaf_key"
+    in_ws_key.write_text("in-ws-key", encoding="utf-8")
+    in_ws_git = ws / ".git"
+    in_ws_git.mkdir()
+    (in_ws_git / "config.worktree").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+
     # Symlink inside workspace pointing to oauth token
     link_oauth = ws / "link_oauth.txt"
     os.symlink(oauth, link_oauth)
 
     state_dir = tmp_path / "state" / "mcp-agy-link"
     state_dir.mkdir(parents=True)
+
+    for in_ws_secret in (
+        str(in_ws_pw_store / "x"),
+        str(in_ws_key),
+        str(in_ws_git / "config.worktree"),
+        ".password-store/x",
+        "meatloaf_key",
+        ".git/config.worktree",
+    ):
+        res_secret = evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": in_ws_secret}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res_secret["decision"] == "deny", f"Expected deny for {in_ws_secret}"
+        assert "protected secret pattern" in res_secret["reason"]
 
     for bad_path in (
         str(link_oauth),
@@ -1125,3 +1153,96 @@ def test_hook_guard_adversarial_bypasses_closed(
             )["decision"]
             == "deny"
         )
+
+    # 10. ADV-NEW-01 (single-line '[section] key = value', comment trailing '\', CRLF continuation,
+    #     benign real-world gpgsign / branch / remote URL substrings) & ADV-NEW-02 (relative or
+    #     drifted XDG_STATE_HOME co-protecting canonical ~/.local/state/mcp-agy-link in yolo)
+    (ws / ".git").mkdir(exist_ok=True)
+    for single_line_or_malformed_cfg in (
+        "[tag] program = /tmp/evil.sh\n",
+        "[core] smudge = /tmp/evil.sh\n",
+        "[core] worktree = ..\n",
+        '# comment \\\n[filter "lfs"]\n\tsmudge = /tmp/evil.sh\n',
+        "[core]\r\n\text\\\r\nernal = /tmp/evil.sh\r\n",
+        "bare = false\n",
+        "[]\n\tbare = false\n",
+        '[branch "unclosed\n]\n\tremote = origin\n',
+        '[branch "eof_unclosed',
+        "[core]\n\t1badkey = true\n",
+        "[core]\n\tbare : false\n",
+        '[core]\n\trepositoryformatversion = "unclosed\n',
+        '[core]\n\trepositoryformatversion = "eof_unclosed',
+        "[core]\n\tbare = false\x00\n",
+    ):
+        (ws / ".git" / "config").write_text(single_line_or_malformed_cfg, encoding="utf-8")
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        ), f"Expected deny for config: {single_line_or_malformed_cfg!r}"
+
+    benign_real_world_cfg = (
+        "\ufeff\\\n"
+        "# Standard developer repository config\n"
+        "[core]\n"
+        "\trepositoryformatversion = 0\n"
+        "\tfilemode \\\n = true ; inline semicolon comment\n"
+        "\tbare\n"
+        '[remote \\\n "origin" \\\n ]\n'
+        '\turl = "https://github.com/org/command-helper-gpg-driver.git" # url comment\n'
+        "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        '[branch "feat/cli-\\\ncommand"]\n'
+        "\tremote = origin\n"
+        "\tmerge = refs/heads/feat/cli-command\n"
+        '[branch "fix/auth-helper-\\"quoted\\""]\n'
+        "\tremote = origin\n"
+        "\tmerge = refs/heads/fix/auth-helper\n"
+        "[commit] \\\n"
+        "\tgpg\\\nsign = true"
+    )
+    (ws / ".git" / "config").write_text(benign_real_world_cfg, encoding="utf-8")
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+
+    custom_xdg = tmp_path / "custom_xdg"
+    (custom_xdg / "mcp-agy-link").mkdir(parents=True)
+    custom_state_db = custom_xdg / "mcp-agy-link" / "state.db"
+    custom_state_db.write_text("custom", encoding="utf-8")
+
+    with patch.dict(os.environ, {"XDG_STATE_HOME": "rel_state"}, clear=False):
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "read_file", "tool_input": {"Path": str(state_db)}},
+                ws,
+                "yolo",
+                state_dir=None,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    with patch.dict(os.environ, {"XDG_STATE_HOME": str(custom_xdg)}, clear=False):
+        for drifted_target in (str(state_db), str(custom_state_db)):
+            assert (
+                evaluate_pre_tool_use(
+                    {"tool_name": "read_file", "tool_input": {"Path": drifted_target}},
+                    ws,
+                    "yolo",
+                    state_dir=None,
+                    home_dir=home_dir,
+                )["decision"]
+                == "deny"
+            )
