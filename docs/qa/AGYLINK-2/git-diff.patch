@@ -32,10 +32,10 @@ index 0000000..259aebe
 +__all__ = ["format_tts_reply"]
 diff --git a/src/mcp_agy_link/mcp_server/formatting.py b/src/mcp_agy_link/mcp_server/formatting.py
 new file mode 100644
-index 0000000..4c04a82
+index 0000000..18d2e31
 --- /dev/null
 +++ b/src/mcp_agy_link/mcp_server/formatting.py
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,75 @@
 +"""TTS-friendly lead formatting and canonical conversation reference rendering."""
 +
 +from __future__ import annotations
@@ -46,15 +46,17 @@ index 0000000..4c04a82
 +from mcp_agy_link.security.redactor import redact
 +from mcp_agy_link.security.spotlight import wrap_untrusted
 +
-+# Linear-time fenced code block removal (handles single-line, multiline, and mid-line fences).
-+_TILDE_FENCED_BLOCK_RE = re.compile(r"(?s)~~~.*?(?:~~~|\Z)")
-+_BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)```.*?(?:```|\Z)")
-+_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*|~~~[a-zA-Z0-9_-]*")
++# Linear-time 3+ backtick/tilde fenced code block removal (possessive opener prevents backtracking).
++_TILDE_FENCED_BLOCK_RE = re.compile(r"(?s)(~{3,}+).*?(?:\1|\Z)")
++_BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)(`{3,}+).*?(?:\1|\Z)")
++_CODE_FENCE_RE = re.compile(r"`{3,}[a-zA-Z0-9_-]*|~{3,}[a-zA-Z0-9_-]*|`+")
 +
-+# Linear-time Markdown table row, table separator, and horizontal rule patterns.
-+_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
-+_TABLE_SEP_RE = re.compile(
-+    r"(?m)^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?$"
++# C-level linear-time Markdown table patterns (outer-piped rows + outer-pipeless GFM tables).
++_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|[^\n]*\|[ \t]*$")
++_GFM_PIPELESS_TABLE_RE = re.compile(
++    r"(?m)(?:^[ \t]*[^\n|]+\|[^\n]*\n)?"
++    r"^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?"
++    r"(?:\n[ \t]*[^\n]*\|[^\n]*)*$"
 +)
 +_HRULE_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
 +_WHITESPACE_RE = re.compile(r"\s+")
@@ -64,21 +66,13 @@ index 0000000..4c04a82
 +
 +
 +def _strip_markdown_tables(text: str) -> str:
-+    """Strip single or multiple GFM tables (with or without outer pipes) in O(N) time."""
++    """Strip single or multiple GFM tables (with or without outer pipes) in C-level O(N) time."""
 +    if "|" not in text:
 +        return text
-+    lines = text.splitlines()
-+    drop: list[bool] = [bool(_TABLE_ROW_RE.match(line)) for line in lines]
-+    for idx, line in enumerate(lines):
-+        if _TABLE_SEP_RE.match(line):
-+            drop[idx] = True
-+            if idx > 0 and "|" in lines[idx - 1]:
-+                drop[idx - 1] = True
-+            j = idx + 1
-+            while j < len(lines) and "|" in lines[j]:
-+                drop[j] = True
-+                j += 1
-+    return "\n".join(" " if drop[i] else lines[i] for i in range(len(lines)))
++    out = _TABLE_ROW_RE.sub(" ", text)
++    if "-" in out and "|" in out:
++        out = _GFM_PIPELESS_TABLE_RE.sub(" ", out)
++    return out
 +
 +
 +def _clean_lead(lead_summary: str) -> str:
@@ -162,15 +156,14 @@ index 0000000..2edeae7
 +]
 diff --git a/src/mcp_agy_link/security/redactor.py b/src/mcp_agy_link/security/redactor.py
 new file mode 100644
-index 0000000..d0dde82
+index 0000000..d4fc52e
 --- /dev/null
 +++ b/src/mcp_agy_link/security/redactor.py
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,291 @@
 +"""Linear-time, 3-stage outbound secret redactor."""
 +
 +from __future__ import annotations
 +
-+import base64
 +import binascii
 +import math
 +import re
@@ -226,7 +219,8 @@ index 0000000..d0dde82
 +    r"((?:https?|postgres(?:ql)?|redis|git|ssh|ftp)://)[^/\s:@]+:[^/\s@]+@"
 +)
 +_URL_QUERY_CRED_RE = re.compile(
-+    r"(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)[^&#\s]+"
++    r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)"""
++    r"""[^&#\s"'\r\n\\)>\]]+"""
 +)
 +
 +# Stage 2: PEM blocks, JSON/dict credential fields, URL-encoded & Base64-wrapped payloads.
@@ -246,16 +240,20 @@ index 0000000..d0dde82
 +    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?:(?!\\")[^\r\n])*(\\")'
 +)
 +_URLENCODED_CRED_RE = re.compile(
-+    r"(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"
-+    r"|password|secret|antigravity-oauth-token)%3D)[^\s&#]+"
++    r"""(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"""
++    r"""|password|secret|antigravity-oauth-token)%3D)[^\s&#"'\r\n\\)>\]]+"""
 +)
 +_URLENCODED_JSON_CRED_RE = re.compile(
 +    r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
 +    r"|client_secret|antigravity-oauth-token)%22(?:%20|%09|%0[aAdD]|\+|\s)*%3A"
 +    r"(?:%20|%09|%0[aAdD]|\+|\s)*%22)(?:(?!%22)[^\s&#])*(%22)"
 +)
++# Separate standard (+/) and URL-safe (_-) Base64 alphabets and reject leading '/' (0xFC..0xFF
++# non-UTF8 byte) so Unix filesystem paths (/home/...) never trigger per-token Base64 callbacks.
 +_BASE64_CANDIDATE_RE = re.compile(
-+    r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])"
++    r"(?<![A-Za-z0-9+/_=-])"
++    r"(?:[A-Za-z0-9+][A-Za-z0-9+/]{23,}|[A-Za-z0-9_][A-Za-z0-9_-]{23,})={0,2}"
++    r"(?![A-Za-z0-9+/_=-])"
 +)
 +_SENSITIVE_DECODED_KEYWORDS = (
 +    "access_token",
@@ -267,7 +265,9 @@ index 0000000..d0dde82
 +    "secret",
 +    "password",
 +    "private key",
++    "authorization",
 +    "bearer",
++    "cookie",
 +    "antigravity-oauth-token",
 +)
 +
@@ -360,16 +360,23 @@ index 0000000..d0dde82
 +def _redact_base64_match(match: re.Match[str]) -> str:
 +    """Redact a standard or URL-safe Base64 token if decoded payload holds credential markers."""
 +    token = match.group(0)
++    if _HEX_HASH_RE.match(token):
++        return token
 +    normalized = token.replace("-", "+").replace("_", "/")
 +    padded = normalized + "=" * (-len(normalized) % 4)
 +    try:
-+        decoded = base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore")
++        raw_bytes = binascii.a2b_base64(padded, strict_mode=True)
 +    except (binascii.Error, ValueError):
++        return token
++    decoded = raw_bytes.decode("utf-8", errors="ignore")
++    if not decoded:
 +        return token
 +    lowered = decoded.lower()
 +    if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
 +        return _REDACTED
-+    if _KNOWN_TOKEN_RE.search(decoded) is not None or _AWS_KEY_RE.search(decoded) is not None:
++    if any(p in decoded for p in _ALL_KNOWN_PREFIXES) and _KNOWN_TOKEN_RE.search(decoded):
++        return _REDACTED
++    if any(p in decoded for p in _AWS_PREFIXES) and _AWS_KEY_RE.search(decoded):
 +        return _REDACTED
 +    return token
 +
@@ -487,10 +494,10 @@ index 0000000..bcc64db
 +    )
 diff --git a/tests/unit/test_redactor_and_spotlight.py b/tests/unit/test_redactor_and_spotlight.py
 new file mode 100644
-index 0000000..29c8a5d
+index 0000000..2bbdd8e
 --- /dev/null
 +++ b/tests/unit/test_redactor_and_spotlight.py
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,356 @@
 +"""Unit tests for 3-stage secret redactor and 128-bit nonce spotlighting."""
 +
 +from __future__ import annotations
@@ -622,6 +629,25 @@ index 0000000..29c8a5d
 +    json_cookie = '{"Cookie": "session=json_cookie_secret_123", "ok": 1}'
 +    assert "json_cookie_secret_123" not in redact(json_cookie)
 +    assert redact(json_cookie) == '{"Cookie": "[REDACTED]", "ok": 1}'
++
++    # URL query and URL-encoded credentials inside JSON strings preserve valid JSON syntax
++    json_url_line = _json.dumps(
++        {
++            "cb": "https://example.com/oauth?code=url_code_sec_111&access_token=url_tok_sec_222",
++            "enc": "access_token%3Denc_tok_sec_333",
++            "ok": 1,
++        }
++    )
++    redacted_url_json = redact(json_url_line)
++    parsed_url_json = _json.loads(redacted_url_json)
++    assert parsed_url_json["ok"] == 1
++    for url_leak in ("url_code_sec_111", "url_tok_sec_222", "enc_tok_sec_333"):
++        assert url_leak not in redacted_url_json
++
++    b64_basic_auth = base64.b64encode(b"Authorization: Basic dXNlcjpwYXNz").decode("ascii")
++    assert b64_basic_auth not in redact(f"hdr: {b64_basic_auth}")
++    b64_cookie = base64.b64encode(b"Cookie: session=supersecret").decode("ascii")
++    assert b64_cookie not in redact(f"hdr: {b64_cookie}")
 +
 +    # Multiline JSON / transcript.jsonl headers and .env assignments scrub cleanly
 +    jsonl_line = _json.dumps(
@@ -774,6 +800,13 @@ index 0000000..29c8a5d
 +    assert "[REDACTED_PEM_PRIVATE_KEY]" in adv_result
 +    assert adv_elapsed_ms < 200.0
 +
++    # 1 MiB of 28-char Unix filesystem paths / identifiers (< 200 ms without Base64 thrash)
++    path_chunk = "/home/adamoutler/gemini-agy-\n"
++    path_payload = (path_chunk * (1_048_576 // len(path_chunk) + 1))[:1_048_576]
++    p_start = time.perf_counter()
++    assert redact(path_payload) == path_payload
++    assert (time.perf_counter() - p_start) * 1000.0 < 200.0
++
 +    # Adversarial unclosed quote + 5,000 backslashes (CWE-1333 Fibonacci ReDoS probe < 50 ms)
 +    backslash_probe = 'KEY="' + ("\\" * 5_000)
 +    bs_start = time.perf_counter()
@@ -823,10 +856,10 @@ index 0000000..29c8a5d
 +        assert re.search(r"(?i)<\s*/?\s*untrusted_workspace_data", inner) is None
 diff --git a/tests/unit/test_tts_formatting.py b/tests/unit/test_tts_formatting.py
 new file mode 100644
-index 0000000..2ec34d3
+index 0000000..e745649
 --- /dev/null
 +++ b/tests/unit/test_tts_formatting.py
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,147 @@
 +"""Unit tests for TTS-friendly reply formatting."""
 +
 +from __future__ import annotations
@@ -952,10 +985,20 @@ index 0000000..2ec34d3
 +    out_single = format_tts_reply(single_line_fence, ref)
 +    assert "inline_fenced_secret" not in out_single
 +
++    # 4-backtick GFM outer fence wrapping a 3-backtick inner fence must strip the entire block
++    nested_4tick = "Summary ok. ````md\n```py\nx = 1\n```\n```` Second sentence."
++    out_4tick = format_tts_reply(nested_4tick, ref)
++    lead_4tick = out_4tick.split("\n\n", maxsplit=1)[0]
++    assert lead_4tick == "Summary ok. Second sentence."
++    assert "x = 1" not in lead_4tick
++    assert "`" not in lead_4tick
++
 +    for adversarial in (
 +        "-" * 500 + " Summary banner.",
 +        "---   " * 200 + "X",
 +        " " * 200_000 + "X",
++        ("---|---\n" * 131_072)[:1_048_576],
++        ("|---|---|\n" * 116_508)[:1_048_576],
 +        ("```code``` " * 95_000)[:1_048_576],
 +        ("Plain summary line. " * 55_000)[:1_048_576],
 +    ):

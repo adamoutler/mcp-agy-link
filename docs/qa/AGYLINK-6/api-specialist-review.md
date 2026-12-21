@@ -1,19 +1,17 @@
 # Application Security Specialist Review - AGYLINK-6
 
 - **Reviewer:** Application Security Engineer (`persona-security-engineer`)
-- **Commit Reviewed:** `5ddb9257fa0f66ac22360c5aa9aa71bf345d47e3` (`5ddb925`)
+- **Commit Reviewed:** `e8e529a21eedaaf1c2e46b2c2047b1db2272d1ab` (`e8e529a`)
 - **Verdict:** `APPROVED`
 
 ## Verification Summary
 
-1. **Cross-Tool `cmd_value` Parameter-Injection Short-Circuit Eliminated (`src/mcp_agy_link/security/hook_guard.py` L616-L630):**
-   - Only `tool_lower in _COMMAND_TOOLS_LOWER` routes to `_validate_low_command_tool_input` + `_scrub_git_command`. Any non-command tool supplying `cmd_value is not None` (`cmd`, `command`, `commandLine`) is immediately denied (`test_overlay_and_hook_guard.py` L876-L889).
+1. **`_inspect_git_config` INI Line-Continuation Folding & Positive Section/Key Allowlist (`src/mcp_agy_link/security/hook_guard.py` L72-L116, L446-L501):**
+   - Folds Git C-lexer backslash-newline continuations (`re.sub(r"\\\r?\n", "", raw)`, `L478`) prior to scanning and enforces a positive section allowlist (`_ALLOWED_GIT_CONFIG_SECTIONS`) + forbidden key denylist (`_FORBIDDEN_GIT_CONFIG_KEYS`), blocking `[diff "pwn"] command = ...`, `ext\\\nernal = ...`, and `[fil\\\nter "lfs"]` (`tests/unit/test_overlay_and_hook_guard.py` L1009-L1028).
 
-2. **Strict Command-Tool `Cwd` & `env` Validation (`src/mcp_agy_link/security/hook_guard.py` L489-L522):**
-   - `_validate_low_command_tool_input` denies unknown keys (including `env`) on command tools in `"low"` mode and requires any working-directory key (`cwd`, `dir_path`, `directory`, etc.) to resolve strictly to `real_workspace` without glob or `$` metacharacters (`test_overlay_and_hook_guard.py` L890-L958).
+2. **Mandatory Standalone `<workspace>/.git/config` & `GIT_CEILING_DIRECTORIES` (`src/mcp_agy_link/security/hook_guard.py` L448-L473, `src/mcp_agy_link/agy/overlay.py` L96-L104, L195-L237):**
+   - `_inspect_git_config` requires `<workspace>/.git` (`os.lstat` + `S_ISDIR`, non-symlink) and `<workspace>/.git/config` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`), preventing non-git subdirectory workspaces from climbing into uninspected ancestor `.git` repositories (`test_overlay_and_hook_guard.py` L1056-L1077).
+   - `build_sanitized_child_env` sets `GIT_CEILING_DIRECTORIES` to `workspace_root.parent` (or `/`), and `_write_secure_json` uses `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`).
 
-3. **Post-`unquote` Percent-Encoded Glob/Dollar Rejection (`src/mcp_agy_link/security/hook_guard.py` L651-L678):**
-   - Checks `_GLOB_META_CHARS` (`*?[]{}`), `"$"`, and `_matches_secret_pattern` on both `raw_path` and `norm_path` (after `urllib.parse.unquote`), blocking `file:///ws/%5bC%5dREDENTIALS.md`, `file:///ws/%2a`, and `file:///ws/%24HOME` (`test_overlay_and_hook_guard.py` L913-L924).
-
-4. **`.git/config` `gpg`/`showSignature`/`pager` Gadgets, `.git/**/config`, Duplicate JSON Keys, & Live Read-Only Git Test:**
-   - `_DANGEROUS_GIT_CONFIG_TOKENS` (`hook_guard.py` L36-L50) blocks `gpg`, `showsignature`, `alternaterefscommand`, and `pager`; `overlay.py` (`L219-L228`) sets `GIT_CONFIG_COUNT=4` (`log.showSignature=false`); `_matches_secret_pattern` (`hook_guard.py` L333) blocks `config` under any `.git` ancestor (`.git/modules/*/config`); `cli.py` (`L104-L121`) rejects duplicate or case-colliding JSON keys via `object_pairs_hook`; and `test_overlay_and_hook_guard.py` (`L178-L208`) executes real `git status` and `git diff --stat` against a `0o555` read-only `.git` directory under `build_sanitized_child_env(pathway="low")` with zero `.git/index.lock` errors.
+3. **Universal `"yolo"` & `"low"` `state_dir` Protection Across `~<user>`, Wildcard Globs, & `Cwd`/`cd`-Relative Paths (`src/mcp_agy_link/security/hook_guard.py` L310-L353, L586-L667):**
+   - `_expand_env_and_home` resolves `~<real_home.name>` and `os.path.expanduser`, `_collect_scan_base_dirs` includes `Cwd`/`dir_path` and `cd <dir>` targets, and `_token_targets_state_dir` blocks unresolved `~user` state references plus `fnmatchcase` and `glob.glob` wildcard matches against `real_state_dir` (`test_overlay_and_hook_guard.py` L1079-L1127).

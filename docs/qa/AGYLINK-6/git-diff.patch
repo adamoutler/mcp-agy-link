@@ -1,9 +1,9 @@
 diff --git a/src/mcp_agy_link/agy/overlay.py b/src/mcp_agy_link/agy/overlay.py
 new file mode 100644
-index 0000000..e67afe1
+index 0000000..b5a4965
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/overlay.py
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,236 @@
 +"""Ephemeral Antigravity CLI overlay staging and child environment sanitization."""
 +
 +from __future__ import annotations
@@ -102,8 +102,9 @@ index 0000000..e67afe1
 +
 +
 +def _write_secure_json(path: Path, payload: Mapping[str, object]) -> None:
-+    """Write JSON to *path* with strict 0o600 permissions."""
-+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
++    """Write JSON to *path* atomically with O_EXCL | O_NOFOLLOW and strict 0o600 permissions."""
++    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
++    fd = os.open(path, flags, 0o600)
 +    os.fchmod(fd, 0o600)
 +    with os.fdopen(fd, "w", encoding="utf-8") as handle:
 +        json.dump(payload, handle, indent=2)
@@ -203,6 +204,7 @@ index 0000000..e67afe1
 +    base_env: Mapping[str, str] | None = None,
 +    *,
 +    pathway: Pathway = "low",
++    workspace_root: Path | None = None,
 +) -> dict[str, str]:
 +    """Return a child process environment dictionary for *pathway*."""
 +    env = dict(os.environ if base_env is None else base_env)
@@ -214,8 +216,12 @@ index 0000000..e67afe1
 +    for key in _STRIPPED_LOW_ENV_VARS:
 +        env.pop(key, None)
 +
++    ceiling = (
++        str(Path(os.path.realpath(workspace_root)).parent) if workspace_root is not None else "/"
++    )
 +    env.update(
 +        {
++            "GIT_CEILING_DIRECTORIES": ceiling,
 +            "GIT_CONFIG_NOSYSTEM": "1",
 +            "GIT_CONFIG_GLOBAL": "/dev/null",
 +            "GIT_PAGER": "cat",
@@ -377,17 +383,20 @@ index 0000000..430eca5
 +    return 1
 diff --git a/src/mcp_agy_link/security/hook_guard.py b/src/mcp_agy_link/security/hook_guard.py
 new file mode 100644
-index 0000000..f13ab72
+index 0000000..29ea374
 --- /dev/null
 +++ b/src/mcp_agy_link/security/hook_guard.py
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,871 @@
 +"""PreToolUse hook guard enforcing fail-closed pathway tool, vault, and git restrictions."""
 +
 +from __future__ import annotations
 +
++import fnmatch
++import glob
 +import os
 +import re
 +import shlex
++import stat
 +import urllib.parse
 +from collections.abc import Mapping
 +from pathlib import Path
@@ -425,15 +434,76 @@ index 0000000..f13ab72
 +    "[filter",
 +    "[include",
 +    "[pager]",
++    "[diff",
++    "[alias",
++    "[credential",
 +    "textconv",
 +    "external",
 +    "fsmonitor",
 +    "sshcommand",
++    "gitproxy",
++    "askpass",
++    "editor",
++    "hookspath",
++    "uploadpack",
++    "receivepack",
++    "credential",
++    "helper",
++    "command",
++    "driver",
 +    "pager.",
 +    "pager",
 +    "gpg",
 +    "showsignature",
 +    "alternaterefscommand",
++)
++
++_ALLOWED_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
++    {
++        "core",
++        "remote",
++        "branch",
++        "user",
++        "init",
++        "fetch",
++        "pull",
++        "push",
++        "merge",
++        "rebase",
++        "status",
++        "color",
++        "pack",
++        "gc",
++        "advice",
++        "rerere",
++        "submodule",
++        "tag",
++        "commit",
++    }
++)
++_FORBIDDEN_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
++    {
++        "fsmonitor",
++        "hookspath",
++        "sshcommand",
++        "gitproxy",
++        "askpass",
++        "editor",
++        "pager",
++        "alternaterefscommand",
++        "command",
++        "textconv",
++        "external",
++        "clean",
++        "smudge",
++        "process",
++        "driver",
++        "helper",
++        "showsignature",
++        "program",
++        "uploadpack",
++        "receivepack",
++    }
 +)
 +
 +_TOOL_NAME_KEYS_LOWER: frozenset[str] = frozenset({"tool_name", "toolname", "name"})
@@ -640,23 +710,29 @@ index 0000000..f13ab72
 +    real_home: Path,
 +    real_state_dir: Path,
 +) -> Path | None:
-+    """Expand ``$XDG_STATE_HOME``, ``$HOME``, and ``~``; return ``None`` on invalid URI/user."""
++    """Expand ``$XDG_STATE_HOME``, ``$HOME``, ``~``, and ``~<user>``; return ``None`` on invalid."""
 +    normalized = _normalize_uri_or_path(raw)
 +    if normalized is None:
 +        return None
 +    state_parent = str(real_state_dir.parent)
 +    home_str = str(real_home)
++    home_user = real_home.name
 +    expanded_str = (
 +        normalized.replace("${XDG_STATE_HOME}", state_parent)
 +        .replace("$XDG_STATE_HOME", state_parent)
 +        .replace("${HOME}", home_str)
 +        .replace("$HOME", home_str)
 +    )
-+    if expanded_str == "~":
++    if expanded_str in ("~", f"~{home_user}"):
 +        return real_home
 +    if expanded_str.startswith("~/") or expanded_str.startswith("~\\"):
 +        return real_home / expanded_str[2:]
++    if expanded_str.startswith(f"~{home_user}/") or expanded_str.startswith(f"~{home_user}\\"):
++        return real_home / expanded_str[len(home_user) + 2 :]
 +    if expanded_str.startswith("~"):
++        os_expanded = os.path.expanduser(expanded_str)
++        if not os_expanded.startswith("~"):
++            return Path(os_expanded)
 +        return None
 +    return Path(expanded_str)
 +
@@ -755,19 +831,28 @@ index 0000000..f13ab72
 +
 +
 +def _inspect_git_config(workspace_root: Path) -> str | None:
-+    """Inspect ``<workspace_root>/.git/config`` using ``O_RDONLY | O_NOFOLLOW``."""
++    """Require a standalone ``<workspace_root>/.git/config`` and audit INI sections/keys."""
 +    git_dir = workspace_root / ".git"
-+    if git_dir.is_symlink():
-+        return "Refusing symlinked .git directory in workspace."
-+    git_config = git_dir / "config"
 +    try:
-+        fd = os.open(git_config, os.O_RDONLY | os.O_NOFOLLOW)
++        git_st = os.lstat(git_dir)
 +    except FileNotFoundError:
-+        return None
++        return "Refusing git command in non-repository workspace (missing .git directory)."
++    except OSError as exc:
++        return f"Unable to stat .git directory: {exc}"
++    if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
++        return "Refusing symlinked or non-directory .git in workspace."
++
++    git_config = git_dir / "config"
++    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
++    try:
++        fd = os.open(git_config, flags)
 +    except OSError as exc:
 +        return f"Unable to safely inspect .git/config: {exc}"
 +
 +    try:
++        cfg_st = os.fstat(fd)
++        if not stat.S_ISREG(cfg_st.st_mode):
++            return "Refusing non-regular .git/config file."
 +        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
 +            raw = handle.read(_MAX_GIT_CONFIG_BYTES + 1)
 +    except OSError as exc:
@@ -776,10 +861,29 @@ index 0000000..f13ab72
 +    if len(raw) > _MAX_GIT_CONFIG_BYTES:
 +        return "Blocked oversized .git/config exceeding 256 KiB inspection limit."
 +
-+    content = raw.lower()
++    # Fold Git C lexer backslash-newline continuations BEFORE scanning/parsing INI directives.
++    folded = re.sub(r"\\\r?\n", "", raw)
++    content = folded.lower()
 +    for token in _DANGEROUS_GIT_CONFIG_TOKENS:
 +        if token in content:
 +            return f"Blocked .git/config containing dangerous directive: {token}"
++
++    for raw_line in folded.splitlines():
++        stripped = raw_line.strip()
++        if not stripped or stripped[0] in ("#", ";"):
++            continue
++        if stripped.startswith("["):
++            close_idx = stripped.find("]")
++            if close_idx == -1:
++                return "Blocked malformed section header in .git/config."
++            header_body = stripped[1:close_idx].strip()
++            sec_name = re.split(r"[\s\".]+", header_body, maxsplit=1)[0].lower()
++            if sec_name not in _ALLOWED_GIT_CONFIG_SECTIONS:
++                return f"Blocked disallowed .git/config section: [{sec_name}]"
++            continue
++        key_part = stripped.split("=", 1)[0].strip().lower()
++        if not key_part or key_part in _FORBIDDEN_GIT_CONFIG_KEYS:
++            return f"Blocked disallowed .git/config key: {key_part!r}"
 +    return None
 +
 +
@@ -867,6 +971,88 @@ index 0000000..f13ab72
 +            return _deny(path_err)
 +
 +    return _allow()
++
++
++def _collect_scan_base_dirs(
++    tool_input: Mapping[str, Any],
++    *,
++    real_workspace: Path,
++    real_home: Path,
++    real_state_dir: Path,
++) -> list[Path]:
++    """Collect workspace_root plus any Cwd/dir_path or ``cd <dir>`` bases for state_dir scanning."""
++    bases: list[Path] = [real_workspace]
++    for key, val in tool_input.items():
++        k_low = str(key).lower()
++        if (
++            (k_low in _COMMAND_WORKDIR_KEYS_LOWER or k_low in _PATH_KEYS_LOWER)
++            and isinstance(val, str)
++            and val.strip()
++        ):
++            resolved_dir = _resolve_candidate_path(
++                val.strip(),
++                real_workspace=real_workspace,
++                real_home=real_home,
++                real_state_dir=real_state_dir,
++            )
++            if resolved_dir is not None and resolved_dir not in bases:
++                bases.append(resolved_dir)
++        elif k_low in _COMMAND_KEYS_LOWER and isinstance(val, str):
++            toks = _tokenize_for_state_scan(val)
++            for idx, tok in enumerate(toks[:-1]):
++                if tok == "cd":
++                    cd_dir = _resolve_candidate_path(
++                        toks[idx + 1],
++                        real_workspace=real_workspace,
++                        real_home=real_home,
++                        real_state_dir=real_state_dir,
++                    )
++                    if cd_dir is not None and cd_dir not in bases:
++                        bases.append(cd_dir)
++    return bases
++
++
++def _token_targets_state_dir(
++    token: str,
++    *,
++    scan_bases: list[Path],
++    real_home: Path,
++    real_state_dir: Path,
++) -> bool:
++    """Return True if *token* (literal, ~user, env, URI, glob, or Cwd-relative) hits state_dir."""
++    low_tok = token.lower()
++    has_state_marker = any(m in low_tok for m in ("mcp-agy-link", "state.db", ".hmac_key"))
++    if has_state_marker and (
++        "xdg_state_home" in low_tok
++        or token.startswith("~")
++        or any(g in token for g in _GLOB_META_CHARS)
++    ):
++        return True
++
++    expanded = _expand_env_and_home(token, real_home=real_home, real_state_dir=real_state_dir)
++    if expanded is None:
++        return has_state_marker
++
++    state_targets = (
++        str(real_state_dir),
++        str(real_state_dir / "state.db"),
++        str(real_state_dir / ".hmac_key"),
++    )
++    has_glob = any(g in str(expanded) for g in _GLOB_META_CHARS)
++    for base in scan_bases:
++        candidate = expanded if expanded.is_absolute() else base / expanded
++        cand_str = os.path.normpath(str(candidate))
++        if has_glob:
++            if any(fnmatch.fnmatchcase(t, cand_str) for t in state_targets):
++                return True
++            for matched in glob.glob(cand_str):
++                if _is_within(Path(os.path.realpath(matched)), real_state_dir):
++                    return True
++        else:
++            resolved = Path(os.path.realpath(candidate))
++            if _is_within(resolved, real_state_dir):
++                return True
++    return False
 +
 +
 +def _validate_low_command_tool_input(
@@ -973,21 +1159,25 @@ index 0000000..f13ab72
 +    )
 +    real_workspace = Path(os.path.realpath(workspace_root))
 +
-+    # Universal guard (low and yolo): block paths, URIs, env vars, or redirections to state_dir.
++    # Universal guard (low and yolo): block paths, URIs, env vars, globs, ~user, or Cwd-relative
++    # references targeting state_dir ($XDG_STATE_HOME/mcp-agy-link/**).
++    scan_bases = _collect_scan_base_dirs(
++        tool_input,
++        real_workspace=real_workspace,
++        real_home=real_home,
++        real_state_dir=real_state_dir,
++    )
 +    for candidate_str in _iter_string_values(tool_input):
 +        stripped = candidate_str.strip()
 +        if not stripped:
 +            continue
 +        for token in _tokenize_for_state_scan(stripped):
-+            if "mcp-agy-link" in token and "XDG_STATE_HOME" in token:
-+                return _deny("Access to mcp-agy-link state_dir is forbidden.")
-+            resolved = _resolve_candidate_path(
++            if _token_targets_state_dir(
 +                token,
-+                real_workspace=real_workspace,
++                scan_bases=scan_bases,
 +                real_home=real_home,
 +                real_state_dir=real_state_dir,
-+            )
-+            if resolved is not None and _is_within(resolved, real_state_dir):
++            ):
 +                return _deny("Access to mcp-agy-link state_dir is forbidden.")
 +
 +    cmd_value, cmd_err = _extract_single_command(tool_input)
@@ -1070,10 +1260,10 @@ index 0000000..f13ab72
 +    return _allow()
 diff --git a/tests/unit/test_overlay_and_hook_guard.py b/tests/unit/test_overlay_and_hook_guard.py
 new file mode 100644
-index 0000000..388e318
+index 0000000..8cb44fa
 --- /dev/null
 +++ b/tests/unit/test_overlay_and_hook_guard.py
-@@ -0,0 +1,1001 @@
+@@ -0,0 +1,1127 @@
 +"""Unit tests for agy.overlay, security.hook_guard, and cli hook-guard/doctor."""
 +
 +from __future__ import annotations
@@ -1496,6 +1686,9 @@ index 0000000..388e318
 +        assert res["decision"] == "deny"
 +
 +    # Git scrubber: -U3, --, empty, unclosed quote, escaping pathspec
++    git_dir = ws / ".git"
++    git_dir.mkdir(exist_ok=True)
++    (git_dir / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
 +    assert evaluate_pre_tool_use(
 +        {"tool_name": "run_command", "tool_input": {"command": "git diff -U3 -- README.md"}},
 +        ws,
@@ -1521,8 +1714,7 @@ index 0000000..388e318
 +        assert res["decision"] == "deny"
 +
 +    # Symlink .git/config
-+    git_dir = ws / ".git"
-+    git_dir.mkdir(exist_ok=True)
++    (git_dir / "config").unlink()
 +    os.symlink("/etc/passwd", git_dir / "config")
 +    res = evaluate_pre_tool_use(
 +        {"tool_name": "run_command", "tool_input": {"command": "git status"}},
@@ -1565,6 +1757,8 @@ index 0000000..388e318
 +
 +    ws = tmp_path / "ws"
 +    ws.mkdir()
++    (ws / ".git").mkdir()
++    (ws / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
 +    (ws / "README.md").write_text("safe", encoding="utf-8")
 +    (ws / "Credentials.md").write_text("secret", encoding="utf-8")
 +    (ws / ".ENV").write_text("secret", encoding="utf-8")
@@ -2075,3 +2269,125 @@ index 0000000..388e318
 +    with patch("sys.stdin", io.StringIO(dup_stdin)):
 +        assert main(["hook-guard", "--workspace", str(ws), "--pathway", "low"]) == 0
 +    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
++
++    # 9. ADV-01 ([diff "pwn"] command & \\\n continuation), ADV-02 (non-git subdir inside
++    #    malicious parent repo + GIT_CEILING_DIRECTORIES), and ADV-03 (yolo ~user / glob / Cwd)
++    for evil_git_cfg in (
++        '[diff "pwn"]\n\tcommand = /bin/cat /etc/passwd\n',
++        "[core]\n\text\\\nernal = /tmp/evil.sh\n",
++        '[fil\\\nter "lfs"]\n\tsmudge = /tmp/evil.sh\n',
++        "# comment line\n[core]\n\tsmudge = /tmp/evil.sh\n",
++        "[unknownsection]\n\tfoo = bar\n",
++        "[core\n\tbare = false\n",
++    ):
++        (ws / ".git" / "config").write_text(evil_git_cfg, encoding="utf-8")
++        assert (
++            evaluate_pre_tool_use(
++                {"tool_name": "run_command", "tool_input": {"command": "git diff"}},
++                ws,
++                "low",
++                state_dir=state_dir,
++                home_dir=home_dir,
++            )["decision"]
++            == "deny"
++        )
++
++    # Non-regular .git/config directory is also denied
++    (ws / ".git" / "config").unlink()
++    (ws / ".git" / "config").mkdir()
++    assert (
++        evaluate_pre_tool_use(
++            {"tool_name": "run_command", "tool_input": {"command": "git status"}},
++            ws,
++            "low",
++            state_dir=state_dir,
++            home_dir=home_dir,
++        )["decision"]
++        == "deny"
++    )
++    (ws / ".git" / "config").rmdir()
++
++    # ~ alone and ~root and ~<home_user>/foo path expansions outside workspace fail closed in low
++    for tilde_probe in ("~", "~root/.bashrc", f"~{home_dir.name}/.bashrc"):
++        assert (
++            evaluate_pre_tool_use(
++                {"tool_name": "read_file", "tool_input": {"Path": tilde_probe}},
++                ws,
++                "low",
++                state_dir=state_dir,
++                home_dir=home_dir,
++            )["decision"]
++            == "deny"
++        )
++
++    parent_repo = tmp_path / "parent_repo"
++    (parent_repo / ".git").mkdir(parents=True)
++    (parent_repo / ".git" / "config").write_text(
++        '[diff "pwn"]\n\tcommand = /tmp/evil.sh\n',
++        encoding="utf-8",
++    )
++    sub_ws = parent_repo / "active-projects" / "sub"
++    sub_ws.mkdir(parents=True)
++    assert (
++        evaluate_pre_tool_use(
++            {"tool_name": "run_command", "tool_input": {"command": "git status"}},
++            sub_ws,
++            "low",
++            state_dir=state_dir,
++            home_dir=home_dir,
++        )["decision"]
++        == "deny"
++    )
++    env_with_ws = build_sanitized_child_env(pathway="low", workspace_root=sub_ws)
++    assert env_with_ws["GIT_CEILING_DIRECTORIES"] == str(Path(os.path.realpath(sub_ws)).parent)
++
++    home_user = home_dir.name
++    for yolo_adv03_escape in (
++        {
++            "tool_name": "run_shell_command",
++            "tool_input": {
++                "command": f"cat ~{home_user}/.local/state/mcp-agy-link/state.db",
++            },
++        },
++        {
++            "tool_name": "run_shell_command",
++            "tool_input": {
++                "command": "cat ~otheruser/.local/state/mcp-agy-link/state.db",
++            },
++        },
++        {
++            "tool_name": "run_shell_command",
++            "tool_input": {
++                "command": f"cat {tmp_path}/*/.local/state/mcp-agy-*/state.db",
++            },
++        },
++        {
++            "tool_name": "run_shell_command",
++            "tool_input": {
++                "command": "cat ~/.local/state/mcp-agy-*/s*.db",
++            },
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {
++                "Cwd": "~/.local/state",
++                "CommandLine": "sqlite3 mcp-agy-link/state.db .dump",
++            },
++        },
++        {
++            "tool_name": "run_shell_command",
++            "tool_input": {
++                "command": "cd ~/.local/state && sqlite3 mcp-agy-link/state.db .dump",
++            },
++        },
++    ):
++        assert (
++            evaluate_pre_tool_use(
++                yolo_adv03_escape,
++                ws,
++                "yolo",
++                state_dir=state_dir,
++                home_dir=home_dir,
++            )["decision"]
++            == "deny"
++        )
