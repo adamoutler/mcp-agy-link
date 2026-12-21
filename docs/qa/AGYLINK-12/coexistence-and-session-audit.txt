@@ -1,0 +1,51 @@
+PRE_REMOTE_CONTROL_PID=39119
+POST_REMOTE_CONTROL_PID=39119
+POST_ACP_WORKER_COUNT=0
+CREATED_CONVERSATION_UUID=7d8573ae-7ee8-45b0-bd87-a02f1ea5d367
+CREATED_CONVERSATION_TITLE=Gemini App E2E Bridge Status
+DEFAULT_WORKSPACE_DIR=/home/adamoutler/MeatloafBot
+PUBLIC_MCP_HOST=agylink.hackedyour.info
+
+=== MCP_AGY_LINK_DOCTOR_JSON ===
+{
+  "healthy": true,
+  "euid": 1000,
+  "uid_check_ok": true,
+  "uid_check_detail": "verified /home/adamoutler/.gemini/antigravity-cli/conversation_summaries.db",
+  "landlock_abi": 8,
+  "bwrap_ok": true,
+  "bwrap_detail": "bwrap userns available",
+  "acp_handshake_ok": true,
+  "acp_handshake_detail": "initialize + session/new ok (sessionId=eea5a157-5c23-4fff-a287-077d772e8fe3)",
+  "pre_tool_use_ok": true
+}
+
+=== PRE_POST_REMOTE_CONTROL_COEXISTENCE ===
+pre_daemon_meta_path=/home/adamoutler/.gemini/antigravity-cli/daemon/cli-server.json
+pre_remote_control_pid=39119
+pre_remote_control_port=42499
+pre_remote_control_cmd=/home/adamoutler/.local/bin/agy --dangerously-skip-permissions remote-control serve
+post_remote_control_pid=39119
+post_remote_control_port=42499
+post_mcp_agy_link_orphan_acp_workers=0
+
+=== LIVE_OAUTH21_AND_STREAMABLE_HTTP_TRACE_REDACTED ===
+HEAD /mcp -> 401 Unauthorized (RFC 9728 WWW-Authenticate + Link <https://agylink.hackedyour.info/.well-known/oauth-protected-resource>; rel="oauth-protected-resource")
+GET /.well-known/oauth-protected-resource -> 200 OK
+GET /.well-known/oauth-authorization-server -> 200 OK
+POST /oauth/register -> 201 Created (client_name="Google", client_id=agy-client-0c3a8470, client_secret=[REDACTED], client_secret_expires_at=0)
+GET /icon.svg -> 200 OK (Access-Control-Allow-Origin: *, Cross-Origin-Resource-Policy: cross-origin)
+GET /oauth/authorize?response_type=code&client_id=agy-client-0c3a8470&redirect_uri=https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp&scope=agy:read+agy:yolo&resource=https://agylink.hackedyour.info/mcp&code_challenge=[REDACTED]&code_challenge_method=S256&state=[REDACTED] -> 200 OK (Referrer-Policy: same-origin, Content-Security-Policy: form-action 'self' https://oauth-redirect.googleusercontent.com https://myaccount.google.com https://gemini.google.com https://accounts.google.com https://vertexaisearch.cloud.google.com)
+POST /oauth/authorize -> 302 Found (Location: https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp?code=[REDACTED]&state=[REDACTED], Referrer-Policy: no-referrer)
+POST /oauth/token -> 200 OK (access_token=[REDACTED], refresh_token=[REDACTED], scope="agy:read agy:yolo")
+POST /mcp (initialize, notifications/initialized, tools/list, tools/call: get_quota_status, send_msg turn 1, send_msg turn 2, send_msg_yolo confirmation prompt) -> 200 OK / 202 Accepted
+
+=== AGY_CONVERSATIONS_LIST ===
+Saved conversations: 2534 (total 13.02 GB)
+ID                                    SIZE      MODIFIED          STATUS  TITLE
+7d8573ae-7ee8-45b0-bd87-a02f1ea5d367  768.0 KB  2026-12-21 11:34  active  Gemini App E2E Bridge Status
+
+=== REMOTE_CONTROL_LIST_CONVERSATIONS ===
+service_method=LanguageServerService.GetAllCascadeTrajectories status=200 port=42499
+{"7d8573ae-7ee8-45b0-bd87-a02f1ea5d367":{"summary":"Gemini App E2E Bridge Status","stepCount":5,"lastModifiedTime":"2026-12-21T16:34:27.498705700Z","workspace":"/home/adamoutler/MeatloafBot"}}
+web_ui_verified=https://antigravity.google.com (Turn 1: "Live Gemini App E2E bridge connectivity is confirmed, and I am operating in the /home/adamoutler/MeatloafBot workspace directory." | Turn 2: "Confirmed: this is turn 2 in the same shared Antigravity conversation (7d8573ae-7ee8-45b0-bd87-a02f1ea5d367), continuing from turn 1's live Gemini App E2E bridge connectivity check in /home/adamoutler/MeatloafBot.")

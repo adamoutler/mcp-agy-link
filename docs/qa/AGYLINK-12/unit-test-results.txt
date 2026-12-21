@@ -1,0 +1,129 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0
+rootdir: /home/adamoutler/gemini-agy-link
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collected 166 items
+
+tests/integration/test_http_mcp_and_oauth21.py ...                       [  1%]
+tests/integration/test_runnerd_lifecycle_and_locks.py .......            [  6%]
+tests/unit/test_brain_fts5.py ....                                       [  8%]
+tests/unit/test_catalog_and_resolver.py .......                          [ 12%]
+tests/unit/test_check_licenses.py ......                                 [ 16%]
+tests/unit/test_config_and_models.py ................                    [ 25%]
+tests/unit/test_doctor_cli.py ....                                       [ 28%]
+tests/unit/test_icon_and_consent_ui.py ...                               [ 30%]
+tests/unit/test_landlock_and_sandbox.py .........                        [ 35%]
+tests/unit/test_locks_and_uid_guard.py .........                         [ 40%]
+tests/unit/test_mcp_tools_and_yolo_gate.py ...                           [ 42%]
+tests/unit/test_no_sigkill_gate.py ...............                       [ 51%]
+tests/unit/test_overlay_and_hook_guard.py ..........                     [ 57%]
+tests/unit/test_pairing_and_tunnel_detect.py ....                        [ 60%]
+tests/unit/test_proc_safety.py ................                          [ 69%]
+tests/unit/test_quota_telemetry.py ...                                   [ 71%]
+tests/unit/test_redactor_and_spotlight.py ...........................    [ 87%]
+tests/unit/test_state_db.py ........                                     [ 92%]
+tests/unit/test_tts_formatting.py ......                                 [ 96%]
+tests/unit/test_verify_live_e2e_audit.py ...                             [ 98%]
+tests/unit/test_webhook_and_scheduler.py ...                             [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                                        Stmts   Miss Branch BrPart  Cover   Missing
+---------------------------------------------------------------------------------------
+scripts/verify_live_e2e.py                    256      4    102      5    97%   124, 130, 280, 302->301, 349
+src/mcp_agy_link/__init__.py                    2      0      0      0   100%
+src/mcp_agy_link/__main__.py                    5      0      2      0   100%
+src/mcp_agy_link/agy/__init__.py               10      0      0      0   100%
+src/mcp_agy_link/agy/acp_worker.py            315      7    138     14    95%   101->103, 181, 193, 242->245, 256-257, 296->317, 355->358, 373, 412->445, 418->445, 420->445, 422->445, 450, 495, 508->512
+src/mcp_agy_link/agy/brain.py                 290     12    130      6    96%   130->127, 145-146, 161, 187-188, 195, 264, 285, 373-374, 418-419, 535->524
+src/mcp_agy_link/agy/catalog.py               312      8    142     14    95%   120, 146, 156, 163, 170->161, 222, 309, 312, 316->320, 325, 416->414, 466->470, 468->470, 546->549
+src/mcp_agy_link/agy/doctor.py                256     11     88      6    95%   77, 80-83, 92-93, 109, 118, 139->115, 157->168, 165-166, 303->305
+src/mcp_agy_link/agy/locks.py                  76      1     28      1    98%   87
+src/mcp_agy_link/agy/overlay.py                71      0     12      0   100%
+src/mcp_agy_link/agy/proc_safety.py            73      2     40      3    96%   72-73, 75->83, 77->83
+src/mcp_agy_link/agy/quota.py                 104      0     30      1    99%   149->153
+src/mcp_agy_link/agy/sandbox.py               246      6     78      3    97%   145-146, 369->361, 393-394, 450, 464
+src/mcp_agy_link/assets/__init__.py           138      0     36      0   100%
+src/mcp_agy_link/cli.py                       162      1     62      5    97%   84->90, 141->38, 251->254, 297->311, 327
+src/mcp_agy_link/config.py                     55      0      8      0   100%
+src/mcp_agy_link/mcp_server/__init__.py         4      0      0      0   100%
+src/mcp_agy_link/mcp_server/formatting.py      54      0     22      0   100%
+src/mcp_agy_link/mcp_server/http_app.py       279      3     90      4    98%   39->42, 159->161, 196-197, 487
+src/mcp_agy_link/mcp_server/server.py         381     12    126      6    96%   377-378, 406-407, 413->428, 426->414, 434->432, 459->457, 463->442, 556-557, 756-757, 951-952, 1000-1001
+src/mcp_agy_link/mcp_server/yolo_gate.py       88      0     28      0   100%
+src/mcp_agy_link/models.py                     54      0      6      0   100%
+src/mcp_agy_link/oauth/__init__.py              2      0      0      0   100%
+src/mcp_agy_link/oauth/consent_ui.py           54      0     18      1    99%   77->76
+src/mcp_agy_link/oauth/endpoints.py           619     15    246     15    97%   115, 294->290, 297, 661, 722, 729, 847, 925, 1059, 1061, 1066, 1070->1072, 1113, 1148, 1160-1161, 1176
+src/mcp_agy_link/oauth/pairing.py             100      0     24      0   100%
+src/mcp_agy_link/runner/__init__.py             6      0      0      0   100%
+src/mcp_agy_link/runner/client.py              53      2      6      0    97%   47-48
+src/mcp_agy_link/runner/daemon.py             344      3    100     11    97%   90, 178->180, 180->exit, 277->279, 509->522, 523, 537->536, 558->560, 560->563, 618->622, 702
+src/mcp_agy_link/runner/scheduler.py           64      0     26      1    99%   71->exit
+src/mcp_agy_link/runner/spool.py               86      2     24      2    96%   47, 73
+src/mcp_agy_link/runner/webhook.py            101      2     38      4    96%   54, 98->93, 101, 177->175
+src/mcp_agy_link/security/__init__.py           4      0      0      0   100%
+src/mcp_agy_link/security/hook_guard.py       540     20    330     21    95%   293, 297, 333, 365->358, 422->424, 436, 467->477, 481->489, 502->510, 523->533, 539->548, 557-559, 585-586, 603-604, 632, 648, 688, 758, 774, 860, 913, 969, 973
+src/mcp_agy_link/security/redactor.py         163      3     76      1    98%   224-225, 242
+src/mcp_agy_link/security/spotlight.py         15      0      0      0   100%
+src/mcp_agy_link/store/__init__.py              2      0      0      0   100%
+src/mcp_agy_link/store/state_db.py            366     10     92      4    97%   128-130, 168, 170-172, 212, 602, 840
+src/mcp_agy_link/tunnel/__init__.py             3      0      0      0   100%
+src/mcp_agy_link/tunnel/detect.py             204      1     84      3    99%   75, 252->266, 292->305, 388->410
+---------------------------------------------------------------------------------------
+TOTAL                                        5957    125   2232    131    97%
+Required test coverage of 95.0% reached. Total coverage: 96.87%
+============================= 166 passed in 18.25s =============================
+
+=== COVERAGE_PRECISION_2 ===
+Name                                        Stmts   Miss Branch BrPart   Cover   Missing
+----------------------------------------------------------------------------------------
+scripts/verify_live_e2e.py                    256      4    102      5  97.49%   124, 130, 280, 302->301, 349
+src/mcp_agy_link/__init__.py                    2      0      0      0 100.00%
+src/mcp_agy_link/__main__.py                    5      0      2      0 100.00%
+src/mcp_agy_link/agy/__init__.py               10      0      0      0 100.00%
+src/mcp_agy_link/agy/acp_worker.py            315      7    138     14  95.36%   101->103, 181, 193, 242->245, 256-257, 296->317, 355->358, 373, 412->445, 418->445, 420->445, 422->445, 450, 495, 508->512
+src/mcp_agy_link/agy/brain.py                 290     12    130      6  95.71%   130->127, 145-146, 161, 187-188, 195, 264, 285, 373-374, 418-419, 535->524
+src/mcp_agy_link/agy/catalog.py               312      8    142     14  95.15%   120, 146, 156, 163, 170->161, 222, 309, 312, 316->320, 325, 416->414, 466->470, 468->470, 546->549
+src/mcp_agy_link/agy/doctor.py                256     11     88      6  95.06%   77, 80-83, 92-93, 109, 118, 139->115, 157->168, 165-166, 303->305
+src/mcp_agy_link/agy/locks.py                  76      1     28      1  98.08%   87
+src/mcp_agy_link/agy/overlay.py                71      0     12      0 100.00%
+src/mcp_agy_link/agy/proc_safety.py            73      2     40      3  95.58%   72-73, 75->83, 77->83
+src/mcp_agy_link/agy/quota.py                 104      0     30      1  99.25%   149->153
+src/mcp_agy_link/agy/sandbox.py               246      6     78      3  97.22%   145-146, 369->361, 393-394, 450, 464
+src/mcp_agy_link/assets/__init__.py           138      0     36      0 100.00%
+src/mcp_agy_link/cli.py                       162      1     62      5  97.32%   84->90, 141->38, 251->254, 297->311, 327
+src/mcp_agy_link/config.py                     55      0      8      0 100.00%
+src/mcp_agy_link/mcp_server/__init__.py         4      0      0      0 100.00%
+src/mcp_agy_link/mcp_server/formatting.py      54      0     22      0 100.00%
+src/mcp_agy_link/mcp_server/http_app.py       279      3     90      4  98.10%   39->42, 159->161, 196-197, 487
+src/mcp_agy_link/mcp_server/server.py         381     12    126      6  96.45%   377-378, 406-407, 413->428, 426->414, 434->432, 459->457, 463->442, 556-557, 756-757, 951-952, 1000-1001
+src/mcp_agy_link/mcp_server/yolo_gate.py       88      0     28      0 100.00%
+src/mcp_agy_link/models.py                     54      0      6      0 100.00%
+src/mcp_agy_link/oauth/__init__.py              2      0      0      0 100.00%
+src/mcp_agy_link/oauth/consent_ui.py           54      0     18      1  98.61%   77->76
+src/mcp_agy_link/oauth/endpoints.py           619     15    246     15  96.53%   115, 294->290, 297, 661, 722, 729, 847, 925, 1059, 1061, 1066, 1070->1072, 1113, 1148, 1160-1161, 1176
+src/mcp_agy_link/oauth/pairing.py             100      0     24      0 100.00%
+src/mcp_agy_link/runner/__init__.py             6      0      0      0 100.00%
+src/mcp_agy_link/runner/client.py              53      2      6      0  96.61%   47-48
+src/mcp_agy_link/runner/daemon.py             344      3    100     11  96.85%   90, 178->180, 180->exit, 277->279, 509->522, 523, 537->536, 558->560, 560->563, 618->622, 702
+src/mcp_agy_link/runner/scheduler.py           64      0     26      1  98.89%   71->exit
+src/mcp_agy_link/runner/spool.py               86      2     24      2  96.36%   47, 73
+src/mcp_agy_link/runner/webhook.py            101      2     38      4  95.68%   54, 98->93, 101, 177->175
+src/mcp_agy_link/security/__init__.py           4      0      0      0 100.00%
+src/mcp_agy_link/security/hook_guard.py       540     20    330     21  95.29%   293, 297, 333, 365->358, 422->424, 436, 467->477, 481->489, 502->510, 523->533, 539->548, 557-559, 585-586, 603-604, 632, 648, 688, 758, 774, 860, 913, 969, 973
+src/mcp_agy_link/security/redactor.py         163      3     76      1  98.33%   224-225, 242
+src/mcp_agy_link/security/spotlight.py         15      0      0      0 100.00%
+src/mcp_agy_link/store/__init__.py              2      0      0      0 100.00%
+src/mcp_agy_link/store/state_db.py            366     10     92      4  96.94%   128-130, 168, 170-172, 212, 602, 840
+src/mcp_agy_link/tunnel/__init__.py             3      0      0      0 100.00%
+src/mcp_agy_link/tunnel/detect.py             204      1     84      3  98.61%   75, 252->266, 292->305, 388->410
+----------------------------------------------------------------------------------------
+TOTAL                                        5957    125   2232    131  96.87%
+
+=== VERIFY_LIVE_E2E ===
+Live E2E QA audit PASSED (5 screenshots, native history, remote-control coexistence, and 0 unredacted secrets verified).

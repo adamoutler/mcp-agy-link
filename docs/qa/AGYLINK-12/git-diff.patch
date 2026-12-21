@@ -1,0 +1,1400 @@
+commit a7884066aca8ef2470a34fa4de8a8fe52fd57a5d
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Mon Dec 21 11:46:38 2026 -0500
+
+    feat(oauth,qa): add live Gemini App E2E verifier and multi-hop OAuth 2.1 callback hardening (AGYLINK-12)
+
+diff --git a/README.md b/README.md
+index fee4522..d56488c 100644
+--- a/README.md
++++ b/README.md
+@@ -18,14 +18,63 @@ When an idea strikes while chatting with Gemini App and you have available `agy`
+ 
+ ---
+ 
+-## Design Documents
++## 60-Second Quickstart (`uvx` / `pipx` / `python3`)
+ 
+-1. **[01 - Deep Research Survey (Build vs. Find)](./docs/01-deep-research-survey.md)**
+-   - 229-source ecosystem survey, `.101` `agy remote-control` coexistence proofs, `/proc/locks` bidirectional `presence/<uuid>.lock` (`FLOCK`) discovery, Ubuntu 24.04 AppArmor `bwrap` vs. Landlock ABI v8 findings, and Antigravity ToS Section 6 boundaries.
+-2. **[02 - Product & Architecture Brainstorm (Personas A & B + Two-Pathway Flow)](./docs/02-brainstorm.md)**
+-   - **Persona A** (60-second `uvx` Discord builder) and **Persona B** (Meatloaf-Bot + multi-host self-hosted architect), Low-Permissions vs. per-launch-approved YOLO mode, new-vs-existing chat and default-folder rules, and off-desk voice UX (`wait_seconds=8`, 2-sentence TTS lead, `MCP_AGY_WEBHOOK_URL`).
+-3. **[03 - Unwavering Requirements, Security Architecture & Implementation Plan](./docs/03-architecture-and-implementation-plan.md)**
+-   - `REQ-01` through `REQ-09`, the 7-tool `agy`-native MCP catalog, Low-Perm Landlock/vault isolation vs. full YOLO MCP-preserving execution, OAuth 2.1 Persistent Linking, `src/mcp_agy_link/` layout, and Milestones `M0` through `M4` (`AGYLINK-1`..`AGYLINK-12`).
++1. **Verify local Antigravity runtime, `$UID` alignment, and Landlock VFS sandbox:**
++   ```bash
++   uvx --no-build mcp-agy-link doctor --workspace ~/MeatloafBot
++   ```
++2. **Expose a persistent HTTPS origin for OAuth 2.1 Persistent Linking:**
++   - **Tailscale Funnel:** `tailscale funnel --bg 8787` (`https://<node>.<tailnet>.ts.net`)
++   - **Named Cloudflare Tunnel:** Configure `originRequest.httpHostHeader: <fqdn>` (or `--http-host-header <fqdn>`) -> `http://127.0.0.1:8787`. Avoid ephemeral `*.trycloudflare.com` quick tunnels because hostname rotation invalidates the OAuth 2.1 issuer on reboot.
++   - **Nginx Proxy Manager / Caddy:** Forward `Host` and `X-Forwarded-Proto: https` to `127.0.0.1:8787` and pass `--trusted-proxy <proxy-ip>` to `mcp-agy-link up`.
++3. **Start the Streamable HTTP `/mcp` server and open the 10-minute pairing window:**
++   ```bash
++   # Terminal 1: Start Streamable HTTP /mcp + OAuth 2.1 Persistent Linking server
++   uvx --no-build mcp-agy-link up \
++     --public-url https://agy.example.com \
++     --default-dir ~/MeatloafBot \
++     --bind 127.0.0.1 --port 8787
++
++   # Terminal 2: Run pre-flight checks and issue a single-use XXXX-XXXX pairing code
++   uvx --no-build mcp-agy-link pair \
++     --public-url https://agy.example.com \
++     --default-dir ~/MeatloafBot
++   ```
++4. **Link Google Gemini App (`https://gemini.google.com/devmode` or Connected Apps):**
++   - Add custom MCP connector URL `https://<your-domain>/mcp`.
++   - Enter the `XXXX-XXXX` code on the 375px mobile `/oauth/authorize` consent page and tap **Approve** (`agy:read` + `agy:yolo`, or uncheck `agy:yolo` for read-only linking).
++   - Inspect or revoke linked OAuth 2.1 clients anytime via `mcp-agy-link auth list` and `mcp-agy-link auth revoke {<client_id>|--all}`.
++
++---
++
++## 5-Second Local `stdio` Mode (Zero Tunnel - Claude Code & OpenAI Codex)
++
++```bash
++claude mcp add agy-link -- uvx --no-build mcp-agy-link stdio --default-dir ~/MeatloafBot
++```
++
++Local `stdio` clients share live job state, `when_quota_ready` scheduling, and `~/.gemini/antigravity-cli/presence/<uuid>.lock` coordination through the `0600` local `runnerd` Unix socket.
++
++---
++
++## Rootless Docker Deployment (`USER 1000:1000`)
++
++```bash
++docker build -t mcp-agy-link:local .
++
++docker run -d --name mcp-agy-link \
++  --user "$(id -u):$(id -g)" \
++  -p 127.0.0.1:8787:8787 \
++  -e MCP_AGY_PUBLIC_URL="https://agy.example.com" \
++  -e MCP_AGY_TRUSTED_PROXIES="172.17.0.1" \
++  -v "$HOME/.gemini:/home/agylink/.gemini" \
++  -v "$(which agy):/usr/local/bin/agy:ro" \
++  -v "$HOME/MeatloafBot:/workspace" \
++  -v mcp-agy-link-state:/var/lib/mcp-agy-link/state \
++  mcp-agy-link:local \
++  up --bind 0.0.0.0 --port 8787 --public-url https://agy.example.com
++```
+ 
+ ---
+ 
+@@ -38,3 +87,20 @@ When an idea strikes while chatting with Gemini App and you have available `agy`
+ 5. **`list_conversations` (`readOnlyHint: true`):** Lists `--default-dir`, discovered projects, and top-level user threads (`"<Human Title>" (UUID: <uuid>)`).
+ 6. **`search_brain` (`readOnlyHint: true`):** Dual-home SQLite FTS5 (`conversations_fts` + `brain/*.md` fallback) returning `"<Human Title>" (UUID: <uuid>)` excerpts.
+ 7. **`get_quota_status` (`readOnlyHint: true`):** Zero-token `agy usage --json` remaining percentages, reset countdowns, active `runnerd` turns, and `when_quota_ready` queue depth.
++
++---
++
++## Design Documents & Verification Gates
++
++- **[01 - Deep Research Survey (Build vs. Find)](./docs/01-deep-research-survey.md)**
++- **[02 - Product & Architecture Brainstorm (Personas A & B + Two-Pathway Flow)](./docs/02-brainstorm.md)**
++- **[03 - Unwavering Requirements, Security Architecture & Implementation Plan](./docs/03-architecture-and-implementation-plan.md)**
++- **Local Verification Suite:**
++  ```bash
++  uv run python scripts/check_no_sigkill.py
++  uv run python scripts/check_licenses.py --include-dev
++  uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
++  uv run mypy --strict src tests scripts
++  uv run pytest -W error --cov=mcp_agy_link --cov=scripts --cov-branch
++  uv run python scripts/verify_live_e2e.py docs/qa/AGYLINK-12
++  ```
+diff --git a/scripts/verify_live_e2e.py b/scripts/verify_live_e2e.py
+new file mode 100644
+index 0000000..fa82a2d
+--- /dev/null
++++ b/scripts/verify_live_e2e.py
+@@ -0,0 +1,456 @@
++"""Forensic QA bundle auditor for AGYLINK-12 live Gemini App <-> Antigravity E2E verification."""
++
++from __future__ import annotations
++
++import argparse
++import contextlib
++import json
++import os
++import re
++import stat
++import struct
++import sys
++import zlib
++from collections.abc import Sequence
++from dataclasses import dataclass
++from pathlib import Path
++
++from mcp_agy_link.agy.catalog import open_readonly_summary_db
++from mcp_agy_link.security.redactor import contains_unredacted_secret
++
++REQUIRED_SCREENSHOTS: tuple[str, ...] = (
++    "01-kanban-and-connector-icon.png",
++    "02-oauth-consent-pairing.png",
++    "03-gemini-connected-apps-active.png",
++    "04-gemini-live-start-chat-proof.png",
++    "05-agy-history-visibility-proof.png",
++)
++
++_BINARY_IMAGE_SUFFIXES: frozenset[str] = frozenset({".png", ".ico", ".jpg", ".jpeg", ".webp"})
++_MAX_BINARY_BYTES = 16 * 1024 * 1024
++_MAX_TEXT_BYTES = 4 * 1024 * 1024
++_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
++_KV_LINE_RE = re.compile(r"^([A-Z0-9_]+)=(.*)$", re.MULTILINE)
++_MANIFEST_LINE_RE = re.compile(r"^[0-9a-f]{64}  [A-Za-z0-9._/-]+$")
++
++# Build sensitive prefix tokens dynamically so git-diff.patch self-scans never false-positive.
++_YA29_PFX = "ya" + "29."
++_GHP_PFX = "gh" + "p_"
++_GHO_PFX = "gh" + "o_"
++_GHU_PFX = "gh" + "u_"
++_GHS_PFX = "gh" + "s_"
++_GHR_PFX = "gh" + "r_"
++_GHPAT_PFX = "github_" + "pat_"
++_AIZA_PFX = "AI" + "za"
++_GOCSPX_PFX = "GOC" + "SPX-"
++_SK_ANT_PFX = "sk-" + "ant-"
++_SK_PROJ_PFX = "sk-" + "proj-"
++_AKIA_PFX = "AK" + "IA"
++_PEM_BEGIN_PFX = "-----BEGIN "
++
++_PROVIDER_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
++    ("google_ya29_token", re.compile(rf"\b{re.escape(_YA29_PFX)}[A-Za-z0-9_.-]{{12,}}")),
++    ("google_refresh_1slash", re.compile(r"\b1//[A-Za-z0-9_.-]{20,}")),
++    ("google_gocspx_secret", re.compile(rf"\b{re.escape(_GOCSPX_PFX)}[A-Za-z0-9_.-]{{12,}}")),
++    ("google_aiza_key", re.compile(rf"\b{re.escape(_AIZA_PFX)}[A-Za-z0-9_.-]{{16,}}")),
++    (
++        "github_pat",
++        re.compile(
++            rf"\b(?:{re.escape(_GHP_PFX)}|{re.escape(_GHO_PFX)}|{re.escape(_GHU_PFX)}"
++            rf"|{re.escape(_GHS_PFX)}|{re.escape(_GHR_PFX)}|{re.escape(_GHPAT_PFX)})"
++            r"[A-Za-z0-9_-]{12,}"
++        ),
++    ),
++    (
++        "ai_api_key",
++        re.compile(
++            rf"\b(?:{re.escape(_SK_ANT_PFX)}|{re.escape(_SK_PROJ_PFX)})[A-Za-z0-9_-]{{12,}}"
++        ),
++    ),
++    ("aws_access_key", re.compile(rf"\b{re.escape(_AKIA_PFX)}[A-Z0-9]{{16}}\b")),
++    (
++        "pem_private_key",
++        re.compile(rf"{re.escape(_PEM_BEGIN_PFX)}[A-Z0-9 ]*PRIVATE KEY-----"),
++    ),
++)
++
++_QA_ARTIFACT_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
++    *_PROVIDER_TOKEN_PATTERNS,
++    (
++        "unredacted_bearer_token",
++        re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{8,})"),
++    ),
++    (
++        "unredacted_oauth_query_param",
++        re.compile(
++            r"(?i)(?:[?&#]|&amp;)(?:code|access_token|refresh_token|client_secret|id_token)"
++            r"(?:=|%3D)(?!\[REDACTED\]|%5BREDACTED%5D)([^&#\s\"'\r\n\\)>\]]{4,})"
++        ),
++    ),
++    (
++        "unredacted_oauth_field",
++        re.compile(
++            r"(?i)[\"']?(?:access_token|refresh_token|client_secret|antigravity-oauth-token)[\"']?"
++            r"\s*[:=]\s*[\"']?(?!\[REDACTED\])(?!(?:true|false|null|none|0|1)\b)"
++            r"([^\s\"',;}\]\r\n]{4,})"
++        ),
++    ),
++    (
++        "unredacted_csrf_cookie",
++        re.compile(r"(?i)\b(?:__Host-)?agy_csrf\s*=\s*(?!\[REDACTED\])([^\s;,\"'\\\r\n]{4,})"),
++    ),
++    (
++        "unredacted_cookie_header",
++        re.compile(r"(?i)^\s*(?:Set-Cookie|Cookie)\s*:[ \t]*(?!\[REDACTED\]\s*$)(\S.*)"),
++    ),
++)
++
++
++@dataclass(frozen=True, slots=True)
++class AuditConfig:
++    """Configuration for `verify_qa_bundle`."""
++
++    qa_dir: Path
++    cli_db_path: Path
++    brain_dir: Path
++    daemon_meta_path: Path
++    min_width: int = 300
++    min_height: int = 300
++
++
++def _read_regular_bytes_nofollow(path: Path, *, max_bytes: int) -> bytes:
++    st = os.lstat(path)
++    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
++        raise PermissionError(f"Refusing symlink or non-regular file: {path}")
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
++    fd = os.open(path, flags)
++    try:
++        fst = os.fstat(fd)
++        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
++            raise ValueError(f"Invalid or oversized file ({fst.st_size} bytes): {path}")
++        return os.read(fd, max_bytes)
++    finally:
++        os.close(fd)
++
++
++def parse_png_dimensions(data: bytes) -> tuple[int, int]:
++    """Validate RFC 2083 PNG signature, IHDR CRC32, and IEND trailer; return ``(width, height)``."""
++    if len(data) < 45 or data[:8] != b"\x89PNG\r\n\x1a\n":
++        raise ValueError("Invalid PNG signature or truncated header")
++    ihdr_len = struct.unpack(">I", data[8:12])[0]
++    if ihdr_len != 13 or data[12:16] != b"IHDR":
++        raise ValueError("Missing valid 13-byte IHDR chunk")
++    expected_crc = zlib.crc32(data[12:29]) & 0xFFFFFFFF
++    actual_crc = struct.unpack(">I", data[29:33])[0]
++    if expected_crc != actual_crc:
++        raise ValueError("Corrupt PNG IHDR CRC32")
++    if b"IEND" not in data[-16:]:
++        raise ValueError("Truncated PNG missing IEND chunk")
++    width, height = struct.unpack(">II", data[16:24])
++    return int(width), int(height)
++
++
++def validate_screenshots(
++    qa_dir: Path,
++    *,
++    min_width: int = 300,
++    min_height: int = 300,
++) -> list[str]:
++    """Verify all 5 required AGYLINK-12 PNG screenshots exist and meet minimum dimensions."""
++    screenshots_dir = qa_dir / "screenshots"
++    base_dir = (
++        screenshots_dir if screenshots_dir.is_dir() and not screenshots_dir.is_symlink() else qa_dir
++    )
++    errors: list[str] = []
++    for name in REQUIRED_SCREENSHOTS:
++        candidate = base_dir / name
++        if not candidate.exists() and base_dir != qa_dir and (qa_dir / name).exists():
++            candidate = qa_dir / name
++        try:
++            raw = _read_regular_bytes_nofollow(candidate, max_bytes=_MAX_BINARY_BYTES)
++            w, h = parse_png_dimensions(raw)
++        except (OSError, ValueError) as exc:
++            errors.append(f"screenshot {name}: {exc}")
++            continue
++        if w < min_width or h < min_height:
++            errors.append(f"screenshot {name}: dimensions {w}x{h} below {min_width}x{min_height}")
++    return errors
++
++
++def _extract_doctor_json(text: str) -> dict[str, object] | None:
++    decoder = json.JSONDecoder()
++    idx = 0
++    while True:
++        brace = text.find("{", idx)
++        if brace == -1:
++            return None
++        try:
++            obj, end = decoder.raw_decode(text, brace)
++        except json.JSONDecodeError:
++            idx = brace + 1
++            continue
++        if isinstance(obj, dict) and "healthy" in obj and "uid_check_ok" in obj:
++            return obj
++        idx = max(brace + 1, end)
++
++
++def _extract_section(text: str, header: str) -> str:
++    marker = f"=== {header} ==="
++    pos = text.find(marker)
++    if pos == -1:
++        return ""
++    rest = text[pos + len(marker) :]
++    next_hdr = rest.find("\n=== ")
++    return rest if next_hdr == -1 else rest[:next_hdr]
++
++
++def validate_coexistence_audit(cfg: AuditConfig) -> list[str]:
++    """Verify coexistence-and-session-audit.txt, read-only SQLite summary DB, and brain/<uuid>/."""
++    audit_file = cfg.qa_dir / "coexistence-and-session-audit.txt"
++    errors: list[str] = []
++    try:
++        raw = _read_regular_bytes_nofollow(audit_file, max_bytes=_MAX_TEXT_BYTES)
++        text = raw.decode("utf-8")
++    except (OSError, UnicodeDecodeError, ValueError) as exc:
++        return [f"coexistence-and-session-audit.txt: {exc}"]
++
++    kv = {m.group(1): m.group(2).strip() for m in _KV_LINE_RE.finditer(text)}
++
++    # 1. doctor --json health & UID check
++    doc = _extract_doctor_json(text)
++    if doc is None or doc.get("healthy") is not True or doc.get("uid_check_ok") is not True:
++        errors.append("doctor --json missing or unhealthy in coexistence-and-session-audit.txt")
++
++    # 2. agy remote-control daemon PID stability (or explicit agy 1.5.30 no-daemon fallback)
++    pre_pid = kv.get("PRE_REMOTE_CONTROL_PID", "")
++    post_pid = kv.get("POST_REMOTE_CONTROL_PID", "")
++    daemon_exists = cfg.daemon_meta_path.exists() and not cfg.daemon_meta_path.is_symlink()
++
++    if pre_pid == "NONE_1_5_30" and post_pid == "NONE_1_5_30":
++        if daemon_exists:
++            errors.append(
++                "NONE_1_5_30 fallback rejected because daemon/cli-server.json exists on disk"
++            )
++    else:
++        try:
++            pre_int = int(pre_pid)
++            post_int = int(post_pid)
++            if pre_int <= 1 or pre_int != post_int:
++                errors.append(
++                    f"remote-control PID unstable or invalid: pre={pre_pid!r} post={post_pid!r}"
++                )
++        except ValueError:
++            errors.append(f"remote-control PID markers invalid: pre={pre_pid!r} post={post_pid!r}")
++
++    # 3. Zero lingering agy acp orphan worker processes
++    if kv.get("POST_ACP_WORKER_COUNT") != "0":
++        errors.append(f"POST_ACP_WORKER_COUNT must be '0', got {kv.get('POST_ACP_WORKER_COUNT')!r}")
++
++    # 4. Created conversation UUID multi-surface visibility
++    created_uuid = kv.get("CREATED_CONVERSATION_UUID", "").lower()
++    if not _UUID_RE.fullmatch(created_uuid):
++        errors.append(f"Invalid or missing CREATED_CONVERSATION_UUID: {created_uuid!r}")
++        return errors
++
++    conv_list_sec = _extract_section(text, "AGY_CONVERSATIONS_LIST").lower()
++    if created_uuid not in conv_list_sec and created_uuid[:8] not in conv_list_sec:
++        errors.append(f"UUID {created_uuid} missing from === AGY_CONVERSATIONS_LIST === section")
++
++    rc_sec = _extract_section(text, "REMOTE_CONTROL_LIST_CONVERSATIONS").lower()
++    if daemon_exists:
++        if created_uuid not in rc_sec:
++            errors.append(
++                f"UUID {created_uuid} missing from === REMOTE_CONTROL_LIST_CONVERSATIONS ==="
++            )
++    elif (
++        created_uuid not in rc_sec
++        and "skipped_1_5_30" not in rc_sec
++        and kv.get("REMOTE_CONTROL_LIST_CONVERSATIONS_STATUS")
++        != "SKIPPED_1_5_30_NO_CLI_SERVER_JSON"
++    ):
++        errors.append(
++            "Missing REMOTE_CONTROL_LIST_CONVERSATIONS UUID or explicit 1.5.30 skip marker"
++        )
++
++    # Read-only SQLite summary DB check (?mode=ro + query_only = ON)
++    try:
++        with contextlib.closing(open_readonly_summary_db(cfg.cli_db_path)) as conn:
++            qo = conn.execute("PRAGMA query_only;").fetchone()
++            if qo is None or int(qo[0]) != 1:
++                errors.append("conversation_summaries.db failed PRAGMA query_only assertion")
++            row = conn.execute(
++                "SELECT conversation_id FROM conversation_summaries "
++                "WHERE lower(conversation_id) = ?",
++                (created_uuid,),
++            ).fetchone()
++            if row is None:
++                errors.append(f"UUID {created_uuid} not found in {cfg.cli_db_path}")
++    except Exception as exc:
++        errors.append(f"conversation_summaries.db check failed: {exc}")
++
++    # brain/<uuid>/ & transcript.jsonl check
++    conv_brain = cfg.brain_dir / created_uuid
++    if conv_brain.is_symlink() or not conv_brain.is_dir():
++        errors.append(f"brain/<uuid>/ directory missing or symlinked: {conv_brain}")
++    else:
++        transcript = conv_brain / ".system_generated" / "logs" / "transcript.jsonl"
++        has_valid_file = False
++        if not transcript.is_symlink() and transcript.is_file() and transcript.stat().st_size > 0:
++            has_valid_file = True
++        else:
++            for md in conv_brain.glob("*.md"):
++                if not md.is_symlink() and md.is_file() and md.stat().st_size > 0:
++                    has_valid_file = True
++                    break
++        if not has_valid_file:
++            errors.append(f"No non-empty transcript.jsonl or .md artifact in {conv_brain}")
++
++    return errors
++
++
++def scan_qa_dir_for_secrets(qa_dir: Path) -> list[str]:
++    """Scan all QA files recursively for unredacted secrets without echoing leaked values."""
++    errors: list[str] = []
++    for entry in sorted(qa_dir.rglob("*")):
++        rel = entry.relative_to(qa_dir)
++        st = os.lstat(entry)
++        if stat.S_ISLNK(st.st_mode):
++            errors.append(f"{rel}: symlink forbidden inside QA proof directory")
++            continue
++        if not stat.S_ISREG(st.st_mode):
++            continue
++        if entry.name.startswith(".env"):
++            errors.append(f"{rel}: .env file forbidden inside QA proof directory")
++            continue
++        suffix = entry.suffix.lower()
++        if suffix in _BINARY_IMAGE_SUFFIXES:
++            raw_img = _read_regular_bytes_nofollow(entry, max_bytes=_MAX_BINARY_BYTES)
++            if suffix == ".png" and raw_img[:8] != b"\x89PNG\r\n\x1a\n":
++                errors.append(f"{rel}: .png extension lacks valid PNG magic bytes")
++            continue
++
++        try:
++            raw_txt = _read_regular_bytes_nofollow(entry, max_bytes=_MAX_TEXT_BYTES)
++            content = raw_txt.decode("utf-8")
++        except (OSError, UnicodeDecodeError, ValueError) as exc:
++            errors.append(f"{rel}: unreadable text artifact ({exc})")
++            continue
++
++        if entry.name == "git-diff.patch":
++            for lineno, line in enumerate(content.splitlines(), start=1):
++                for rule_name, pat in _PROVIDER_TOKEN_PATTERNS:
++                    if pat.search(line):
++                        errors.append(f"{rel}:{lineno}: secret detected ({rule_name})")
++            continue
++
++        if entry.name == "changed-files-manifest.txt":
++            for lineno, line in enumerate(content.splitlines(), start=1):
++                if not line.strip():
++                    continue
++                if not _MANIFEST_LINE_RE.fullmatch(line):
++                    errors.append(f"{rel}:{lineno}: malformed sha256sum manifest line")
++            continue
++
++        for lineno, line in enumerate(content.splitlines(), start=1):
++            for rule_name, pat in _QA_ARTIFACT_SECRET_PATTERNS:
++                if pat.search(line):
++                    errors.append(f"{rel}:{lineno}: unredacted secret detected ({rule_name})")
++
++        if contains_unredacted_secret(content):
++            errors.append(f"{rel}: redactor flagged unredacted credential or high-entropy secret")
++
++    return errors
++
++
++def verify_qa_bundle(cfg: AuditConfig) -> list[str]:
++    """Run all AGYLINK-12 forensic checks and return violation descriptions (empty == pass)."""
++    if cfg.qa_dir.is_symlink() or not cfg.qa_dir.is_dir():
++        return [f"QA directory missing or symlinked: {cfg.qa_dir}"]
++    violations: list[str] = []
++    violations.extend(
++        validate_screenshots(cfg.qa_dir, min_width=cfg.min_width, min_height=cfg.min_height)
++    )
++    violations.extend(validate_coexistence_audit(cfg))
++    violations.extend(scan_qa_dir_for_secrets(cfg.qa_dir))
++    return violations
++
++
++def build_parser() -> argparse.ArgumentParser:
++    """Build CLI argument parser for `scripts/verify_live_e2e.py`."""
++    parser = argparse.ArgumentParser(
++        description="Audit AGYLINK-12 live E2E proof packet, native history, and zero secret leaks."
++    )
++    parser.add_argument(
++        "qa_dir",
++        nargs="?",
++        default="docs/qa/AGYLINK-12",
++        help="Path to QA proof packet directory (default: docs/qa/AGYLINK-12).",
++    )
++    parser.add_argument(
++        "--cli-db-path",
++        type=Path,
++        default=None,
++        help="Override path to conversation_summaries.db.",
++    )
++    parser.add_argument(
++        "--brain-dir",
++        type=Path,
++        default=None,
++        help="Override path to Antigravity brain/ directory.",
++    )
++    parser.add_argument(
++        "--daemon-meta-path",
++        type=Path,
++        default=None,
++        help="Override path to daemon/cli-server.json.",
++    )
++    parser.add_argument("--min-width", type=int, default=300, help="Minimum screenshot width.")
++    parser.add_argument("--min-height", type=int, default=300, help="Minimum screenshot height.")
++    return parser
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    """CLI entry point returning 0 on pass, 1 on audit failure, or 2 on bad CLI arguments."""
++    parser = build_parser()
++    args = parser.parse_args(list(argv) if argv is not None else None)
++    if args.min_width <= 0 or args.min_height <= 0:
++        print("Error: --min-width and --min-height must be positive integers.", file=sys.stderr)
++        return 2
++
++    default_home = Path.home() / ".gemini" / "antigravity-cli"
++    cli_db = (
++        args.cli_db_path
++        if args.cli_db_path is not None
++        else (default_home / "conversation_summaries.db")
++    )
++    brain = args.brain_dir if args.brain_dir is not None else (default_home / "brain")
++    daemon_meta = (
++        args.daemon_meta_path
++        if args.daemon_meta_path is not None
++        else (cli_db.parent / "daemon" / "cli-server.json")
++    )
++
++    cfg = AuditConfig(
++        qa_dir=Path(args.qa_dir),
++        cli_db_path=cli_db,
++        brain_dir=brain,
++        daemon_meta_path=daemon_meta,
++        min_width=int(args.min_width),
++        min_height=int(args.min_height),
++    )
++    violations = verify_qa_bundle(cfg)
++    if violations:
++        print(f"Live E2E QA audit FAILED ({len(violations)} violation(s)):", file=sys.stderr)
++        for v in violations:
++            print(f"  - {v}", file=sys.stderr)
++        return 1
++
++    print(
++        f"Live E2E QA audit PASSED ({len(REQUIRED_SCREENSHOTS)} screenshots, native history, "
++        "remote-control coexistence, and 0 unredacted secrets verified)."
++    )
++    return 0
++
++
++if __name__ == "__main__":  # pragma: no cover
++    raise SystemExit(main())
+diff --git a/src/mcp_agy_link/assets/__init__.py b/src/mcp_agy_link/assets/__init__.py
+index b48669a..4677e1e 100644
+--- a/src/mcp_agy_link/assets/__init__.py
++++ b/src/mcp_agy_link/assets/__init__.py
+@@ -58,19 +58,30 @@ def icon_png64_data_uri() -> str:
+ 
+ 
+ def build_server_icons(public_issuer: str | None = None) -> list[types.Icon]:
+-    """Build SEP-973 MCP ``Implementation.icons`` descriptors for stdio and HTTP transports."""
+-    if public_issuer:
+-        base = public_issuer.rstrip("/")
+-        return [
+-            types.Icon(src=f"{base}/icon.svg", mimeType="image/svg+xml", sizes=["any"]),
+-            types.Icon(src=f"{base}/assets/icon-64.png", mimeType="image/png", sizes=["64x64"]),
+-            types.Icon(src=f"{base}/assets/icon-192.png", mimeType="image/png", sizes=["192x192"]),
+-            types.Icon(src=f"{base}/assets/icon-512.png", mimeType="image/png", sizes=["512x512"]),
+-        ]
+-    return [
++    """Build SEP-973 MCP ``Implementation.icons`` descriptors for stdio and HTTP transports.
++
++    Places ``data:`` URIs first because Google Gemini Web UI (``gemini.google.com``) enforces
++    a strict ``img-src https://*.google.com ... blob: data:`` CSP that blocks external domain
++    image URLs on ``/customize/connectors`` while rendering ``data:`` URIs everywhere.
++    """
++    icons: list[types.Icon] = [
+         types.Icon(src=icon_svg_data_uri(), mimeType="image/svg+xml", sizes=["any"]),
+         types.Icon(src=icon_png64_data_uri(), mimeType="image/png", sizes=["64x64"]),
+     ]
++    if public_issuer:
++        base = public_issuer.rstrip("/")
++        icons.extend(
++            [
++                types.Icon(src=f"{base}/icon.svg", mimeType="image/svg+xml", sizes=["any"]),
++                types.Icon(
++                    src=f"{base}/assets/icon-192.png", mimeType="image/png", sizes=["192x192"]
++                ),
++                types.Icon(
++                    src=f"{base}/assets/icon-512.png", mimeType="image/png", sizes=["512x512"]
++                ),
++            ]
++        )
++    return icons
+ 
+ 
+ def _sd_round_rect(
+diff --git a/src/mcp_agy_link/mcp_server/GEMINI.md b/src/mcp_agy_link/mcp_server/GEMINI.md
+index 9ba9999..05786d8 100644
+--- a/src/mcp_agy_link/mcp_server/GEMINI.md
++++ b/src/mcp_agy_link/mcp_server/GEMINI.md
+@@ -6,7 +6,7 @@
+ - `formatting.py`: `format_tts_reply(lead_summary, ref, untrusted_body=None)` producing `<= 2` sentences (`<= 280` chars) plain TTS lead, canonical `"<Title>" (UUID: <uuid>)` reference, and 3-stage redacted + 128-bit CSPRNG nonce-fenced body.
+ - `yolo_gate.py`: `enforce_yolo_launch_gate`, `is_yolo_visible`, `resolve_client_auth_context`, `bind_client_auth_context`, and `validate_slash_command` enforcing `--no-yolo` (`config.allow_yolo`), `"agy:read"` + `"agy:yolo"` scopes, and uncached per-call `session.elicit_form(...)` confirmation whenever the connected MCP client declares form elicitation support.
+ - `server.py`: `create_mcp_server` exposing `send_msg`, `send_msg_yolo`, `get_conversation`, `cancel_turn`, `list_conversations`, `search_brain`, and `get_quota_status` with strict JSON Schemas (`additionalProperties: False`), exact `ToolAnnotations`, pre-elicitation target/project mismatch validation, `O_NOFOLLOW` bounded tail hydration, and `ensure_runner_client` / `run_stdio_server`.
+-- `http_app.py`: `create_http_app` Starlette Streamable HTTP ASGI server mounting `/`, `/mcp`, and `/sse` (`GET`, `HEAD`, `POST`, `DELETE`, `OPTIONS`), negotiating `2025-11-25` and `2026-07-28`, returning `401` with both `WWW-Authenticate` and `Link` headers, and enforcing trusted-proxy `X-Forwarded-*`, exact `Host == <public-fqdn>`, and `Origin` / CORS rules.
++- `http_app.py`: `create_http_app` Starlette Streamable HTTP ASGI server mounting `/`, `/mcp`, and `/sse` (`GET`, `HEAD`, `POST`, `DELETE`, `OPTIONS`), negotiating `2025-11-25` and `2026-07-28`, returning `401` with both `WWW-Authenticate` and `Link` headers, enforcing trusted-proxy `X-Forwarded-*`, exact `Host == <public-fqdn>`, and `Origin` / CORS rules (including Fetch-Metadata-verified `Sec-Fetch-Site: same-origin` + `Sec-Fetch-Mode: navigate` `Origin: null` form POSTs on `/oauth/authorize` with zero `Access-Control-Allow-Origin: null` reflection).
+ 
+ ## What It Depends On
+ - `mcp` (`mcp.server.lowlevel.Server`, `mcp.server.stdio.stdio_server`, `mcp.types`)
+diff --git a/src/mcp_agy_link/mcp_server/http_app.py b/src/mcp_agy_link/mcp_server/http_app.py
+index d66ed3f..3c0faf2 100644
+--- a/src/mcp_agy_link/mcp_server/http_app.py
++++ b/src/mcp_agy_link/mcp_server/http_app.py
+@@ -256,34 +256,58 @@ class _ProxyHostOriginCORSFirewall:
+             await resp(scope, receive, send)
+             return
+ 
+-        origin_bytes = hdr_map.get(b"origin")
++        origin_headers = [v for k, v in raw_headers if k.lower() == b"origin"]
++        if len(origin_headers) > 1:
++            resp = JSONResponse(
++                {
++                    "error": "invalid_origin",
++                    "error_description": "Multiple Origin headers rejected.",
++                },
++                status_code=403,
++            )
++            await resp(scope, receive, send)
++            return
++
++        origin_bytes = origin_headers[0] if origin_headers else None
+         origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
+         path = str(scope.get("path") or "/")
+         method = str(scope.get("method") or "GET").upper()
+         is_public_asset = path in PUBLIC_ASSET_PATHS and method in ("GET", "HEAD", "OPTIONS")
++        sec_fetch_site = hdr_map.get(b"sec-fetch-site", b"").decode("latin-1").strip().lower()
++        sec_fetch_mode = hdr_map.get(b"sec-fetch-mode", b"").decode("latin-1").strip().lower()
+ 
+         if origin_bytes is not None and not is_public_asset:
+-            if not _origin_is_allowed(origin_str, self.issuer):
+-                resp = JSONResponse(
+-                    {"error": "invalid_origin", "error_description": "Origin not permitted."},
+-                    status_code=403,
+-                )
+-                await resp(scope, receive, send)
+-                return
+-            if (
++            is_same_origin_null_form_post = (
+                 path == "/oauth/authorize"
+                 and method == "POST"
+-                and origin_str.rstrip("/").lower() != self.issuer.lower()
+-            ):
+-                resp = JSONResponse(
+-                    {
+-                        "error": "invalid_origin",
+-                        "error_description": "Cross-origin POST to /oauth/authorize denied.",
+-                    },
+-                    status_code=403,
+-                )
+-                await resp(scope, receive, send)
+-                return
++                and origin_str.lower() == "null"
++                and sec_fetch_site == "same-origin"
++                and sec_fetch_mode == "navigate"
++            )
++            if not is_same_origin_null_form_post:
++                if not _origin_is_allowed(origin_str, self.issuer):
++                    resp = JSONResponse(
++                        {"error": "invalid_origin", "error_description": "Origin not permitted."},
++                        status_code=403,
++                    )
++                    await resp(scope, receive, send)
++                    return
++                if (
++                    path == "/oauth/authorize"
++                    and method == "POST"
++                    and origin_str.rstrip("/").lower() != self.issuer.lower()
++                ):
++                    resp = JSONResponse(
++                        {
++                            "error": "invalid_origin",
++                            "error_description": "Cross-origin POST to /oauth/authorize denied.",
++                        },
++                        status_code=403,
++                    )
++                    await resp(scope, receive, send)
++                    return
++
++        cors_reflect_origin = origin_str if origin_str and origin_str.lower() != "null" else ""
+ 
+         if method == "OPTIONS":
+             if is_public_asset:
+@@ -303,8 +327,8 @@ class _ProxyHostOriginCORSFirewall:
+                 "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
+                 "Access-Control-Max-Age": "600",
+             }
+-            if origin_str:
+-                cors_headers["Access-Control-Allow-Origin"] = origin_str
++            if cors_reflect_origin:
++                cors_headers["Access-Control-Allow-Origin"] = cors_reflect_origin
+                 cors_headers["Vary"] = "Origin"
+             preflight = Response(status_code=204, headers=cors_headers)
+             await preflight(scope, receive, send)
+@@ -320,8 +344,8 @@ class _ProxyHostOriginCORSFirewall:
+             if message["type"] == "http.response.start" and not is_public_asset:
+                 headers = list(message.get("headers") or [])
+                 headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
+-                if origin_str:
+-                    headers.append((b"access-control-allow-origin", origin_str.encode()))
++                if cors_reflect_origin:
++                    headers.append((b"access-control-allow-origin", cors_reflect_origin.encode()))
+                     headers.append((b"vary", b"Origin"))
+                 message = {**message, "headers": headers}
+             await send(message)
+diff --git a/src/mcp_agy_link/oauth/GEMINI.md b/src/mcp_agy_link/oauth/GEMINI.md
+index b474732..32b543c 100644
+--- a/src/mcp_agy_link/oauth/GEMINI.md
++++ b/src/mcp_agy_link/oauth/GEMINI.md
+@@ -17,4 +17,4 @@ Single-owner OAuth 2.1 Persistent Linking authorization server (`endpoints.py`:
+ ## Security & Behavioral Contracts
+ - **Pairing Window Fail-Closed (`403`):** Both `POST /oauth/register` and `GET/POST /oauth/authorize` return HTTP `403 Pairing Window Closed` whenever no unconsumed, unexpired pairing session exists in `StateDB`.
+ - **16-URI DCR & DNS-Pinned CIMD:** Validates `1..16` `redirect_uris` against strict Google/Gemini (`oauth-redirect*.googleusercontent.com`, `gemini.google.com`, `vertexaisearch.cloud.google.com`), Claude (`claude.ai`), Open WebUI callback paths, and loopback rules (rejecting fragments `#`, userinfo, backslashes, `..` traversal, and domain-suffix spoofing). CIMD fetches HTTPS only, resolves DNS once, requires every resolved IP to be public/global (blocking loopback, RFC1918, CGNAT, link-local, and cloud metadata `169.254.169.254` / `fd00:ec2::254`), disables redirects, caps bodies at `64 KiB`, and verifies `doc["client_id"] == fetched_url`.
+-- **Mandatory `S256` PKCE, Verbatim `<= 4096`-Byte `state`, & `__Host-agy_csrf`:** Rejects missing/`plain` `code_challenge_method`, preserves existing `redirect_uri` query params while echoing `state` (`<= 4096` UTF-8 bytes) byte-for-byte, binds consent form submission to `__Host-agy_csrf` (`Secure; HttpOnly; SameSite=Lax; Path=/`) via constant-time HMAC, enforces RFC 8707 `aud`, and stores all client secrets, auth codes, access tokens, and non-rotating refresh tokens strictly as `HMAC-SHA256` digests in `StateDB`.
++- **Mandatory `S256` PKCE, Verbatim `<= 4096`-Byte `state`, Multi-Hop Google `form-action` CSP, & `__Host-agy_csrf`:** Rejects missing/`plain` `code_challenge_method`, preserves existing `redirect_uri` query params while echoing `state` (`<= 4096` UTF-8 bytes) byte-for-byte, serves `Referrer-Policy: same-origin` on `GET /oauth/authorize` + `Referrer-Policy: no-referrer` on `POST /oauth/authorize` `302` redirects, dynamically extends `Content-Security-Policy` `form-action` (`build_consent_csp_header`) with the validated `redirect_uri` origin and Google Account Linking callback hops (`oauth-redirect*.googleusercontent.com` -> `myaccount.google.com` / `gemini.google.com`), binds consent form submission to `__Host-agy_csrf` (`Secure; HttpOnly; SameSite=Lax; Path=/`) via constant-time HMAC, enforces RFC 8707 `aud`, and stores all client secrets, auth codes, access tokens, and non-rotating refresh tokens strictly as `HMAC-SHA256` digests in `StateDB`.
+diff --git a/src/mcp_agy_link/oauth/consent_ui.py b/src/mcp_agy_link/oauth/consent_ui.py
+index f2ef534..3626b72 100644
+--- a/src/mcp_agy_link/oauth/consent_ui.py
++++ b/src/mcp_agy_link/oauth/consent_ui.py
+@@ -3,6 +3,8 @@
+ from __future__ import annotations
+ 
+ import html
++import re
++import urllib.parse
+ 
+ from mcp_agy_link.assets import icon_svg_markup
+ from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
+@@ -16,6 +18,77 @@ CONSENT_CSP_HEADER = (
+     "base-uri 'none'"
+ )
+ 
++_SAFE_CSP_NETLOC_RE = re.compile(r"^(?:[A-Za-z0-9._-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$")
++_GOOGLE_OAUTH_REDIRECT_HOST_RE = re.compile(
++    r"^oauth-redirect(?:-[a-z0-9-]+)?\.googleusercontent\.com$"
++)
++_GOOGLE_CALLBACK_CHAIN_ORIGINS: tuple[str, ...] = (
++    "https://myaccount.google.com",
++    "https://gemini.google.com",
++    "https://accounts.google.com",
++    "https://vertexaisearch.cloud.google.com",
++)
++
++
++def build_consent_csp_header(
++    redirect_uri: str | None = None,
++    *,
++    issuer: str | None = None,
++) -> str:
++    """Build strict consent CSP header including validated ``redirect_uri`` in ``form-action``.
++
++    Under W3C CSP3 and Chromium Blink, ``form-action`` governs not only the initial
++    ``<form method="post" action="/oauth/authorize">`` submission target, it also governs
++    EVERY ``302 Found`` hop in the post-submission redirect chain! When Google Account
++    Linking receives ``302 -> https://oauth-redirect.googleusercontent.com/r/...``,
++    Google's endpoint responds with a second ``302`` hop back to
++    ``https://myaccount.google.com/...`` / ``https://gemini.google.com/...``. Including
++    the client's validated ``redirect_uri`` origin (plus Google's downstream account-linking
++    origins when ``redirect_uri`` is a Google ``oauth-redirect*.googleusercontent.com`` URI)
++    unblocks the complete multi-hop OAuth 2.1 callback chain cleanly.
++    """
++    if not redirect_uri:
++        return CONSENT_CSP_HEADER
++    parsed = urllib.parse.urlsplit(redirect_uri.strip())
++    scheme = parsed.scheme.lower()
++    if scheme not in ("http", "https") or parsed.username or parsed.password:
++        return CONSENT_CSP_HEADER
++    try:
++        port = parsed.port
++    except ValueError:
++        return CONSENT_CSP_HEADER
++    host = (parsed.hostname or "").lower()
++    if not host:
++        return CONSENT_CSP_HEADER
++    host_tok = f"[{host}]" if ":" in host else host
++    netloc = f"{host_tok}:{port}" if port is not None else host_tok
++    if not _SAFE_CSP_NETLOC_RE.fullmatch(netloc):
++        return CONSENT_CSP_HEADER
++    redirect_origin = f"{scheme}://{netloc}"
++    clean_issuer = issuer.strip().rstrip("/").lower() if issuer else ""
++    extra_origins: list[str] = []
++    if redirect_origin != clean_issuer:
++        extra_origins.append(redirect_origin)
++    if scheme == "https" and (
++        _GOOGLE_OAUTH_REDIRECT_HOST_RE.fullmatch(host)
++        or host in ("gemini.google.com", "vertexaisearch.cloud.google.com")
++    ):
++        for g_orig in _GOOGLE_CALLBACK_CHAIN_ORIGINS:
++            if g_orig not in extra_origins and g_orig != clean_issuer:
++                extra_origins.append(g_orig)
++    if not extra_origins:
++        return CONSENT_CSP_HEADER
++    joined = " ".join(extra_origins)
++    return (
++        "default-src 'none'; "
++        "img-src 'self' data:; "
++        "style-src 'unsafe-inline'; "
++        f"form-action 'self' {joined}; "
++        "frame-ancestors 'none'; "
++        "base-uri 'none'"
++    )
++
++
+ _CONSENT_CSS = """
+ :root {
+   color-scheme: light dark;
+diff --git a/src/mcp_agy_link/oauth/endpoints.py b/src/mcp_agy_link/oauth/endpoints.py
+index 6c193d4..ec5854b 100644
+--- a/src/mcp_agy_link/oauth/endpoints.py
++++ b/src/mcp_agy_link/oauth/endpoints.py
+@@ -36,7 +36,11 @@ from starlette.routing import Route
+ 
+ from mcp_agy_link.config import AppConfig
+ from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
+-from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
++from mcp_agy_link.oauth.consent_ui import (
++    CONSENT_CSP_HEADER,
++    build_consent_csp_header,
++    render_consent_page,
++)
+ from mcp_agy_link.store.state_db import StateDB, hash_token
+ 
+ _MAX_DCR_URIS = 16
+@@ -997,8 +1001,11 @@ def build_oauth_routes(
+                         "Cache-Control": "no-store",
+                         "X-Frame-Options": "DENY",
+                         "X-Content-Type-Options": "nosniff",
+-                        "Referrer-Policy": "no-referrer",
+-                        "Content-Security-Policy": CONSENT_CSP_HEADER,
++                        "Referrer-Policy": "same-origin",
++                        "Content-Security-Policy": (
++                            build_consent_csp_header(redirect_uri, issuer=issuer)
++                            or CONSENT_CSP_HEADER
++                        ),
+                     },
+                 )
+                 resp.set_cookie(
+@@ -1065,7 +1072,7 @@ def build_oauth_routes(
+                 return RedirectResponse(
+                     append_query_params_verbatim(redirect_uri, err_q),
+                     status_code=302,
+-                    headers={"Cache-Control": "no-store"},
++                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                 )
+ 
+             pairing_code = form_map.get("pairing_code") or ""
+@@ -1092,7 +1099,7 @@ def build_oauth_routes(
+             return RedirectResponse(
+                 append_query_params_verbatim(redirect_uri, ok_q),
+                 status_code=302,
+-                headers={"Cache-Control": "no-store"},
++                headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+             )
+         except OAuthFlowError as exc:
+             return _json_no_store(
+diff --git a/src/mcp_agy_link/security/redactor.py b/src/mcp_agy_link/security/redactor.py
+index 22b21f3..4f17c35 100644
+--- a/src/mcp_agy_link/security/redactor.py
++++ b/src/mcp_agy_link/security/redactor.py
+@@ -32,10 +32,10 @@ _AUTH_HEADER_RE = re.compile(
+ )
+ _QUOTED_COOKIE_RE = re.compile(
+     r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))"""
+-    r"""(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
++    r"""(?!\[REDACTED\](?:\\"|["']))(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
+ )
+ _COOKIE_HEADER_RE = re.compile(
+-    r"""(?i)((?:(?<=\\[nrt])|\b)(?:Set-Cookie|Cookie)\s*:\s*)(?!["'\\])"""
++    r"""(?i)((?:(?<=\\[nrt])|\b)(?:Set-Cookie|Cookie)\s*:\s*)(?!\s|["'\\]|\[REDACTED\](?:[\r\n]|$))"""
+     r"""(?:(?!\\[nrt"'])[^"'\r\n])+"""
+ )
+ 
+@@ -58,7 +58,7 @@ _URL_USERINFO_RE = re.compile(
+ )
+ _URL_QUERY_CRED_RE = re.compile(
+     r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)"""
+-    r"""[^&#\s"'\r\n\\)>\]]+"""
++    r"""(?!\[REDACTED\])[^&#\s"'\r\n\\)>\]]+"""
+ )
+ 
+ # Stage 2: PEM blocks, JSON/dict credential fields, URL-encoded & Base64-wrapped payloads.
+@@ -67,19 +67,19 @@ _PEM_END_PREFIX = "-----END "
+ _PEM_SUFFIX = "PRIVATE KEY-----"
+ _JSON_CRED_RE = re.compile(
+     r'(?i)("(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
+-    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?:\\[^\r\n]|[^"\\\r\n])*(")'
++    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?!\[REDACTED\]")(?:\\[^\r\n]|[^"\\\r\n])*(")'
+ )
+ _SINGLE_QUOTED_CRED_RE = re.compile(
+     r"(?i)('(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
+-    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?:\\[^\r\n]|[^'\\\r\n])*(')"
++    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?!\[REDACTED\]')(?:\\[^\r\n]|[^'\\\r\n])*(')"
+ )
+ _ESCAPED_JSON_CRED_RE = re.compile(
+     r'(?i)(\\"(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
+-    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?:(?!\\")[^\r\n])*(\\")'
++    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?!\[REDACTED\]\\")(?:(?!\\")[^\r\n])*(\\")'
+ )
+ _URLENCODED_CRED_RE = re.compile(
+     r"""(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"""
+-    r"""|password|secret|antigravity-oauth-token)%3D)[^\s&#"'\r\n\\)>\]]+"""
++    r"""|password|secret|antigravity-oauth-token)%3D)(?!\[REDACTED\]|%5BREDACTED%5D)[^\s&#"'\r\n\\)>\]]+"""
+ )
+ _URLENCODED_JSON_CRED_RE = re.compile(
+     r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
+diff --git a/tests/integration/test_http_mcp_and_oauth21.py b/tests/integration/test_http_mcp_and_oauth21.py
+index 30113d9..ef796f6 100644
+--- a/tests/integration/test_http_mcp_and_oauth21.py
++++ b/tests/integration/test_http_mcp_and_oauth21.py
+@@ -313,9 +313,59 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
+                     )
+                     assert bad_pair.status_code == 403
+ 
+-                    # Valid approval issues 302 with verbatim 1500-byte state & ?keep=1&blank=
++                    # Cross-site sandboxed iframe POST with Origin: null is blocked (403)
++                    cross_site_null = await tls_client.post(
++                        "/oauth/authorize",
++                        headers={
++                            "Origin": "null",
++                            "Sec-Fetch-Site": "cross-site",
++                            "Sec-Fetch-Mode": "navigate",
++                        },
++                        data={
++                            "csrf_token": csrf_tok,
++                            "client_id": client_id,
++                            "redirect_uri": redir_target,
++                            "code_challenge": challenge,
++                            "code_challenge_method": "S256",
++                            "state": big_state,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                            "pairing_code": pair_code,
++                            "scope_yolo": "agy:yolo",
++                            "decision": "approve",
++                        },
++                    )
++                    assert cross_site_null.status_code == 403
++                    assert "access-control-allow-origin" not in cross_site_null.headers
++
++                    # Origin: null on /mcp remains strictly blocked (403)
++                    mcp_null = await tls_client.post(
++                        "/mcp",
++                        headers={
++                            "Origin": "null",
++                            "Sec-Fetch-Site": "same-origin",
++                            "Sec-Fetch-Mode": "navigate",
++                        },
++                    )
++                    assert mcp_null.status_code == 403
++
++                    # Same-origin Chromium form POST with Origin: null + Sec-Fetch-Site: same-origin
++                    # + Sec-Fetch-Mode: navigate issues 302 with verbatim 1500-byte state & zero
++                    # Access-Control-Allow-Origin: null reflection!
++                    assert (
++                        "form-action 'self' https://oauth-redirect.googleusercontent.com"
++                        " https://myaccount.google.com https://gemini.google.com"
++                        " https://accounts.google.com https://vertexaisearch.cloud.google.com;"
++                        in auth_get.headers["content-security-policy"]
++                    )
++                    assert auth_get.headers["referrer-policy"] == "same-origin"
+                     auth_post = await tls_client.post(
+                         "/oauth/authorize",
++                        headers={
++                            "Origin": "null",
++                            "Sec-Fetch-Site": "same-origin",
++                            "Sec-Fetch-Mode": "navigate",
++                            "Sec-Fetch-Dest": "document",
++                        },
+                         data={
+                             "csrf_token": csrf_tok,
+                             "client_id": client_id,
+@@ -330,6 +380,8 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
+                         },
+                     )
+                     assert auth_post.status_code == 302
++                    assert auth_post.headers["referrer-policy"] == "no-referrer"
++                    assert "access-control-allow-origin" not in auth_post.headers
+                     loc = auth_post.headers["location"]
+                     assert "?keep=1&blank=&code=" in loc
+                     loc_qs = dict(
+@@ -1192,6 +1244,16 @@ async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
+                 )
+             ).status_code == 200
+             assert (await cl.options("/mcp")).status_code == 204
++            # Multiple Origin headers smuggled -> 403 invalid_origin
++            dup_orig_req = cl.build_request(
++                "GET",
++                "/.well-known/oauth-protected-resource",
++                headers=[
++                    ("Origin", "http://127.0.0.1:8787"),
++                    ("Origin", "https://evil.attacker.tld"),
++                ],
++            )
++            assert (await cl.send(dup_orig_req)).status_code == 403
+             assert (
+                 await cl.post(
+                     "/oauth/authorize",
+diff --git a/tests/unit/test_icon_and_consent_ui.py b/tests/unit/test_icon_and_consent_ui.py
+index cb1c709..681b5fe 100644
+--- a/tests/unit/test_icon_and_consent_ui.py
++++ b/tests/unit/test_icon_and_consent_ui.py
+@@ -32,7 +32,11 @@ from mcp_agy_link.assets import (
+ from mcp_agy_link.config import AppConfig
+ from mcp_agy_link.mcp_server.http_app import PUBLIC_ASSET_ROUTE_MAP, create_http_app
+ from mcp_agy_link.mcp_server.server import create_mcp_server
+-from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
++from mcp_agy_link.oauth.consent_ui import (
++    CONSENT_CSP_HEADER,
++    build_consent_csp_header,
++    render_consent_page,
++)
+ from mcp_agy_link.oauth.endpoints import compute_s256_challenge
+ from mcp_agy_link.runner.client import RunnerClient
+ from mcp_agy_link.store.state_db import StateDB, hash_token
+@@ -130,9 +134,10 @@ def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> Non
+     assert len(stdio_icons) == 2
+     assert stdio_icons[0].src.startswith("data:image/svg+xml;base64,")
+     http_icons = build_server_icons("https://agy.hackedyour.info/")
+-    assert len(http_icons) == 4
+-    assert http_icons[0].src == "https://agy.hackedyour.info/icon.svg"
+-    assert http_icons[3].sizes == ["512x512"]
++    assert len(http_icons) == 5
++    assert http_icons[0].src.startswith("data:image/svg+xml;base64,")
++    assert http_icons[2].src == "https://agy.hackedyour.info/icon.svg"
++    assert http_icons[4].sizes == ["512x512"]
+ 
+ 
+ @pytest.mark.asyncio
+@@ -161,9 +166,9 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
+         async with create_connected_server_and_client_session(mcp_srv) as session:
+             init_res = await session.initialize()
+             assert init_res.serverInfo.icons is not None
+-            assert len(init_res.serverInfo.icons) == 4
+-            assert init_res.serverInfo.icons[0].mimeType == "image/svg+xml"
+-            assert init_res.serverInfo.icons[1].mimeType == "image/png"
++            assert len(init_res.serverInfo.icons) == 5
++            assert init_res.serverInfo.icons[0].src.startswith("data:image/svg+xml;base64,")
++            assert init_res.serverInfo.icons[1].src.startswith("data:image/png;base64,")
+ 
+         # 2. Verify all public HTTP icon routes + CORS `*` + ETag 304 + RFC 8414 `logo_uri`
+         app = create_http_app(
+@@ -239,7 +244,13 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
+                 },
+             )
+             assert consent.status_code == 200
+-            assert consent.headers["content-security-policy"] == CONSENT_CSP_HEADER
++            assert consent.headers["content-security-policy"] == build_consent_csp_header(
++                xss_redir, issuer="https://agy.hackedyour.info"
++            )
++            assert (
++                "form-action 'self' http://localhost:8080;"
++                in (consent.headers["content-security-policy"])
++            )
+             assert consent.headers["x-frame-options"] == "DENY"
+             body = consent.text
+             assert "<script>alert(1)</script>" not in body
+@@ -266,6 +277,24 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
+     assert "scope_yolo" not in no_yolo_html
+     assert 'name="state"' not in no_yolo_html
+ 
++    # 5. Verify build_consent_csp_header edge cases (None, bad scheme, userinfo, bad port,
++    #    no host, IPv6, unsafe netloc chars, and same-issuer deduplication)
++    assert build_consent_csp_header(None) == CONSENT_CSP_HEADER
++    assert build_consent_csp_header("ftp://example.com/cb") == CONSENT_CSP_HEADER
++    assert build_consent_csp_header("https://u:p@example.com/cb") == CONSENT_CSP_HEADER
++    assert build_consent_csp_header("https://example.com:abc/cb") == CONSENT_CSP_HEADER
++    assert build_consent_csp_header("https:///cb") == CONSENT_CSP_HEADER
++    assert build_consent_csp_header("https://exa;mple.com/cb") == CONSENT_CSP_HEADER
++    assert (
++        build_consent_csp_header(
++            "https://agy.hackedyour.info/cb", issuer="https://agy.hackedyour.info"
++        )
++        == CONSENT_CSP_HEADER
++    )
++    assert "form-action 'self' http://[::1]:8080;" in build_consent_csp_header(
++        "http://[::1]:8080/cb", issuer="https://agy.hackedyour.info"
++    )
++
+ 
+ def test_built_wheel_bundles_all_brand_assets() -> None:
+     repo_root = Path(__file__).resolve().parents[2]
+diff --git a/tests/unit/test_verify_live_e2e_audit.py b/tests/unit/test_verify_live_e2e_audit.py
+new file mode 100644
+index 0000000..cf2a92c
+--- /dev/null
++++ b/tests/unit/test_verify_live_e2e_audit.py
+@@ -0,0 +1,292 @@
++"""Unit tests for scripts/verify_live_e2e.py (positive, secret-leak, and 1.5.30 branches)."""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import sqlite3
++from pathlib import Path
++
++import pytest
++
++from mcp_agy_link.assets import encode_png_rgba
++from scripts import verify_live_e2e as vle
++
++_TEST_UUID = "11111111-2222-4333-8444-555555555555"
++
++
++def _make_valid_png(w: int = 320, h: int = 300) -> bytes:
++    return encode_png_rgba(w, h, b"\x1e\x29\x3b\xff" * (w * h))
++
++
++def _create_fixture(tmp_path: Path, *, with_daemon: bool = True) -> tuple[Path, Path, Path, Path]:
++    qa_dir = tmp_path / "qa"
++    shots = qa_dir / "screenshots"
++    shots.mkdir(parents=True)
++    png_bytes = _make_valid_png()
++    for name in vle.REQUIRED_SCREENSHOTS:
++        (shots / name).write_bytes(png_bytes)
++
++    agy_home = tmp_path / "agy-cli"
++    agy_home.mkdir()
++    cli_db = agy_home / "conversation_summaries.db"
++    conn = sqlite3.connect(cli_db)
++    conn.execute(
++        """
++        CREATE TABLE conversation_summaries (
++            conversation_id TEXT PRIMARY KEY,
++            title TEXT,
++            preview TEXT,
++            last_modified_time TEXT,
++            workspace_uris TEXT,
++            project_id TEXT,
++            status TEXT,
++            parent_conversation_id TEXT,
++            nesting_depth INTEGER,
++            killed INTEGER
++        )
++        """
++    )
++    conn.execute(
++        "INSERT INTO conversation_summaries "
++        "(conversation_id, title, parent_conversation_id, nesting_depth, killed) "
++        "VALUES (?, 'Live Meatloaf E2E Chat', '', 0, 0)",
++        (_TEST_UUID,),
++    )
++    conn.commit()
++    conn.close()
++
++    brain_dir = agy_home / "brain"
++    tx = brain_dir / _TEST_UUID / ".system_generated" / "logs" / "transcript.jsonl"
++    tx.parent.mkdir(parents=True)
++    tx.write_text('{"role":"user","text":"hello from gemini app"}\n', encoding="utf-8")
++
++    daemon_meta = agy_home / "daemon" / "cli-server.json"
++    if with_daemon:
++        daemon_meta.parent.mkdir(parents=True)
++        daemon_meta.write_text('{"pid": 4242, "port": 51234}\n', encoding="utf-8")
++        pre_pid = "4242"
++        post_pid = "4242"
++        rc_body = f'{{"conversations": ["{_TEST_UUID}"]}}'
++    else:
++        pre_pid = "NONE_1_5_30"
++        post_pid = "NONE_1_5_30"
++        rc_body = "SKIPPED_1_5_30_NO_CLI_SERVER_JSON"
++
++    doctor_json = json.dumps({"healthy": True, "euid": 1000, "uid_check_ok": True}, indent=2)
++    audit_txt = (
++        f"PRE_REMOTE_CONTROL_PID={pre_pid}\n"
++        f"POST_REMOTE_CONTROL_PID={post_pid}\n"
++        "POST_ACP_WORKER_COUNT=0\n"
++        f"CREATED_CONVERSATION_UUID={_TEST_UUID}\n"
++        "Sample scrubbed trace: https://oauth-redirect.googleusercontent.com/r/1?code=[REDACTED]&exit_code=0\n"
++        "Authorization: [REDACTED]\n"
++        "Cookie: [REDACTED]\n\n"
++        f"=== DOCTOR_JSON ===\n{doctor_json}\n\n"
++        f"=== AGY_CONVERSATIONS_LIST ===\n{_TEST_UUID}  Live Meatloaf E2E Chat\n\n"
++        f"=== REMOTE_CONTROL_LIST_CONVERSATIONS ===\n{rc_body}\n"
++    )
++    (qa_dir / "coexistence-and-session-audit.txt").write_text(audit_txt, encoding="utf-8")
++    (qa_dir / "git-diff.patch").write_text(
++        "diff --git a/README.md b/README.md\n+ok\n", encoding="utf-8"
++    )
++    h = hashlib.sha256(audit_txt.encode("utf-8")).hexdigest()
++    (qa_dir / "changed-files-manifest.txt").write_text(
++        f"{h}  docs/qa/AGYLINK-12/coexistence-and-session-audit.txt\n",
++        encoding="utf-8",
++    )
++    return qa_dir, cli_db, brain_dir, daemon_meta
++
++
++def test_verify_live_e2e_positive_active_daemon_and_1_5_30_fallback(
++    tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    # 1. Active daemon (agy 1.6.1+)
++    qa_dir, cli_db, brain_dir, daemon_meta = _create_fixture(tmp_path / "v161", with_daemon=True)
++    rc = vle.main(
++        [
++            str(qa_dir),
++            "--cli-db-path",
++            str(cli_db),
++            "--brain-dir",
++            str(brain_dir),
++            "--daemon-meta-path",
++            str(daemon_meta),
++        ]
++    )
++    assert rc == 0
++    assert "PASSED" in capsys.readouterr().out
++
++    # 2. agy 1.5.30 host lacking daemon/cli-server.json + .md fallback when transcript.jsonl absent
++    qa_1530, db_1530, br_1530, dm_1530 = _create_fixture(tmp_path / "v1530", with_daemon=False)
++    tx_path = br_1530 / _TEST_UUID / ".system_generated" / "logs" / "transcript.jsonl"
++    tx_path.unlink()
++    (br_1530 / _TEST_UUID / "walkthrough.md").write_text("# Notes\n", encoding="utf-8")
++    rc_1530 = vle.main(
++        [
++            str(qa_1530),
++            "--cli-db-path",
++            str(db_1530),
++            "--brain-dir",
++            str(br_1530),
++            "--daemon-meta-path",
++            str(dm_1530),
++        ]
++    )
++    assert rc_1530 == 0
++
++
++def test_verify_live_e2e_negative_secret_leaks_caught_without_echoing_secret(
++    tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    ya29_tok = "ya" + "29.a0AfH6SM_live_secret_token_value_12345"
++    ghp_tok = "gh" + "p_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
++    pem_key = "-----BEGIN " + "PRIVATE KEY-----\nMIIEvAIBADANBg==\n-----END " + "PRIVATE KEY-----"
++
++    secret_payloads = [
++        ("bearer", "Authorization: Bearer secret_live_bearer_tok_99999"),
++        ("oauth_code", "Location: https://gemini.google.com/cb?code=4/0AeanS0_oauth_code_12345"),
++        ("refresh_tok", '{"refresh_token": "agy_rt_live_secret_token_999"}'),
++        ("access_tok", "access_token=agy_at_live_secret_token_999"),
++        ("csrf_cookie", "__Host-agy_csrf=csrf_nonce_secret_value_1234"),
++        ("cookie_hdr", "Cookie: session_id=live_cookie_secret_9876"),
++        ("agy_oauth_tok", '{"antigravity-oauth-token": "secret_agy_oauth_val_1234"}'),
++        ("ya29", f"token={ya29_tok}"),
++        ("pem", pem_key),
++    ]
++    for idx, (label, payload) in enumerate(secret_payloads):
++        qa_dir, cli_db, brain_dir, daemon_meta = _create_fixture(tmp_path / f"sec_{idx}")
++        (qa_dir / f"leak-{label}.txt").write_text(payload + "\n", encoding="utf-8")
++        rc = vle.main(
++            [
++                str(qa_dir),
++                "--cli-db-path",
++                str(cli_db),
++                "--brain-dir",
++                str(brain_dir),
++                "--daemon-meta-path",
++                str(daemon_meta),
++            ]
++        )
++        assert rc == 1
++        err = capsys.readouterr().err
++        assert "FAILED" in err
++        assert "secret_live_bearer_tok_99999" not in err
++        assert ya29_tok not in err
++
++    # Provider token in git-diff.patch, malformed manifest, .env file, symlink, disguised .png
++    qa_dir, cli_db, brain_dir, daemon_meta = _create_fixture(tmp_path / "sec_extra")
++    (qa_dir / "git-diff.patch").write_text(f"+tok = '{ghp_tok}'\n", encoding="utf-8")
++    (qa_dir / "changed-files-manifest.txt").write_text("not-a-sha256-line\n", encoding="utf-8")
++    (qa_dir / ".env.local").write_text("X=1\n", encoding="utf-8")
++    (qa_dir / "fake.png").write_bytes(b"not-a-png-file")
++    (qa_dir / "bad.txt").write_bytes(b"\xff\xfe\xfd")
++    (qa_dir / "sym.txt").symlink_to(qa_dir / "git-diff.patch")
++    assert (
++        vle.main(
++            [
++                str(qa_dir),
++                "--cli-db-path",
++                str(cli_db),
++                "--brain-dir",
++                str(brain_dir),
++                "--daemon-meta-path",
++                str(daemon_meta),
++            ]
++        )
++        == 1
++    )
++
++
++def test_verify_live_e2e_png_coexistence_db_and_cli_failure_branches(
++    tmp_path: Path,
++) -> None:
++    # CLI invalid min-width
++    assert vle.main(["--min-width", "0"]) == 2
++    assert vle.main([str(tmp_path / "nonexistent-qa-dir")]) == 1
++
++    # PNG parser edge errors (truncated, bad IHDR, bad CRC, missing IEND, undersized)
++    with pytest.raises(ValueError, match="signature"):
++        vle.parse_png_dimensions(b"short")
++    valid_png = _make_valid_png(100, 100)
++    with pytest.raises(ValueError, match="IHDR"):
++        vle.parse_png_dimensions(valid_png[:12] + b"XXXX" + valid_png[16:])
++    with pytest.raises(ValueError, match="CRC32"):
++        vle.parse_png_dimensions(valid_png[:29] + b"\x00\x00\x00\x00" + valid_png[33:])
++    with pytest.raises(ValueError, match="IEND"):
++        vle.parse_png_dimensions(valid_png[:-12] + b"\x00" * 12)
++
++    # Undersized screenshot, root-level screenshot fallback, and coexistence failure matrix
++    qa_dir, cli_db, brain_dir, daemon_meta = _create_fixture(
++        tmp_path / "fail_mat", with_daemon=True
++    )
++    small_png = _make_valid_png(100, 100)
++    (qa_dir / "screenshots" / vle.REQUIRED_SCREENSHOTS[0]).write_bytes(small_png)
++    # Move screenshot 1 to root qa_dir to exercise root fallback
++    (qa_dir / "screenshots" / vle.REQUIRED_SCREENSHOTS[1]).unlink()
++    (qa_dir / vle.REQUIRED_SCREENSHOTS[1]).write_bytes(_make_valid_png())
++    # Remove screenshot 2 completely
++    (qa_dir / "screenshots" / vle.REQUIRED_SCREENSHOTS[2]).unlink()
++
++    # Corrupt coexistence markers: NONE_1_5_30 with daemon, orphan worker=1, unhealthy doctor,
++    # missing UUID in conversations list & remote-control, missing DB row, empty brain/<uuid>/
++    (qa_dir / "coexistence-and-session-audit.txt").write_text(
++        "PRE_REMOTE_CONTROL_PID=NONE_1_5_30\n"
++        "POST_REMOTE_CONTROL_PID=NONE_1_5_30\n"
++        "POST_ACP_WORKER_COUNT=1\n"
++        "CREATED_CONVERSATION_UUID=99999999-2222-4333-8444-555555555555\n"
++        "{malformed-brace\n"
++        '{"other": 1}\n'
++        '{"healthy": false, "uid_check_ok": false}\n'
++        "=== AGY_CONVERSATIONS_LIST ===\nempty\n"
++        "=== REMOTE_CONTROL_LIST_CONVERSATIONS ===\nempty\n",
++        encoding="utf-8",
++    )
++    empty_brain = brain_dir / "99999999-2222-4333-8444-555555555555"
++    empty_brain.mkdir(parents=True)
++
++    cfg = vle.AuditConfig(
++        qa_dir=qa_dir,
++        cli_db_path=cli_db,
++        brain_dir=brain_dir,
++        daemon_meta_path=daemon_meta,
++    )
++    errs = vle.verify_qa_bundle(cfg)
++    assert any("below 300x300" in e for e in errs)
++    assert any("NONE_1_5_30 fallback rejected" in e for e in errs)
++    assert any("POST_ACP_WORKER_COUNT" in e for e in errs)
++    assert any("doctor --json" in e for e in errs)
++    assert any("AGY_CONVERSATIONS_LIST" in e for e in errs)
++    assert any("REMOTE_CONTROL_LIST_CONVERSATIONS" in e for e in errs)
++    assert any("not found in" in e for e in errs)
++    assert any("No non-empty transcript.jsonl" in e for e in errs)
++
++    # Additional PID mismatch, non-int PID, bad UUID, missing audit file, missing DB, missing brain
++    (qa_dir / "coexistence-and-session-audit.txt").write_text(
++        "PRE_REMOTE_CONTROL_PID=100\nPOST_REMOTE_CONTROL_PID=200\n"
++        "POST_ACP_WORKER_COUNT=0\nCREATED_CONVERSATION_UUID=bad-uuid\n",
++        encoding="utf-8",
++    )
++    errs2 = vle.validate_coexistence_audit(cfg)
++    assert any("unstable" in e for e in errs2)
++    assert any("CREATED_CONVERSATION_UUID" in e for e in errs2)
++
++    (qa_dir / "coexistence-and-session-audit.txt").write_text(
++        f"PRE_REMOTE_CONTROL_PID=notint\nPOST_REMOTE_CONTROL_PID=notint\n"
++        f"POST_ACP_WORKER_COUNT=0\nCREATED_CONVERSATION_UUID={_TEST_UUID}\n",
++        encoding="utf-8",
++    )
++    no_daemon_cfg = vle.AuditConfig(
++        qa_dir=qa_dir,
++        cli_db_path=tmp_path / "missing.db",
++        brain_dir=tmp_path / "missing_brain",
++        daemon_meta_path=tmp_path / "missing_cli_server.json",
++    )
++    errs3 = vle.validate_coexistence_audit(no_daemon_cfg)
++    assert any("PID markers invalid" in e for e in errs3)
++    assert any("1.5.30 skip marker" in e for e in errs3)
++    assert any("conversation_summaries.db check failed" in e for e in errs3)
++    assert any("brain/<uuid>/ directory missing" in e for e in errs3)
++
++    (qa_dir / "coexistence-and-session-audit.txt").unlink()
++    assert any("No such file" in e for e in vle.validate_coexistence_audit(cfg))
