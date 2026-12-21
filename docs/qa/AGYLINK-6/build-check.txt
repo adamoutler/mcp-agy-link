@@ -14,15 +14,14 @@ EXIT_CODE=0
 Building wheel...
 Successfully built dist/mcp_agy_link-0.1.0-py3-none-any.whl
 Using CPython 3.13.0
-Creating virtual environment at: /tmp/tmp.aV0DyThQWh/venv
-Activate with: source /tmp/tmp.aV0DyThQWh/venv/bin/activate
-Using Python 3.13.0 environment at /tmp/tmp.aV0DyThQWh/venv
-Resolved 30 packages in 238ms
-Prepared 1 package in 1ms
+Creating virtual environment at: /tmp/tmp.rACM90ugY1/venv
+Activate with: source /tmp/tmp.rACM90ugY1/venv/bin/activate
+Using Python 3.13.0 environment at /tmp/tmp.rACM90ugY1/venv
+Resolved 30 packages in 284ms
 warning: Failed to hardlink files; falling back to full copy. This may lead to degraded performance.
          If the cache and target directories are on different filesystems, hardlinking may not be supported.
          If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning.
-Installed 30 packages in 20ms
+Installed 30 packages in 35ms
  + annotated-types==0.8.0
  + anyio==4.16.0
  + attrs==26.1.0
@@ -57,26 +56,20 @@ mcp-agy-link 0.1.0
 mcp-agy-link 0.1.0
 All checked dependency licenses are in the permissive allowlist.
 EXIT_CODE=0
-=== GitHub Actions Multi-Arch CI Run 50707961978 (c6b7310) ===
+=== GitHub Actions Multi-Arch CI Run 50710051691 (5ddb925) ===
 
-✓ main CI · 50707961978
-Triggered via push about 3 minutes ago
+✓ main CI · 50710051691
+Triggered via push about 2 minutes ago
 
 JOBS
-✓ ubuntu-latest / Python 3.12 in 20s (ID 156471720121)
-✓ ubuntu-latest / Python 3.13 in 23s (ID 156471720331)
-✓ ubuntu-24.04-arm / Python 3.11 in 23s (ID 156471720357)
-✓ ubuntu-24.04-arm / Python 3.12 in 20s (ID 156471720385)
-✓ ubuntu-24.04-arm / Python 3.13 in 23s (ID 156471720423)
-✓ ubuntu-latest / Python 3.11 in 22s (ID 156471720539)
+✓ ubuntu-24.04-arm / Python 3.11 in 20s (ID 156478310499)
+✓ ubuntu-24.04-arm / Python 3.12 in 21s (ID 156478310658)
+✓ ubuntu-24.04-arm / Python 3.13 in 23s (ID 156478310662)
+✓ ubuntu-latest / Python 3.11 in 24s (ID 156478310684)
+✓ ubuntu-latest / Python 3.13 in 20s (ID 156478310710)
+✓ ubuntu-latest / Python 3.12 in 23s (ID 156478310719)
 
 ANNOTATIONS
-! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-latest / Python 3.12: .github#2
-
-! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-latest / Python 3.13: .github#2
-
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
 ubuntu-24.04-arm / Python 3.11: .github#2
 
@@ -89,6 +82,12 @@ ubuntu-24.04-arm / Python 3.13: .github#2
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
 ubuntu-latest / Python 3.11: .github#2
 
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-latest / Python 3.13: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-latest / Python 3.12: .github#2
+
 
 For more information about a job, try: gh run view --job=<job-id>
-View this run on GitHub: https://github.com/adamoutler/mcp-agy-link/actions/runs/50707961978
+View this run on GitHub: https://github.com/adamoutler/mcp-agy-link/actions/runs/50710051691

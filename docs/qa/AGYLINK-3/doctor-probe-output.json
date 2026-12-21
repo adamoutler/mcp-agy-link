@@ -7,6 +7,6 @@
   "bwrap_ok": true,
   "bwrap_detail": "bwrap userns available",
   "acp_handshake_ok": true,
-  "acp_handshake_detail": "initialize + session/new ok (sessionId=70f425df-c1ce-475b-a875-9417f7637107)",
+  "acp_handshake_detail": "initialize + session/new ok (sessionId=60d1930a-8c39-45ef-bea1-1bcd53b3b6fd)",
   "pre_tool_use_ok": true
 }

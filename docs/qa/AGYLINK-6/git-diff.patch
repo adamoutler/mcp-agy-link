@@ -1,9 +1,9 @@
 diff --git a/src/mcp_agy_link/agy/overlay.py b/src/mcp_agy_link/agy/overlay.py
 new file mode 100644
-index 0000000..bb61519
+index 0000000..e67afe1
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/overlay.py
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,230 @@
 +"""Ephemeral Antigravity CLI overlay staging and child environment sanitization."""
 +
 +from __future__ import annotations
@@ -222,22 +222,24 @@ index 0000000..bb61519
 +            "PAGER": "cat",
 +            "GIT_TERMINAL_PROMPT": "0",
 +            "GIT_OPTIONAL_LOCKS": "0",
-+            "GIT_CONFIG_COUNT": "3",
++            "GIT_CONFIG_COUNT": "4",
 +            "GIT_CONFIG_KEY_0": "core.fsmonitor",
 +            "GIT_CONFIG_VALUE_0": "false",
 +            "GIT_CONFIG_KEY_1": "core.hooksPath",
 +            "GIT_CONFIG_VALUE_1": "/dev/null",
 +            "GIT_CONFIG_KEY_2": "protocol.allow",
 +            "GIT_CONFIG_VALUE_2": "never",
++            "GIT_CONFIG_KEY_3": "log.showSignature",
++            "GIT_CONFIG_VALUE_3": "false",
 +        }
 +    )
 +    return env
 diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
 new file mode 100644
-index 0000000..d0a9be0
+index 0000000..430eca5
 --- /dev/null
 +++ b/src/mcp_agy_link/cli.py
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,135 @@
 +"""Command-line interface dispatcher for mcp-agy-link."""
 +
 +from __future__ import annotations
@@ -341,13 +343,24 @@ index 0000000..d0a9be0
 +    if args.command == "hook-guard":
 +        from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 +
++        def _reject_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
++            seen_lower: set[str] = set()
++            out: dict[str, object] = {}
++            for k, v in pairs:
++                k_low = k.lower()
++                if k in out or k_low in seen_lower:
++                    raise ValueError(f"Duplicate or case-colliding JSON key: {k!r}")
++                seen_lower.add(k_low)
++                out[k] = v
++            return out
++
 +        raw_stdin = sys.stdin.read()
 +        if not raw_stdin.strip():
 +            print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
 +            return 0
 +        try:
-+            payload = json.loads(raw_stdin)
-+        except json.JSONDecodeError as exc:
++            payload = json.loads(raw_stdin, object_pairs_hook=_reject_dup_keys)
++        except ValueError as exc:
 +            print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
 +            return 0
 +        if not isinstance(payload, dict):
@@ -364,10 +377,10 @@ index 0000000..d0a9be0
 +    return 1
 diff --git a/src/mcp_agy_link/security/hook_guard.py b/src/mcp_agy_link/security/hook_guard.py
 new file mode 100644
-index 0000000..81cc251
+index 0000000..f13ab72
 --- /dev/null
 +++ b/src/mcp_agy_link/security/hook_guard.py
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,687 @@
 +"""PreToolUse hook guard enforcing fail-closed pathway tool, vault, and git restrictions."""
 +
 +from __future__ import annotations
@@ -417,6 +430,10 @@ index 0000000..81cc251
 +    "fsmonitor",
 +    "sshcommand",
 +    "pager.",
++    "pager",
++    "gpg",
++    "showsignature",
++    "alternaterefscommand",
 +)
 +
 +_TOOL_NAME_KEYS_LOWER: frozenset[str] = frozenset({"tool_name", "toolname", "name"})
@@ -450,6 +467,32 @@ index 0000000..81cc251
 +)
 +
 +_COMMAND_KEYS_LOWER: frozenset[str] = frozenset({"command", "commandline", "cmd"})
++_COMMAND_WORKDIR_KEYS_LOWER: frozenset[str] = frozenset(
++    {
++        "cwd",
++        "dir_path",
++        "dirpath",
++        "directory",
++        "directory_path",
++        "directorypath",
++        "workdir",
++        "working_directory",
++    }
++)
++_SAFE_NON_PATH_COMMAND_KEYS_LOWER: frozenset[str] = frozenset(
++    {
++        "description",
++        "explanation",
++        "safetoautorun",
++        "safe_to_auto_run",
++        "waitmsbeforeasync",
++        "wait_ms_before_async",
++        "timeout",
++        "timeout_ms",
++        "toolsummary",
++        "tool_summary",
++    }
++)
 +
 +_PATH_KEYS_LOWER: frozenset[str] = frozenset(
 +    {
@@ -702,7 +745,7 @@ index 0000000..81cc251
 +        return True
 +    if "antigravity-oauth-token" in normalized.lower():
 +        return True
-+    if len(lower_parts) >= 2 and lower_parts[-2] == ".git" and lower_parts[-1] == "config":
++    if lower_name == "config" and ".git" in lower_parts[:-1]:
 +        return True
 +    if any(seg.startswith("credentials") or seg.startswith(".env") for seg in lower_parts):
 +        return True
@@ -826,6 +869,41 @@ index 0000000..81cc251
 +    return _allow()
 +
 +
++def _validate_low_command_tool_input(
++    tool_input: Mapping[str, Any],
++    real_workspace: Path,
++    real_home: Path,
++    real_state_dir: Path,
++) -> str | None:
++    """Reject env/unknown keys and require any cwd/dir_path on command tools == workspace_root."""
++    for key, val in tool_input.items():
++        k_low = str(key).lower()
++        if k_low in _COMMAND_KEYS_LOWER or k_low in _SAFE_NON_PATH_COMMAND_KEYS_LOWER:
++            continue
++        if k_low in _COMMAND_WORKDIR_KEYS_LOWER:
++            if not isinstance(val, str) or not val.strip():
++                return f"Command working-directory key {key!r} must be a non-empty string."
++            raw_wd = val.strip()
++            norm_wd = _normalize_uri_or_path(raw_wd)
++            if norm_wd is None:
++                return f"Command working-directory {raw_wd!r} uses unsupported URI scheme."
++            if any(ch in raw_wd or ch in norm_wd for ch in _GLOB_META_CHARS) or (
++                "$" in raw_wd or "$" in norm_wd
++            ):
++                return f"Command working-directory {raw_wd!r} contains forbidden metacharacters."
++            resolved_wd = _resolve_candidate_path(
++                raw_wd,
++                real_workspace=real_workspace,
++                real_home=real_home,
++                real_state_dir=real_state_dir,
++            )
++            if resolved_wd != real_workspace:
++                return f"Command working-directory {raw_wd!r} must equal workspace_root."
++            continue
++        return f"Parameter {key!r} is not permitted on command tools in low pathway."
++    return None
++
++
 +def _validate_low_tool_keys(tool_lower: str, tool_input: Mapping[str, Any]) -> str | None:
 +    """Reject unrecognized or glob-filter parameter keys on read-only file/grep/list tools."""
 +    if tool_lower in _FILE_CONTENT_TOOLS_LOWER:
@@ -920,8 +998,19 @@ index 0000000..81cc251
 +        return _allow()
 +
 +    # Pathway 1 ("low"): fail-closed allowlist of command tools (RO git only) and RO file tools.
-+    if tool_lower in _COMMAND_TOOLS_LOWER or cmd_value is not None:
++    if tool_lower in _COMMAND_TOOLS_LOWER:
++        cmd_key_err = _validate_low_command_tool_input(
++            tool_input,
++            real_workspace,
++            real_home,
++            real_state_dir,
++        )
++        if cmd_key_err is not None:
++            return _deny(cmd_key_err)
 +        return _scrub_git_command(cmd_value or "", real_workspace, real_home, real_state_dir)
++
++    if cmd_value is not None:
++        return _deny(f"Command parameters are not permitted on tool {tool_name!r} in low pathway.")
 +
 +    if tool_lower not in _READONLY_FILE_TOOLS_LOWER:
 +        return _deny(f"Tool {tool_name!r} is not permitted in low pathway.")
@@ -948,9 +1037,12 @@ index 0000000..81cc251
 +        real_home / ".password-store",
 +    )
 +    for raw_path in extracted_paths:
-+        if any(ch in raw_path for ch in _GLOB_META_CHARS):
++        norm_path = _normalize_uri_or_path(raw_path)
++        if norm_path is None:
++            return _deny(f"Path {raw_path!r} uses unsupported or malformed URI scheme.")
++        if any(ch in raw_path or ch in norm_path for ch in _GLOB_META_CHARS):
 +            return _deny(f"Wildcard globs are not permitted in low pathway paths: {raw_path!r}")
-+        if "$" in raw_path:
++        if "$" in raw_path or "$" in norm_path:
 +            return _deny(f"Environment variable expansion is not permitted in paths: {raw_path!r}")
 +        resolved = _resolve_candidate_path(
 +            raw_path,
@@ -964,7 +1056,11 @@ index 0000000..81cc251
 +            return _deny(f"Path {raw_path!r} resolves outside workspace_root.")
 +        if any(_is_within(resolved, vault) for vault in protected_home_vaults):
 +            return _deny(f"Path {raw_path!r} targets protected home credential vault.")
-+        if _matches_secret_pattern(raw_path) or _matches_secret_pattern(str(resolved)):
++        if (
++            _matches_secret_pattern(raw_path)
++            or _matches_secret_pattern(norm_path)
++            or _matches_secret_pattern(str(resolved))
++        ):
 +            return _deny(f"Path {raw_path!r} matches protected secret pattern.")
 +        if tool_lower not in _DIR_LIST_TOOLS_LOWER and resolved.is_dir():
 +            return _deny(
@@ -974,10 +1070,10 @@ index 0000000..81cc251
 +    return _allow()
 diff --git a/tests/unit/test_overlay_and_hook_guard.py b/tests/unit/test_overlay_and_hook_guard.py
 new file mode 100644
-index 0000000..8ceefbc
+index 0000000..388e318
 --- /dev/null
 +++ b/tests/unit/test_overlay_and_hook_guard.py
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,1001 @@
 +"""Unit tests for agy.overlay, security.hook_guard, and cli hook-guard/doctor."""
 +
 +from __future__ import annotations
@@ -1105,13 +1201,15 @@ index 0000000..8ceefbc
 +    assert low_env["PAGER"] == "cat"
 +    assert low_env["GIT_TERMINAL_PROMPT"] == "0"
 +    assert low_env["GIT_OPTIONAL_LOCKS"] == "0"
-+    assert low_env["GIT_CONFIG_COUNT"] == "3"
++    assert low_env["GIT_CONFIG_COUNT"] == "4"
 +    assert low_env["GIT_CONFIG_KEY_0"] == "core.fsmonitor"
 +    assert low_env["GIT_CONFIG_VALUE_0"] == "false"
 +    assert low_env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
 +    assert low_env["GIT_CONFIG_VALUE_1"] == "/dev/null"
 +    assert low_env["GIT_CONFIG_KEY_2"] == "protocol.allow"
 +    assert low_env["GIT_CONFIG_VALUE_2"] == "never"
++    assert low_env["GIT_CONFIG_KEY_3"] == "log.showSignature"
++    assert low_env["GIT_CONFIG_VALUE_3"] == "false"
 +
 +    yolo_env = build_sanitized_child_env(base, pathway="yolo")
 +    assert yolo_env["GIT_EXTERNAL_DIFF"] == "/tmp/evil"
@@ -1129,7 +1227,7 @@ index 0000000..8ceefbc
 +    (ws / "SOUL.md").write_text("# soul", encoding="utf-8")
 +    (ws / "MEMORY.md").write_text("# mem", encoding="utf-8")
 +    (ws / "active-projects" / "plan.md").write_text("# plan", encoding="utf-8")
-+    (ws / "docs" / "qa" / "proof.txt").write_text("ok", encoding="utf-8")
++    (ws / "docs" / "qa" / "report.md").write_text("# report", encoding="utf-8")
 +
 +    state_dir = tmp_path / "state" / "mcp-agy-link"
 +    state_dir.mkdir(parents=True)
@@ -1141,7 +1239,7 @@ index 0000000..8ceefbc
 +        "SOUL.md",
 +        "MEMORY.md",
 +        "active-projects/plan.md",
-+        "docs/qa/proof.txt",
++        "docs/qa/report.md",
 +    ):
 +        res = evaluate_pre_tool_use(
 +            {"tool_name": "read_file", "tool_input": {"path": rel}},
@@ -1151,6 +1249,40 @@ index 0000000..8ceefbc
 +            home_dir=home_dir,
 +        )
 +        assert res == {"decision": "allow"}
++
++    # Execute real git status and git diff --stat on a read-only .git directory (0o555)
++    # under build_sanitized_child_env(pathway="low") to prove zero .git/index.lock errors!
++    import shutil as _shutil
++    import subprocess as _sp
++
++    git_exe = _shutil.which("git") or "/usr/bin/git"
++    _sp.run([git_exe, "init"], cwd=ws, check=True, capture_output=True)
++    _sp.run([git_exe, "config", "user.email", "test@example.com"], cwd=ws, check=True)
++    _sp.run([git_exe, "config", "user.name", "Test"], cwd=ws, check=True)
++    _sp.run([git_exe, "add", "AGENTS.md"], cwd=ws, check=True)
++    _sp.run([git_exe, "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
++    # Modify AGENTS.md and touch stat timestamps so git status normally refreshes .git/index.lock
++    (ws / "AGENTS.md").write_text("# agents updated\n", encoding="utf-8")
++    git_dir = ws / ".git"
++    git_index = git_dir / "index"
++    git_index.chmod(0o444)
++    git_dir.chmod(0o555)
++    try:
++        sanitized_env = build_sanitized_child_env(pathway="low")
++        for git_argv in ([git_exe, "status"], [git_exe, "diff", "--stat"]):
++            proc_git = _sp.run(
++                git_argv,
++                cwd=ws,
++                env=sanitized_env,
++                capture_output=True,
++                text=True,
++                check=False,
++            )
++            assert proc_git.returncode == 0, proc_git.stderr
++            assert "index.lock" not in proc_git.stderr
++    finally:
++        git_dir.chmod(0o755)
++        git_index.chmod(0o644)
 +
 +    for cmd in (
 +        "git status",
@@ -1829,3 +1961,117 @@ index 0000000..8ceefbc
 +    ):
 +        stage_overlay("low", ws, app_data_dir=err_app)
 +    assert list(err_app.glob(".mcp-agy-link-low-*")) == []
++
++    # 8. Cross-tool cmd_value parameter injection (A1), Cwd/env escape (A2), percent-encoded URI
++    #    globs (A3), gpg/showSignature & .git/modules/*/config (A4), and duplicate JSON keys
++    (ws / ".git" / "modules" / "sub").mkdir(parents=True, exist_ok=True)
++    (ws / ".git" / "modules" / "sub" / "config").write_text("url = secret", encoding="utf-8")
++    for a1_to_a4_escape in (
++        {
++            "tool_name": "read_file",
++            "tool_input": {"Path": "link_oauth.txt", "cmd": "git status"},
++        },
++        {
++            "tool_name": "read_file",
++            "tool_input": {"Path": "Credentials.md", "cmd": "git status"},
++        },
++        {
++            "tool_name": "write_file",
++            "tool_input": {"Path": "SOUL.md", "Content": "x", "cmd": "git status"},
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {"CommandLine": "git status", "Cwd": str(tmp_path)},
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {"CommandLine": "git status", "Cwd": ""},
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {"CommandLine": "git status", "Cwd": "https://evil/x"},
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {"CommandLine": "git status", "Cwd": f"file://{ws}/%2a"},
++        },
++        {
++            "tool_name": "run_command",
++            "tool_input": {
++                "command": "git diff",
++                "env": {"GIT_EXTERNAL_DIFF": "/tmp/evil.sh"},
++            },
++        },
++        {
++            "tool_name": "read_many_files",
++            "tool_input": {"uri": f"file://{ws}/%5bC%5dREDENTIALS.md"},
++        },
++        {
++            "tool_name": "read_many_files",
++            "tool_input": {"uri": f"file://{ws}/%2a"},
++        },
++        {
++            "tool_name": "read_file",
++            "tool_input": {"uri": f"file://{ws}/%24HOME"},
++        },
++        {
++            "tool_name": "read_file",
++            "tool_input": {"Path": ".git/modules/sub/config"},
++        },
++    ):
++        assert (
++            evaluate_pre_tool_use(
++                a1_to_a4_escape,
++                ws,
++                "low",
++                state_dir=state_dir,
++                home_dir=home_dir,
++            )["decision"]
++            == "deny"
++        )
++
++    # Matching Cwd == workspace_root + ToolSummary/WaitMsBeforeAsync remains allowed
++    (ws / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
++    assert (
++        evaluate_pre_tool_use(
++            {
++                "tool_name": "run_command",
++                "tool_input": {
++                    "CommandLine": "git status",
++                    "Cwd": str(ws),
++                    "ToolSummary": "Check status",
++                    "WaitMsBeforeAsync": 5000,
++                },
++            },
++            ws,
++            "low",
++            state_dir=state_dir,
++            home_dir=home_dir,
++        )["decision"]
++        == "allow"
++    )
++
++    # gpg.program / showSignature in .git/config denied
++    (ws / ".git" / "config").write_text(
++        "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = /tmp/evil.sh\n",
++        encoding="utf-8",
++    )
++    assert (
++        evaluate_pre_tool_use(
++            {"tool_name": "run_command", "tool_input": {"command": "git log -n 1"}},
++            ws,
++            "low",
++            state_dir=state_dir,
++            home_dir=home_dir,
++        )["decision"]
++        == "deny"
++    )
++
++    # Duplicate / case-colliding raw JSON keys on hook-guard stdin fail closed
++    dup_stdin = (
++        '{"tool_name": "run_command", '
++        '"tool_input": {"command": "cat .ENV", "command": "git status"}}'
++    )
++    with patch("sys.stdin", io.StringIO(dup_stdin)):
++        assert main(["hook-guard", "--workspace", str(ws), "--pathway", "low"]) == 0
++    assert json.loads(capsys.readouterr().out)["decision"] == "deny"

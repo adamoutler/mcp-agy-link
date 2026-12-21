@@ -1,23 +1,17 @@
 # Application Security Specialist Review - AGYLINK-2
 
 - **Reviewer:** Application Security Engineer (`persona-security-engineer`)
-- **Commit Reviewed:** `c6b7310e994cf97d9b039f3a0ce2ac02c6301477` (`c6b7310`)
+- **Commit Reviewed:** `5ddb9257fa0f66ac22360c5aa9aa71bf345d47e3` (`5ddb925`)
 - **Verdict:** `APPROVED`
 
 ## Verification Summary
 
-1. **Character-Disjoint `_ENV_ASSIGN_RE` (`O(N)` ReDoS Fix):**
-   - Verified in `src/mcp_agy_link/security/redactor.py` (L96-L100): `_ENV_ASSIGN_RE` uses `((?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,})\3` with strictly character-disjoint escape (`\\[^\r\n]`) and literal (`(?!\3)[^\\\r\n]`) branches, eliminating exponential backtracking on unclosed quoted backslashes (`'KEY="' + '\\' * 5_000` verified `< 50 ms` in `tests/unit/test_redactor_and_spotlight.py` L265-L270).
-   - Verified exact-prefix C substring fast-paths (`_ALL_KNOWN_PREFIXES`, `_AWS_PREFIXES`, `"authorization" in low_headers`, `"cookie" in low_headers` at `redactor.py` L26, L225-L237), redacting `1 MiB` logs in `~67 ms` (`< 200 ms` across `x86_64` and `arm64`).
+1. **Nested & Multiline Closing-Tag Breakout Neutralization (`src/mcp_agy_link/security/spotlight.py` L9-L35):**
+   - `_SPOOFED_TAG_RE` matches `<\s*(?:(/)\s*)?untrusted_workspace_data([^<>]*)(>?)` case-insensitively (`[^<>]*` cannot consume `<`), neutralizing nested and multiline closing-tag breakouts (`"</untrusted_workspace_data</untrusted_workspace_data\n>INJECTED"`, `"</untrusted_workspace_data</untrusted_workspace_data>"`, and `'<untrusted_workspace_data x="</untrusted_workspace_data\n>">'`) in strict `O(N)` time (`tests/unit/test_redactor_and_spotlight.py` L306-L316).
+   - `wrap_untrusted` generates a fresh 128-bit CSPRNG nonce (`secrets.token_hex(16)`) per call and escapes `source_label` quotes via `html.escape(..., quote=True)`.
 
-2. **Linear-Time Spotlighting & TTS Formatting Regexes (`O(N)`):**
-   - Verified in `src/mcp_agy_link/security/spotlight.py` (L9-L19): `_SPOOFED_TAG_RE` uses `<\s*(?:(/)\s*)?untrusted_workspace_data([^>\r\n]*)(>?)` (`match.group(1) or ""`), eliminating `<\s*\s*` quadratic backtracking (`"<" + " " * 200_000 + "X"` verified `< 50 ms` at `test_redactor_and_spotlight.py` L272-L277).
-   - Verified in `src/mcp_agy_link/mcp_server/formatting.py` (L12-L20): `_TILDE_FENCED_BLOCK_RE` (`(?s)~~~.*?(?:~~~|\Z)`), `_BACKTICK_FENCED_BLOCK_RE` (`(?s)```.*?(?:```|\Z)`), and `_TABLE_SEP_RE` (`(?m)^[ \t]*(?:\|[ \t]*)?:?-{3,}:?...`) eliminate quadratic backtracking on single-line triple-backticks and whitespace lines (`test_tts_formatting.py` L98-L120).
+2. **JSON / `transcript.jsonl` Stage 1 & Stage 3 Redaction (`src/mcp_agy_link/security/redactor.py` L29-L41, L100-L108):**
+   - `_AUTH_HEADER_RE`, `_QUOTED_COOKIE_RE`, `_COOKIE_HEADER_RE`, and `_ENV_ASSIGN_RE` include fixed-width JSON escape lookbehinds (`(?<=\\[nrt])`) and character-disjoint escape/literal branches (`(?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,}`), scrubbing multiline `Authorization`, `Cookie` / `Set-Cookie`, and `.env` `KEY=VALUE` secrets inside serialized JSON Lines without corrupting outer JSON syntax (`json.loads(redact(jsonl_line))` verified in `test_redactor_and_spotlight.py` L133-L162).
 
-3. **Stage 1 & Stage 2 Redaction Coverage (`quote_plus`, `#access_token=`, Single-Quoted/JSON Cookies & Auth, Labeled Hashes):**
-   - Verified `_URLENCODED_JSON_CRED_RE` (`redactor.py` L75-L79) permits `(?:%20|%09|%0[aAdD]|\+|\s)*` around `%3A`, scrubbing `urllib.parse.quote_plus` and multi-line indented JSON blobs.
-   - Verified `_URL_QUERY_CRED_RE` (`redactor.py` L54-L56, L240) includes `#` for OAuth redirect fragments (`#access_token=...`, `#id_token=...`).
-   - Verified `_AUTH_HEADER_RE`, `_QUOTED_COOKIE_RE`, `_COOKIE_HEADER_RE`, `_JSON_CRED_RE`, `_SINGLE_QUOTED_CRED_RE`, and `_ESCAPED_JSON_CRED_RE` (`redactor.py` L29-L70) scrub HTTP, JSON, escaped-JSON, and Python single-quoted `repr()` headers and credential fields, while `_is_hash_key_name` (`redactor.py` L106-L115) preserves `GITHUB_SHA`, `CI_COMMIT_SHA`, `HEAD_SHA`, `COMMIT_HASH`, and `HEAD_REF` without sparing `SECRET_SHA`.
-
-4. **Multi-Pipe Prose Preservation & GH013 Hygiene:**
-   - Verified `formatting.py` (L27-L40) strips line-anchored Markdown tables (`_TABLE_ROW_RE`, `_TABLE_SEP_RE`) and replaces inline `|` with `" "` without deleting words between two inline pipes (`test_tts_formatting.py` L38-L41). Zero literal token prefixes or PEM headers exist in `src/` or `tests/`.
+3. **Multi-Table GFM Stripping & Multi-Pipe Prose Preservation (`src/mcp_agy_link/mcp_server/formatting.py` L17-L61):**
+   - `_strip_markdown_tables` strips single or multiple GFM tables (both outer-piped `| A | B |` and outer-pipeless `A | B\n--- | ---\n1 | 2`) in a single `O(N)` pass while preserving prose between tables and preserving words between inline pipes (`test_tts_formatting.py` L38-L41, L93-L110).

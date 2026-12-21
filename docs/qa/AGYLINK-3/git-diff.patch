@@ -139,10 +139,10 @@ index 0000000..f7be9ee
 +]
 diff --git a/src/mcp_agy_link/agy/doctor.py b/src/mcp_agy_link/agy/doctor.py
 new file mode 100644
-index 0000000..2381256
+index 0000000..bf6c995
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/doctor.py
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,443 @@
 +"""Runtime diagnostics for mcp-agy-link (`mcp-agy-link doctor`)."""
 +
 +from __future__ import annotations
@@ -152,6 +152,7 @@ index 0000000..2381256
 +import selectors
 +import shlex
 +import shutil
++import stat
 +import subprocess
 +import sys
 +import tempfile
@@ -209,10 +210,33 @@ index 0000000..2381256
 +
 +
 +def _check_uid_and_db(cli_db_path: Path) -> tuple[bool, str]:
-+    if os.geteuid() == 0:
++    euid = os.geteuid()
++    if euid == 0:
 +        return False, "Refusing to run as root (euid=0)"
-+    if not cli_db_path.exists():
++    try:
++        os.lstat(cli_db_path)
++    except FileNotFoundError:
++        sys_tmp = Path(tempfile.gettempdir())
++        for anc in (cli_db_path.parent, cli_db_path.parent.parent):
++            if anc in (Path("/"), sys_tmp):
++                continue
++            try:
++                anc_st = os.lstat(anc)
++            except FileNotFoundError:
++                continue
++            except OSError as exc:
++                return False, f"Cannot stat parent directory {anc}: {exc}"
++            if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
++                return False, f"Profile parent {anc} must be a non-symlink directory"
++            if anc_st.st_uid != euid:
++                return (
++                    False,
++                    f"Profile parent {anc} owned by uid={anc_st.st_uid}, expected euid={euid}",
++                )
 +        return True, f"DB not yet present at {cli_db_path}"
++    except OSError as exc:
++        return False, f"Cannot stat CLI DB {cli_db_path}: {exc}"
++
 +    try:
 +        verify_uid_and_db_inode(cli_db_path)
 +    except UidSplitBrainError as exc:
@@ -534,13 +558,20 @@ index 0000000..2381256
 +    uid_ok, uid_detail = _check_uid_and_db(db_path)
 +    landlock_abi = probe_landlock()
 +    bwrap_ok, bwrap_detail = probe_bwrap()
-+    acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(
-+        resolved_bin,
-+        ws,
-+        landlock_abi,
-+        handshake_timeout=handshake_timeout,
-+        overlay_app_data_dir=overlay_app_data_dir,
-+    )
++    if not uid_ok:
++        acp_ok, acp_detail, pre_tool_ok = (
++            False,
++            "skipped: uid/inode check failed",
++            False,
++        )
++    else:
++        acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(
++            resolved_bin,
++            ws,
++            landlock_abi,
++            handshake_timeout=handshake_timeout,
++            overlay_app_data_dir=overlay_app_data_dir,
++        )
 +
 +    healthy = uid_ok and acp_ok and pre_tool_ok and (sys.platform != "linux" or landlock_abi >= 1)
 +    return DoctorReport(
@@ -557,10 +588,10 @@ index 0000000..2381256
 +    )
 diff --git a/src/mcp_agy_link/agy/locks.py b/src/mcp_agy_link/agy/locks.py
 new file mode 100644
-index 0000000..86ef096
+index 0000000..f473bf8
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/locks.py
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,128 @@
 +"""UID/inode split-brain guards and non-blocking BSD flock presence locks."""
 +
 +from __future__ import annotations
@@ -641,12 +672,22 @@ index 0000000..86ef096
 +        """Acquire an exclusive non-blocking presence lock for session_uuid."""
 +        if not _SAFE_SESSION_RE.fullmatch(session_uuid):
 +            raise ValueError(f"Unsafe session_uuid for presence lock: {session_uuid!r}")
++        if presence_dir.is_symlink():
++            raise OSError(errno.ELOOP, f"Refusing symlinked presence_dir: {presence_dir}")
 +
 +        presence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++        dir_st = os.lstat(presence_dir)
++        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
++            raise OSError(errno.ELOOP, f"Invalid presence_dir: {presence_dir}")
++        os.chmod(presence_dir, 0o700)
++
 +        lock_path = presence_dir / f"{session_uuid}.lock"
-+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
++        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
 +        fd = os.open(lock_path, flags, 0o600)
 +        try:
++            if not stat.S_ISREG(os.fstat(fd).st_mode):
++                raise OSError(errno.EINVAL, f"Presence lock is not a regular file: {lock_path}")
++            os.fchmod(fd, 0o600)
 +            cloexec = fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
 +            if not cloexec:
 +                fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
@@ -1246,10 +1287,10 @@ index 0000000..bc6b500
 +        os.close(ruleset_fd)
 diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
 new file mode 100644
-index 0000000..d0a9be0
+index 0000000..430eca5
 --- /dev/null
 +++ b/src/mcp_agy_link/cli.py
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,135 @@
 +"""Command-line interface dispatcher for mcp-agy-link."""
 +
 +from __future__ import annotations
@@ -1353,13 +1394,24 @@ index 0000000..d0a9be0
 +    if args.command == "hook-guard":
 +        from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 +
++        def _reject_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
++            seen_lower: set[str] = set()
++            out: dict[str, object] = {}
++            for k, v in pairs:
++                k_low = k.lower()
++                if k in out or k_low in seen_lower:
++                    raise ValueError(f"Duplicate or case-colliding JSON key: {k!r}")
++                seen_lower.add(k_low)
++                out[k] = v
++            return out
++
 +        raw_stdin = sys.stdin.read()
 +        if not raw_stdin.strip():
 +            print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
 +            return 0
 +        try:
-+            payload = json.loads(raw_stdin)
-+        except json.JSONDecodeError as exc:
++            payload = json.loads(raw_stdin, object_pairs_hook=_reject_dup_keys)
++        except ValueError as exc:
 +            print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
 +            return 0
 +        if not isinstance(payload, dict):
@@ -1382,7 +1434,7 @@ index 0000000..b9ce2c2
 @@ -0,0 +1 @@
 +"""Fake Antigravity CLI simulator for hermetic unit and doctor tests."""
 diff --git a/tests/fake_agy/cli.py b/tests/fake_agy/cli.py
-new file mode 100644
+new file mode 100755
 index 0000000..38a6052
 --- /dev/null
 +++ b/tests/fake_agy/cli.py
@@ -1600,10 +1652,10 @@ index 0000000..38a6052
 +    raise SystemExit(main())
 diff --git a/tests/unit/test_doctor_cli.py b/tests/unit/test_doctor_cli.py
 new file mode 100644
-index 0000000..774a7c9
+index 0000000..0cfe068
 --- /dev/null
 +++ b/tests/unit/test_doctor_cli.py
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,467 @@
 +"""Hermetic, MagicMock-free unit tests for `agy/doctor.py` and `mcp-agy-link doctor` CLI."""
 +
 +from __future__ import annotations
@@ -1679,25 +1731,87 @@ index 0000000..774a7c9
 +    assert rep_ok.healthy is True
 +    assert rep_ok.uid_check_ok is True
 +
-+    # Root euid=0 fails closed even when DB is absent
++    # Root euid=0 fails closed WITHOUT spawning agy acp or mutating overlay_app_data_dir
++    root_guard_app_data = tmp_path / "root_guard_app_data"
 +    with patch("mcp_agy_link.agy.doctor.os.geteuid", return_value=0):
 +        rep_root = run_doctor(
-+            agy_bin="/nonexistent/agy",
-+            workspace_root=tmp_path,
++            agy_bin=fake_agy,
++            workspace_root=repo_root,
 +            cli_db_path=missing_db,
++            overlay_app_data_dir=root_guard_app_data,
 +        )
 +        assert rep_root.healthy is False
 +        assert rep_root.uid_check_ok is False
 +        assert "euid=0" in rep_root.uid_check_detail
++        assert rep_root.acp_handshake_ok is False
++        assert "skipped" in rep_root.acp_handshake_detail
++        assert not root_guard_app_data.exists()
 +
-+    # Split-brain DB owner mismatch fails closed
++    # Split-brain DB owner mismatch fails closed WITHOUT spawning agy acp
++    split_guard_app_data = tmp_path / "split_guard_app_data"
 +    with patch(
 +        "mcp_agy_link.agy.doctor.verify_uid_and_db_inode",
 +        side_effect=UidSplitBrainError("split-brain"),
 +    ):
-+        rep_split = run_doctor(agy_bin="/nonexistent/agy", workspace_root=tmp_path, cli_db_path=db)
++        rep_split = run_doctor(
++            agy_bin=fake_agy,
++            workspace_root=repo_root,
++            cli_db_path=db,
++            overlay_app_data_dir=split_guard_app_data,
++        )
 +        assert rep_split.uid_check_ok is False
 +        assert "split-brain" in rep_split.uid_check_detail
++        assert rep_split.acp_handshake_ok is False
++        assert "skipped" in rep_split.acp_handshake_detail
++        assert not split_guard_app_data.exists()
++
++    # Dangling symlink cli_db_path and symlinked/mismatched-UID parent dir fail closed
++    dangling_db = tmp_path / "dangling_summaries.db"
++    dangling_db.symlink_to(tmp_path / "target_does_not_exist")
++    rep_dangling = run_doctor(
++        agy_bin=fake_agy,
++        workspace_root=repo_root,
++        cli_db_path=dangling_db,
++        overlay_app_data_dir=split_guard_app_data,
++    )
++    assert rep_dangling.uid_check_ok is False
++    assert "symlink" in rep_dangling.uid_check_detail
++    assert rep_dangling.acp_handshake_ok is False
++
++    real_parent = tmp_path / "real_prof"
++    real_parent.mkdir()
++    sym_parent = tmp_path / "sym_prof"
++    sym_parent.symlink_to(real_parent)
++    rep_sym_parent = run_doctor(
++        agy_bin=fake_agy,
++        workspace_root=repo_root,
++        cli_db_path=sym_parent / "conversation_summaries.db",
++        overlay_app_data_dir=split_guard_app_data,
++    )
++    assert rep_sym_parent.uid_check_ok is False
++    assert "non-symlink directory" in rep_sym_parent.uid_check_detail
++
++    import os as _os
++
++    orig_lstat = _os.lstat
++
++    def _fake_root_parent_lstat(p: object) -> _os.stat_result:
++        st = orig_lstat(p)  # type: ignore[arg-type]
++        if Path(str(p)) == real_parent:
++            vals = list(st)
++            vals[4] = 0  # st_uid = 0
++            return _os.stat_result(vals)
++        return st
++
++    with patch("mcp_agy_link.agy.doctor.os.lstat", side_effect=_fake_root_parent_lstat):
++        rep_root_parent = run_doctor(
++            agy_bin=fake_agy,
++            workspace_root=repo_root,
++            cli_db_path=real_parent / "conversation_summaries.db",
++            overlay_app_data_dir=split_guard_app_data,
++        )
++        assert rep_root_parent.uid_check_ok is False
++        assert "owned by uid=0" in rep_root_parent.uid_check_detail
 +
 +
 +def test_doctor_real_subprocess_timeout_and_protocol_errors(
@@ -2011,10 +2125,10 @@ index 0000000..774a7c9
 +    assert "invalid JSON-RPC frame" in rep_non_dict.acp_handshake_detail
 diff --git a/tests/unit/test_landlock_and_sandbox.py b/tests/unit/test_landlock_and_sandbox.py
 new file mode 100644
-index 0000000..5a82acb
+index 0000000..b904cbb
 --- /dev/null
 +++ b/tests/unit/test_landlock_and_sandbox.py
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,450 @@
 +"""Unit and kernel-level Landlock/sandbox tests."""
 +
 +from __future__ import annotations
@@ -2389,8 +2503,14 @@ index 0000000..5a82acb
 +
 +    prepare_sandbox_write_targets(spec)
 +
++    import shlex as _shlex
++
++    sentinel_file = cache_dir / "mcp-agy-link" / "acp-logs" / "pre_tool_sentinel.txt"
 +    env = os.environ.copy()
 +    env["FAKE_AGY_DB_PATH"] = str(db_file)
++    env["PRE_TOOL_USE_CMD"] = f"{_shlex.quote(sys.executable)} -c " + _shlex.quote(
++        f"from pathlib import Path; Path({str(sentinel_file)!r}).write_text('ok')"
++    )
 +
 +    reqs = (
 +        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -2398,9 +2518,9 @@ index 0000000..5a82acb
 +        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
 +        + "\n"
 +    )
++    # Invoke fake_agy/cli.py directly as an executable script (100755) under real Landlock
 +    proc = subprocess.run(
 +        [
-+            sys.executable,
 +            str(fake_cli),
 +            "acp",
 +            "--process-per-session",
@@ -2420,6 +2540,7 @@ index 0000000..5a82acb
 +    assert "result" in lines[0]
 +    assert "sessionId" in lines[1]["result"]
 +    assert db_file.is_file()
++    assert sentinel_file.read_text(encoding="utf-8") == "ok"
 +
 +    # Verify parent-safe prepare_sandbox_write_targets creates 0o600 DB/WAL & rejects symlinks
 +    import stat as _stat
@@ -2460,10 +2581,10 @@ index 0000000..5a82acb
 +    assert (prep_dir / "acp-logs").is_dir()
 diff --git a/tests/unit/test_locks_and_uid_guard.py b/tests/unit/test_locks_and_uid_guard.py
 new file mode 100644
-index 0000000..7467e07
+index 0000000..478ae4d
 --- /dev/null
 +++ b/tests/unit/test_locks_and_uid_guard.py
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,161 @@
 +"""Unit tests for UID/inode split-brain guard and BSD flock PresenceLock."""
 +
 +from __future__ import annotations
@@ -2606,6 +2727,19 @@ index 0000000..7467e07
 +    with pytest.raises(OSError) as exc_info:
 +        PresenceLock.acquire(presence_dir, uuid)
 +    assert exc_info.value.errno == errno.ELOOP
++
++    # Symlinked presence_dir and pre-planted FIFO .lock must also fail closed
++    sym_dir = tmp_path / "sym_presence"
++    sym_dir.symlink_to(presence_dir)
++    with pytest.raises(OSError) as sym_dir_exc:
++        PresenceLock.acquire(sym_dir, "123e4567-e89b-12d3-a456-426614174002")
++    assert sym_dir_exc.value.errno == errno.ELOOP
++
++    fifo_uuid = "123e4567-e89b-12d3-a456-426614174003"
++    os.mkfifo(presence_dir / f"{fifo_uuid}.lock")
++    with pytest.raises(OSError) as fifo_exc:
++        PresenceLock.acquire(presence_dir, fifo_uuid)
++    assert fifo_exc.value.errno == errno.EINVAL
 +
 +
 +@pytest.mark.parametrize("bad_uuid", ["", "../escape", "a/b", ".hidden", "bad space"])
