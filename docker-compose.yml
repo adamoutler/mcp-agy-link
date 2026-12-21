@@ -14,6 +14,7 @@ services:
     image: mcp-agy-link:latest
     container_name: mcp-agy-link
     restart: unless-stopped
+    stop_grace_period: 35s
     network_mode: host
     init: true
     user: "${AGY_UID:-1000}:${AGY_GID:-1000}"
@@ -45,8 +46,15 @@ services:
       - "${AGY_HOST_HOME:-/home/adamoutler}/gemini-agy-link:${AGY_HOST_HOME:-/home/adamoutler}/gemini-agy-link"
     cap_drop:
       - ALL
-    pids_limit: 256
-    mem_limit: 4g
+    pids_limit: 512
+    mem_limit: 16g
+    mem_reservation: 2g
+    memswap_limit: 18g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     command:
       - "up"
       - "--default-dir"
@@ -75,4 +83,4 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 15s

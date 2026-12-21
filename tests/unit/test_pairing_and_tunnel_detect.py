@@ -511,8 +511,13 @@ def test_dockerfile_and_release_workflow_security_contracts() -> None:
 
     compose_yml = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
     assert "restart: unless-stopped" in compose_yml
+    assert "stop_grace_period: 35s" in compose_yml
     assert "init: true" in compose_yml
     assert "cap_drop:" in compose_yml
+    assert "pids_limit: 512" in compose_yml
+    assert "mem_limit: 16g" in compose_yml
+    assert "memswap_limit: 18g" in compose_yml
+    assert 'max-size: "10m"' in compose_yml
     assert "/.local/bin/agy:" in compose_yml
     assert "/.gemini:" in compose_yml
     assert "https://agylink.hackedyour.info" in compose_yml
