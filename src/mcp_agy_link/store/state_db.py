@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
     client_name TEXT NOT NULL,
     redirect_uris TEXT NOT NULL,
     scopes TEXT NOT NULL,
+    client_secret_digest TEXT,
+    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'client_secret_post',
+    client_id_issued_at INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -56,7 +59,22 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     token_digest TEXT PRIMARY KEY,
     client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
     scopes TEXT NOT NULL,
+    token_type TEXT NOT NULL DEFAULT 'access',
+    resource_aud TEXT,
+    grant_id TEXT,
     expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oauth_auth_codes (
+    code_digest TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    resource_aud TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 
@@ -105,6 +123,7 @@ class StateDB:
             self._conn.execute("PRAGMA secure_delete = ON;")
             self._conn.executescript(_SCHEMA_SQL)
             self._migrate_queued_turns_columns()
+            self._migrate_oauth_columns()
             self._commit_locked()
         except Exception:
             self._conn.close()
@@ -206,6 +225,36 @@ class StateDB:
             )
         if "slash_command" not in cols:
             self._conn.execute("ALTER TABLE queued_turns ADD COLUMN slash_command TEXT")
+
+    def _migrate_oauth_columns(self) -> None:
+        client_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(oauth_clients)").fetchall()
+        }
+        if "client_secret_digest" not in client_cols:
+            self._conn.execute("ALTER TABLE oauth_clients ADD COLUMN client_secret_digest TEXT")
+        if "token_endpoint_auth_method" not in client_cols:
+            self._conn.execute(
+                "ALTER TABLE oauth_clients ADD COLUMN token_endpoint_auth_method "
+                "TEXT NOT NULL DEFAULT 'client_secret_post'"
+            )
+        if "client_id_issued_at" not in client_cols:
+            self._conn.execute(
+                "ALTER TABLE oauth_clients ADD COLUMN client_id_issued_at "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+
+        tok_cols = {
+            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()
+        }
+        if "token_type" not in tok_cols:
+            self._conn.execute(
+                "ALTER TABLE oauth_tokens ADD COLUMN token_type TEXT NOT NULL DEFAULT 'access'"
+            )
+        if "resource_aud" not in tok_cols:
+            self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN resource_aud TEXT")
+        if "grant_id" not in tok_cols:
+            self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN grant_id TEXT")
 
     def _commit_locked(self) -> None:
         self._secure_wal_sidecars(self.db_path)
@@ -415,21 +464,39 @@ class StateDB:
         client_name: str,
         redirect_uris: str,
         scopes: str,
+        client_secret_digest: str | None = None,
+        token_endpoint_auth_method: str = "client_secret_post",  # noqa: S107
+        client_id_issued_at: int = 0,
     ) -> None:
         """Insert or update an OAuth 2.1 client registration."""
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO oauth_clients (
-                    client_id, client_name, redirect_uris, scopes, created_at
+                    client_id, client_name, redirect_uris, scopes,
+                    client_secret_digest, token_endpoint_auth_method,
+                    client_id_issued_at, created_at
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_id) DO UPDATE SET
                     client_name = excluded.client_name,
                     redirect_uris = excluded.redirect_uris,
-                    scopes = excluded.scopes
+                    scopes = excluded.scopes,
+                    client_secret_digest = COALESCE(
+                        excluded.client_secret_digest, oauth_clients.client_secret_digest
+                    ),
+                    token_endpoint_auth_method = excluded.token_endpoint_auth_method
                 """,
-                (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
+                (
+                    client_id,
+                    client_name,
+                    redirect_uris,
+                    scopes,
+                    client_secret_digest,
+                    token_endpoint_auth_method,
+                    client_id_issued_at,
+                    _utc_now_iso(),
+                ),
             )
             self._commit_locked()
 
@@ -444,6 +511,97 @@ class StateDB:
             return None
         return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
 
+    def list_oauth_clients(self) -> list[dict[str, object]]:
+        """List registered OAuth 2.1 clients and active token counts (zero secrets/digests)."""
+        now_iso = _utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.client_id,
+                       c.client_name,
+                       c.scopes,
+                       c.token_endpoint_auth_method,
+                       c.created_at,
+                       (
+                           SELECT COUNT(*) FROM oauth_tokens t
+                            WHERE t.client_id = c.client_id
+                              AND t.token_type = 'access'
+                              AND t.expires_at > ?
+                       ) AS active_access_tokens,
+                       (
+                           SELECT COUNT(*) FROM oauth_tokens t
+                            WHERE t.client_id = c.client_id
+                              AND t.token_type = 'refresh'
+                              AND t.expires_at > ?
+                       ) AS active_refresh_tokens
+                  FROM oauth_clients c
+                 ORDER BY c.created_at DESC
+                """,
+                (now_iso, now_iso),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def store_oauth_auth_code(
+        self,
+        *,
+        code_digest: str,
+        client_id: str,
+        redirect_uri: str,
+        code_challenge: str,
+        scopes: str,
+        resource_aud: str,
+        expires_at: str,
+    ) -> None:
+        """Store an HMAC-SHA256 authorization code digest."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO oauth_auth_codes (
+                    code_digest, client_id, redirect_uri, code_challenge,
+                    scopes, resource_aud, expires_at, consumed, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                """,
+                (
+                    code_digest,
+                    client_id,
+                    redirect_uri,
+                    code_challenge,
+                    scopes,
+                    resource_aud,
+                    expires_at,
+                    _utc_now_iso(),
+                ),
+            )
+            self._commit_locked()
+
+    def consume_oauth_auth_code(
+        self,
+        code_digest: str,
+        *,
+        now_iso: str | None = None,
+    ) -> dict[str, str | None] | None:
+        """Atomically consume an unexpired, unconsumed auth code digest; None otherwise."""
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM oauth_auth_codes WHERE code_digest = ?",
+                (code_digest,),
+            ).fetchone()
+            if row is None or int(row["consumed"]) != 0:
+                return None
+            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+            if exp_dt <= now_dt:
+                return None
+            cur = self._conn.execute(
+                "UPDATE oauth_auth_codes SET consumed = 1 WHERE code_digest = ? AND consumed = 0",
+                (code_digest,),
+            )
+            self._commit_locked()
+            if cur.rowcount != 1:
+                return None
+        return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
+
     def store_oauth_token_digest(
         self,
         *,
@@ -451,17 +609,42 @@ class StateDB:
         client_id: str,
         scopes: str,
         expires_at: str,
+        token_type: str = "access",  # noqa: S107
+        resource_aud: str | None = None,
+        grant_id: str | None = None,
     ) -> None:
         """Store an HMAC-SHA256 OAuth token digest (never plaintext)."""
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO oauth_tokens (
+                    token_digest, client_id, scopes, token_type,
+                    resource_aud, grant_id, expires_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
+                (
+                    token_digest,
+                    client_id,
+                    scopes,
+                    token_type,
+                    resource_aud,
+                    grant_id,
+                    expires_at,
+                    _utc_now_iso(),
+                ),
             )
             self._commit_locked()
+
+    def update_oauth_token_expiry(self, token_digest: str, expires_at: str) -> bool:
+        """Extend sliding TTL on an existing refresh token digest."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE oauth_tokens SET expires_at = ? WHERE token_digest = ?",
+                (expires_at, token_digest),
+            )
+            self._commit_locked()
+            return cur.rowcount > 0
 
     def get_oauth_token_by_digest(self, token_digest: str) -> dict[str, str | None] | None:
         """Look up an OAuth token record by its HMAC-SHA256 digest."""
@@ -474,15 +657,104 @@ class StateDB:
             return None
         return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
 
-    def revoke_oauth_token_digest(self, token_digest: str) -> bool:
-        """Revoke an OAuth token by its digest."""
+    def revoke_oauth_token_digest(
+        self,
+        token_digest: str,
+        *,
+        expected_client_id: str | None = None,
+    ) -> bool:
+        """Revoke an OAuth token digest (and sibling tokens sharing its grant_id)."""
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM oauth_tokens WHERE token_digest = ?",
+            row = self._conn.execute(
+                "SELECT client_id, grant_id FROM oauth_tokens WHERE token_digest = ?",
                 (token_digest,),
-            )
+            ).fetchone()
+            if row is None:
+                return False
+            if expected_client_id is not None and str(row["client_id"]) != expected_client_id:
+                return False
+            grant_id = row["grant_id"]
+            if grant_id:
+                cur = self._conn.execute(
+                    "DELETE FROM oauth_tokens WHERE grant_id = ?",
+                    (str(grant_id),),
+                )
+            else:
+                cur = self._conn.execute(
+                    "DELETE FROM oauth_tokens WHERE token_digest = ?",
+                    (token_digest,),
+                )
             self._commit_locked()
             return cur.rowcount > 0
+
+    def revoke_oauth_client(self, client_id_or_all: str) -> int:
+        """Revoke all tokens and remove client registration(s) for CLI `auth revoke`."""
+        with self._lock:
+            if client_id_or_all == "--all" or client_id_or_all.lower() == "all":
+                self._conn.execute("DELETE FROM oauth_tokens")
+                self._conn.execute("DELETE FROM oauth_auth_codes")
+                cur = self._conn.execute("DELETE FROM oauth_clients")
+                self._commit_locked()
+                return int(cur.rowcount)
+            self._conn.execute("DELETE FROM oauth_tokens WHERE client_id = ?", (client_id_or_all,))
+            self._conn.execute(
+                "DELETE FROM oauth_auth_codes WHERE client_id = ?", (client_id_or_all,)
+            )
+            cur = self._conn.execute(
+                "DELETE FROM oauth_clients WHERE client_id = ?", (client_id_or_all,)
+            )
+            self._commit_locked()
+            return int(cur.rowcount)
+
+    def has_active_pairing_session(self, *, now_iso: str | None = None) -> bool:
+        """Return True iff at least one unconsumed, unexpired pairing session exists."""
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT expires_at FROM pairing_sessions WHERE consumed = 0"
+            ).fetchall()
+        for row in rows:
+            try:
+                if datetime.fromisoformat(str(row["expires_at"])) > now_dt:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def verify_and_consume_any_pairing_code(
+        self,
+        code: str,
+        *,
+        now_iso: str | None = None,
+    ) -> bool:
+        """Constant-time verify *code* against active pairing sessions and consume it."""
+        clean_code = code.strip().upper()
+        digest = hash_token(clean_code or "EMPTY", key=self._hmac_key)
+        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
+        matched_session_id: str | None = None
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT session_id, code_digest, expires_at "
+                "FROM pairing_sessions WHERE consumed = 0"
+            ).fetchall()
+            for row in rows:
+                try:
+                    exp_dt = datetime.fromisoformat(str(row["expires_at"]))
+                except ValueError:
+                    continue
+                if exp_dt <= now_dt:
+                    continue
+                is_match = hmac.compare_digest(str(row["code_digest"]), digest) and bool(clean_code)
+                if is_match and matched_session_id is None:
+                    matched_session_id = str(row["session_id"])
+            if matched_session_id is None:
+                return False
+            cur = self._conn.execute(
+                "UPDATE pairing_sessions SET consumed = 1 WHERE session_id = ? AND consumed = 0",
+                (matched_session_id,),
+            )
+            self._commit_locked()
+            return cur.rowcount == 1
 
     # --- Pairing Sessions CRUD ---
 

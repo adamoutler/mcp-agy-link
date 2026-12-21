@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Disable the send_msg_yolo pathway.",
             )
-            if name in ("runnerd", "stdio"):
+            if name in ("runnerd", "stdio", "up"):
                 sub.add_argument(
                     "--agy-bin",
                     default=None,
@@ -93,6 +93,54 @@ def build_parser() -> argparse.ArgumentParser:
                     default=None,
                     help="Override path for the 0600 Unix domain socket.",
                 )
+            if name == "up":
+                sub.add_argument(
+                    "--public-url",
+                    type=str,
+                    default=None,
+                    help="Canonical external HTTPS URL (e.g. https://agy.example.com).",
+                )
+                sub.add_argument(
+                    "--bind",
+                    type=str,
+                    default="127.0.0.1",
+                    help="Bind address (default 127.0.0.1).",
+                )
+                sub.add_argument(
+                    "--port",
+                    type=int,
+                    default=8787,
+                    help="Bind port (default 8787).",
+                )
+                sub.add_argument(
+                    "--trusted-proxy",
+                    action="append",
+                    default=None,
+                    help="Trusted reverse proxy IP/CIDR (comma-separated or repeatable).",
+                )
+        elif name == "auth":
+            auth_sub = sub.add_subparsers(dest="auth_action", metavar="ACTION")
+            list_p = auth_sub.add_parser("list", help="List registered OAuth 2.1 clients.")
+            list_p.add_argument(
+                "--json",
+                action="store_true",
+                dest="json_output",
+                help="Output client list as JSON.",
+            )
+            rev_p = auth_sub.add_parser("revoke", help="Revoke OAuth 2.1 client and tokens.")
+            rev_p.add_argument(
+                "--all",
+                action="store_true",
+                dest="revoke_all",
+                help="Revoke all registered OAuth 2.1 clients and tokens.",
+            )
+            rev_p.add_argument(
+                "client_id",
+                nargs="?",
+                default=None,
+                type=str,
+                help="Client ID to revoke (or pass --all).",
+            )
     return parser
 
 
@@ -172,5 +220,73 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 0
         return 0
+    if args.command == "up":
+        import uvicorn
+
+        from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.mcp_server.http_app import create_http_app
+
+        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        proxies: list[str] = list(cfg.trusted_proxies)
+        if args.trusted_proxy:
+            for item in args.trusted_proxy:
+                proxies.extend(p.strip() for p in str(item).split(",") if p.strip())
+        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
+        sock = Path(args.socket_path) if args.socket_path else None
+        app = create_http_app(
+            cfg,
+            public_url=args.public_url,
+            bind_host=args.bind,
+            bind_port=int(args.port),
+            trusted_proxies=tuple(proxies),
+            agy_bin=agy_bin,
+            socket_path=sock,
+        )
+        uvicorn.run(
+            app,
+            host=args.bind,
+            port=int(args.port),
+            server_header=False,
+            date_header=False,
+        )
+        return 0
+    if args.command == "auth":
+        from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.store.state_db import StateDB
+
+        if args.auth_action is None:
+            print("Usage: mcp-agy-link auth {list|revoke}", file=sys.stderr)
+            return 2
+        cfg = AppConfig.from_env()
+        with StateDB(cfg.state_db_path) as sdb:
+            if args.auth_action == "list":
+                clients = sdb.list_oauth_clients()
+                if args.json_output:
+                    print(json.dumps(clients, indent=2))
+                elif not clients:
+                    print("No registered OAuth 2.1 clients.")
+                else:
+                    for c in clients:
+                        print(
+                            f"{c['client_id']}  name={c['client_name']!r}  "
+                            f"scopes={c['scopes']!r}  "
+                            f"access={c['active_access_tokens']}  "
+                            f"refresh={c['active_refresh_tokens']}"
+                        )
+                return 0
+            if args.auth_action == "revoke":
+                target = "--all" if args.revoke_all else args.client_id
+                if not target:
+                    print(
+                        "Usage: mcp-agy-link auth revoke {<client_id>|--all}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                removed = sdb.revoke_oauth_client(str(target))
+                if removed == 0 and str(target) not in ("--all", "all"):
+                    print(f"Client not found: {target}", file=sys.stderr)
+                    return 1
+                print(f"Revoked {removed} client registration(s).")
+                return 0
     print(f"{args.command}: not yet implemented", file=sys.stderr)
     return 1

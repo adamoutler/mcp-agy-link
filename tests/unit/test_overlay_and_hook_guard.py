@@ -402,7 +402,7 @@ def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture
     capsys.readouterr()
 
     # Unimplemented stub -> exit 1
-    assert main(["auth"]) == 1
+    assert main(["pair"]) == 1
     capsys.readouterr()
 
     # Doctor subcommand

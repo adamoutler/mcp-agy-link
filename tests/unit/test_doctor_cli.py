@@ -160,7 +160,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main([]) == 2
-    assert main(["up"]) == 1
+    assert main(["pair"]) == 1
     _ = capsys.readouterr()
 
     # 1. Real spawn OSError (non-executable file exists on disk -> PermissionError)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -114,11 +115,50 @@ def test_cli_version_and_subcommand_stubs(
     assert f"mcp-agy-link {__version__}" in captured.out
 
     assert cli.main([]) == 2
-    for sub in ("up", "pair", "auth"):
+    for sub in ("pair",):
         rc = cli.main([sub])
         assert rc == 1
         err = capsys.readouterr().err
         assert f"{sub}: not yet implemented" in err
+
+    # Verify `cli.main(["auth", ...])` and `cli.main(["up", ...])`
+    assert cli.main(["auth"]) == 2
+    capsys.readouterr()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    assert cli.main(["auth", "list"]) == 0
+    assert "No registered" in capsys.readouterr().out
+    assert cli.main(["auth", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert cli.main(["auth", "revoke", "missing-id"]) == 1
+    capsys.readouterr()
+    assert cli.main(["auth", "revoke", "all"]) == 0
+    capsys.readouterr()
+
+    up_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        "uvicorn.run",
+        lambda app, host, port, **_kw: up_calls.append((host, port)),
+    )
+    assert (
+        cli.main(
+            [
+                "up",
+                "--default-dir",
+                str(tmp_path),
+                "--public-url",
+                "https://agy.example.com",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "8787",
+                "--trusted-proxy",
+                "127.0.0.1,192.168.1.115",
+            ]
+        )
+        == 0
+    )
+    assert up_calls == [("127.0.0.1", 8787)]
 
     # Verify `cli.main(["stdio", ...])` wires run_stdio_server cleanly
     stdio_calls: list[Path | None] = []

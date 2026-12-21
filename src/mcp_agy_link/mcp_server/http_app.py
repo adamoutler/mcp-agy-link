@@ -1,0 +1,477 @@
+"""Hardened Starlette Streamable HTTP /mcp ASGI app with OAuth 2.1 and 6-part Gemini preflight."""
+
+from __future__ import annotations
+
+import contextlib
+import ipaddress
+import urllib.parse
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
+from starlette.applications import Starlette
+from starlette.authentication import AuthCredentials
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from mcp_agy_link.config import AppConfig
+from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client
+from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE
+from mcp_agy_link.oauth.endpoints import (
+    AgyOAuthProvider,
+    SlidingWindowRateLimiter,
+    build_oauth_routes,
+    normalize_public_issuer,
+)
+from mcp_agy_link.runner.client import RunnerClient
+from mcp_agy_link.store.state_db import StateDB
+
+if "2026-07-28" not in SUPPORTED_PROTOCOL_VERSIONS:
+    SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
+
+_ALLOWED_EXTERNAL_WEB_ORIGINS: frozenset[str] = frozenset(
+    {
+        "https://gemini.google.com",
+        "https://claude.ai",
+    }
+)
+_CORS_ALLOW_METHODS = "GET, HEAD, POST, DELETE, OPTIONS"
+_CORS_ALLOW_HEADERS = (
+    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
+)
+_CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate, Link"
+
+
+def _parse_trusted_networks(
+    entries: Sequence[str],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for raw in entries:
+        tok = raw.strip()
+        if not tok:
+            continue
+        if "/" in tok:
+            nets.append(ipaddress.ip_network(tok, strict=False))
+        else:
+            addr = ipaddress.ip_address(tok)
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            prefix = 32 if isinstance(addr, ipaddress.IPv4Address) else 128
+            nets.append(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
+    return tuple(nets)
+
+
+def _ip_is_trusted(
+    peer_ip: str,
+    trusted_nets: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    try:
+        addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in trusted_nets)
+
+
+def _host_matches_issuer(host_header: str, issuer: str) -> bool:
+    if not host_header:
+        return False
+    clean_host = host_header.strip().lower()
+    parsed_iss = urllib.parse.urlsplit(issuer)
+    expected_netloc = parsed_iss.netloc.lower()
+    if clean_host == expected_netloc:
+        return True
+    default_port = 443 if parsed_iss.scheme == "https" else 80
+    if parsed_iss.port is None and clean_host == f"{expected_netloc}:{default_port}":
+        return True
+    return bool(
+        parsed_iss.port == default_port and clean_host == (parsed_iss.hostname or "").lower()
+    )
+
+
+def _origin_is_allowed(origin: str, issuer: str) -> bool:
+    clean = origin.strip().rstrip("/").lower()
+    if not clean or clean == "null":
+        return False
+    if clean == issuer.lower():
+        return True
+    if clean in _ALLOWED_EXTERNAL_WEB_ORIGINS:
+        return True
+    parsed_iss = urllib.parse.urlsplit(issuer)
+    if (parsed_iss.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
+        parsed_orig = urllib.parse.urlsplit(clean)
+        if (parsed_orig.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
+            return parsed_orig.scheme in ("http", "https")
+    return False
+
+
+def _build_401_headers(
+    issuer: str, *, error: str = "invalid_token", desc: str | None = None
+) -> dict[str, str]:
+    prm_url = f"{issuer}/.well-known/oauth-protected-resource"
+    description = desc or "The access token is missing or invalid."
+    return {
+        "WWW-Authenticate": (
+            f'Bearer error="{error}", '
+            f'error_description="{description}", '
+            f'resource_metadata="{prm_url}"'
+        ),
+        "Link": f'<{prm_url}>; rel="oauth-protected-resource"',
+        "Cache-Control": "no-store",
+    }
+
+
+class _ProxyHostOriginCORSFirewall:
+    """Outer ASGI firewall enforcing trusted proxy headers, Host, Origin, and CORS."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        issuer: str,
+        trusted_proxies: Sequence[str],
+    ) -> None:
+        self.app = app
+        self.issuer = issuer
+        self.trusted_nets = _parse_trusted_networks(trusted_proxies)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers") or [])
+        hdr_map: dict[bytes, bytes] = {k.lower(): v for k, v in raw_headers}
+        client_tuple = scope.get("client")
+        peer_ip = str(client_tuple[0]) if client_tuple else "127.0.0.1"
+        trusted = _ip_is_trusted(peer_ip, self.trusted_nets)
+
+        has_xfp = b"x-forwarded-proto" in hdr_map
+        has_xfh = b"x-forwarded-host" in hdr_map
+        if not trusted and (has_xfp or has_xfh):
+            resp = JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Untrusted X-Forwarded-* header rejected.",
+                },
+                status_code=400,
+            )
+            await resp(scope, receive, send)
+            return
+
+        effective_scheme = str(scope.get("scheme") or "http")
+        effective_host = hdr_map.get(b"host", b"").decode("latin-1")
+        true_client_ip = peer_ip
+
+        if trusted:
+            if has_xfp:
+                xfp = hdr_map[b"x-forwarded-proto"].decode("latin-1").split(",")[0].strip().lower()
+                if xfp not in ("http", "https"):
+                    resp = JSONResponse(
+                        {
+                            "error": "invalid_request",
+                            "error_description": "Invalid X-Forwarded-Proto.",
+                        },
+                        status_code=400,
+                    )
+                    await resp(scope, receive, send)
+                    return
+                effective_scheme = xfp
+            if has_xfh:
+                effective_host = (
+                    hdr_map[b"x-forwarded-host"].decode("latin-1").split(",")[0].strip()
+                )
+            if b"x-forwarded-for" in hdr_map:
+                hops = [
+                    h.strip()
+                    for h in hdr_map[b"x-forwarded-for"].decode("latin-1").split(",")
+                    if h.strip()
+                ]
+                for hop in reversed(hops):
+                    if not _ip_is_trusted(hop, self.trusted_nets):
+                        true_client_ip = hop
+                        break
+
+        if not _host_matches_issuer(effective_host, self.issuer):
+            resp = JSONResponse(
+                {"error": "invalid_host", "error_description": "Host header mismatch."},
+                status_code=421,
+            )
+            await resp(scope, receive, send)
+            return
+
+        origin_bytes = hdr_map.get(b"origin")
+        origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
+        path = str(scope.get("path") or "/")
+        method = str(scope.get("method") or "GET").upper()
+
+        if origin_bytes is not None:
+            if not _origin_is_allowed(origin_str, self.issuer):
+                resp = JSONResponse(
+                    {"error": "invalid_origin", "error_description": "Origin not permitted."},
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+            if (
+                path == "/oauth/authorize"
+                and method == "POST"
+                and origin_str.rstrip("/").lower() != self.issuer.lower()
+            ):
+                resp = JSONResponse(
+                    {
+                        "error": "invalid_origin",
+                        "error_description": "Cross-origin POST to /oauth/authorize denied.",
+                    },
+                    status_code=403,
+                )
+                await resp(scope, receive, send)
+                return
+
+        if method == "OPTIONS":
+            cors_headers: dict[str, str] = {
+                "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
+                "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
+                "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
+                "Access-Control-Max-Age": "600",
+            }
+            if origin_str:
+                cors_headers["Access-Control-Allow-Origin"] = origin_str
+                cors_headers["Vary"] = "Origin"
+            preflight = Response(status_code=204, headers=cors_headers)
+            await preflight(scope, receive, send)
+            return
+
+        mutated_scope = dict(scope)
+        mutated_scope["scheme"] = effective_scheme
+        state_dict = dict(mutated_scope.get("state") or {})
+        state_dict["true_client_ip"] = true_client_ip
+        mutated_scope["state"] = state_dict
+
+        async def _send_with_cors(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
+                if origin_str:
+                    headers.append((b"access-control-allow-origin", origin_str.encode()))
+                    headers.append((b"vary", b"Origin"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(mutated_scope, receive, _send_with_cors)
+
+
+class _MCPProtectedEndpoint:
+    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + WWW-Authenticate + Link."""
+
+    def __init__(
+        self,
+        provider: AgyOAuthProvider,
+        session_manager_getter: Callable[[], StreamableHTTPSessionManager],
+    ) -> None:
+        self.provider = provider
+        self._get_manager = session_manager_getter
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        req = Request(scope, receive=receive)
+        method = req.method.upper()
+        auth_hdr = req.headers.get("authorization", "")
+        token_str = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+        access_tok = await self.provider.load_access_token(token_str) if token_str else None
+
+        if access_tok is None:
+            headers_401 = _build_401_headers(self.provider.public_issuer)
+            if method == "HEAD":
+                resp: Response = Response(status_code=401, headers=headers_401)
+            else:
+                resp = JSONResponse(
+                    {
+                        "error": "invalid_token",
+                        "error_description": "The access token is missing or invalid.",
+                    },
+                    status_code=401,
+                    headers=headers_401,
+                )
+            await resp(scope, receive, send)
+            return
+
+        if READ_SCOPE not in access_tok.scopes:
+            headers_403 = _build_401_headers(
+                self.provider.public_issuer,
+                error="insufficient_scope",
+                desc="The access token lacks required agy:read scope.",
+            )
+            resp_403 = (
+                Response(status_code=403, headers=headers_403)
+                if method == "HEAD"
+                else JSONResponse(
+                    {
+                        "error": "insufficient_scope",
+                        "error_description": "The access token lacks required agy:read scope.",
+                    },
+                    status_code=403,
+                    headers=headers_403,
+                )
+            )
+            await resp_403(scope, receive, send)
+            return
+
+        if method == "HEAD":
+            head_ok = Response(
+                status_code=200,
+                headers={
+                    "Allow": _CORS_ALLOW_METHODS,
+                    "MCP-Protocol-Version": "2025-11-25",
+                },
+            )
+            await head_ok(scope, receive, send)
+            return
+
+        authed_scope = dict(scope)
+        authed_scope["user"] = AuthenticatedUser(access_tok)
+        authed_scope["auth"] = AuthCredentials(access_tok.scopes)
+        manager = self._get_manager()
+        authed_app = AuthContextMiddleware(manager.handle_request)
+        await authed_app(authed_scope, receive, send)
+
+
+def create_http_app(
+    config: AppConfig,
+    *,
+    public_url: str | None = None,
+    bind_host: str = "127.0.0.1",
+    bind_port: int = 8787,
+    trusted_proxies: Sequence[str] | None = None,
+    runner_client: RunnerClient | None = None,
+    state_db: StateDB | None = None,
+    agy_bin: tuple[str, ...] = ("agy",),
+    app_data_dir: Path | None = None,
+    desktop_data_dir: Path | None = None,
+    projects_dir: Path | None = None,
+    socket_path: Path | None = None,
+    skip_uid_check: bool = False,
+    cimd_resolver: Callable[..., list[Any]] | None = None,
+    cimd_transport: httpx.AsyncBaseTransport | None = None,
+    consent_renderer: Callable[..., str] | None = None,
+) -> ASGIApp:
+    """Construct the hardened Starlette Streamable HTTP + OAuth 2.1 ASGI application."""
+    raw_public = public_url or config.public_url or f"http://{bind_host}:{bind_port}"
+    issuer = normalize_public_issuer(raw_public)
+    effective_proxies = (
+        tuple(trusted_proxies) if trusted_proxies is not None else config.trusted_proxies
+    )
+
+    own_db = state_db is None
+    active_db_box: dict[str, StateDB] = {}
+    if state_db is not None:
+        active_db_box["db"] = state_db
+
+    def _get_active_db() -> StateDB:
+        if "db" not in active_db_box:
+            active_db_box["db"] = StateDB(config.state_db_path)
+        return active_db_box["db"]
+
+    class _LazyStateDBProxy:
+        """Forwards StateDB attribute access lazily so construction does not leak open fds."""
+
+        def __getattr__(self, item: str) -> Any:
+            return getattr(_get_active_db(), item)
+
+    provider = AgyOAuthProvider(
+        config,
+        _LazyStateDBProxy(),  # type: ignore[arg-type]
+        public_issuer=issuer,
+        cimd_resolver=cimd_resolver,
+        cimd_transport=cimd_transport,
+    )
+    rate_limiter = SlidingWindowRateLimiter()
+
+    holder: dict[str, StreamableHTTPSessionManager] = {}
+
+    def _client_ip(request: Request) -> str:
+        st_ip = getattr(request.state, "true_client_ip", None)
+        if isinstance(st_ip, str) and st_ip:
+            return st_ip
+        return request.client.host if request.client else "127.0.0.1"
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        db_inst = _get_active_db()
+        try:
+            if runner_client is not None:
+                mcp_srv = create_mcp_server(
+                    config,
+                    runner_client,
+                    state_db=db_inst,
+                    agy_bin=agy_bin,
+                    app_data_dir=app_data_dir,
+                    desktop_data_dir=desktop_data_dir,
+                    projects_dir=projects_dir,
+                )
+                mgr = StreamableHTTPSessionManager(
+                    app=mcp_srv,
+                    stateless=False,
+                    json_response=False,
+                    security_settings=None,
+                )
+                holder["mgr"] = mgr
+                async with mgr.run():
+                    yield
+            else:
+                async with ensure_runner_client(
+                    config,
+                    socket_path=socket_path,
+                    agy_bin=agy_bin,
+                    app_data_dir=app_data_dir,
+                    skip_uid_check=skip_uid_check,
+                ) as (managed_rc, _managed_db):
+                    mcp_srv = create_mcp_server(
+                        config,
+                        managed_rc,
+                        state_db=db_inst,
+                        agy_bin=agy_bin,
+                        app_data_dir=app_data_dir,
+                        desktop_data_dir=desktop_data_dir,
+                        projects_dir=projects_dir,
+                    )
+                    mgr = StreamableHTTPSessionManager(
+                        app=mcp_srv,
+                        stateless=False,
+                        json_response=False,
+                        security_settings=None,
+                    )
+                    holder["mgr"] = mgr
+                    async with mgr.run():
+                        yield
+        finally:
+            if own_db and "db" in active_db_box:
+                active_db_box.pop("db").close()
+
+    mcp_endpoint = _MCPProtectedEndpoint(provider, lambda: holder["mgr"])
+    oauth_routes = build_oauth_routes(
+        provider,
+        rate_limiter,
+        client_ip_getter=_client_ip,
+        consent_renderer=consent_renderer,
+    )
+    mcp_methods = ["GET", "HEAD", "POST", "DELETE"]
+    routes = [
+        *oauth_routes,
+        Route("/", endpoint=mcp_endpoint, methods=mcp_methods),
+        Route("/mcp", endpoint=mcp_endpoint, methods=mcp_methods),
+        Route("/sse", endpoint=mcp_endpoint, methods=mcp_methods),
+    ]
+    starlette_app = Starlette(routes=routes, lifespan=lifespan)
+    return _ProxyHostOriginCORSFirewall(
+        starlette_app,
+        issuer=issuer,
+        trusted_proxies=effective_proxies,
+    )
