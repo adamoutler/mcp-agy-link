@@ -28,3 +28,4 @@ cb56db77b652fd3b32afb27d103f359e83eb0e7fbfe975c17e4b2f4b299a86da  docs/qa/AGYLIN
 a1f1af28e35a88db0795cce2bdd3eafe06b6b729da410acaa1c8d1f0f4f9d205  docs/qa/AGYLINK-11/screenshots/consent-desktop-1280-dark.png
 2f770c1ff2e4301046c2a6b7b7ab5352fbaa6dd0ccd22bd367f95c06f2a5257c  docs/qa/AGYLINK-11/screenshots/icon-preview-sheet.png
 d0b89f48dc12c1dbf6219b6735656285a7dc2a170190fa5ac9fa01e4a68fbbd7  docs/qa/AGYLINK-11/screenshots/kanban-project-icon.png
+be60e0f72e1f2443746b4e40b57116c783ea92a5439b3c87f3ad79834586bf6f  docs/qa/AGYLINK-11/reality-checker-report.md
