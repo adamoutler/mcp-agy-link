@@ -1,0 +1,2276 @@
+commit 0db13d632d92d706ccd7e7be671b1391c7290cc1
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Mon Dec 21 08:56:01 2026 -0500
+
+    feat(mcp): implement 7-tool MCP server, per-launch yolo_gate, and stdio transport (AGYLINK-8)
+
+diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
+index 0ff5fbf..930db34 100644
+--- a/src/mcp_agy_link/cli.py
++++ b/src/mcp_agy_link/cli.py
+@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
+                 default=False,
+                 help="Disable the send_msg_yolo pathway.",
+             )
+-            if name == "runnerd":
++            if name in ("runnerd", "stdio"):
+                 sub.add_argument(
+                     "--agy-bin",
+                     default=None,
+@@ -158,5 +158,19 @@ def main(argv: Sequence[str] | None = None) -> int:
+         except KeyboardInterrupt:
+             return 0
+         return 0
++    if args.command == "stdio":
++        import asyncio
++
++        from mcp_agy_link.config import AppConfig
++        from mcp_agy_link.mcp_server.server import run_stdio_server
++
++        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
++        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
++        sock = Path(args.socket_path) if args.socket_path else None
++        try:
++            asyncio.run(run_stdio_server(cfg, socket_path=sock, agy_bin=agy_bin))
++        except KeyboardInterrupt:
++            return 0
++        return 0
+     print(f"{args.command}: not yet implemented", file=sys.stderr)
+     return 1
+diff --git a/src/mcp_agy_link/mcp_server/GEMINI.md b/src/mcp_agy_link/mcp_server/GEMINI.md
+index 8119cf2..049a9e4 100644
+--- a/src/mcp_agy_link/mcp_server/GEMINI.md
++++ b/src/mcp_agy_link/mcp_server/GEMINI.md
+@@ -1,15 +1,25 @@
+ # GEMINI.md - `mcp_agy_link.mcp_server`
+ 
+ ## What This Module Is
+-MCP server presentation layer for formatting TTS-friendly, security-fenced tool responses.
++7-tool Model Context Protocol (`mcp>=1.28.1,<2.0.0`) server, per-launch YOLO authorization & uncached `elicitation/create` gate, TTS-friendly Spotlight formatter, and `mcp-agy-link stdio` transport runner.
++
++- `formatting.py`: `format_tts_reply(lead_summary, ref, untrusted_body=None)` producing `<= 2` sentences (`<= 280` chars) plain TTS lead, canonical `"<Title>" (UUID: <uuid>)` reference, and 3-stage redacted + 128-bit CSPRNG nonce-fenced body.
++- `yolo_gate.py`: `enforce_yolo_launch_gate`, `is_yolo_visible`, `resolve_client_auth_context`, `bind_client_auth_context`, and `validate_slash_command` enforcing `--no-yolo` (`config.allow_yolo`), `"agy:read"` + `"agy:yolo"` scopes, and uncached per-call `session.elicit_form(...)` confirmation whenever the connected MCP client declares form elicitation support.
++- `server.py`: `create_mcp_server` exposing `send_msg`, `send_msg_yolo`, `get_conversation`, `cancel_turn`, `list_conversations`, `search_brain`, and `get_quota_status` with strict JSON Schemas (`additionalProperties: False`), exact `ToolAnnotations`, pre-elicitation target/project mismatch validation, `O_NOFOLLOW` bounded tail hydration, and `ensure_runner_client` / `run_stdio_server`.
+ 
+ ## What It Depends On
+-- `mcp_agy_link.models.ConversationRef`
+-- `mcp_agy_link.security.redactor.redact`
+-- `mcp_agy_link.security.spotlight.wrap_untrusted`
++- `mcp` (`mcp.server.lowlevel.Server`, `mcp.server.stdio.stdio_server`, `mcp.types`)
++- `mcp_agy_link.agy.{brain,catalog,quota}`
++- `mcp_agy_link.runner.{client,daemon,spool}`
++- `mcp_agy_link.security.{redactor,spotlight}`
++- `mcp_agy_link.store.state_db.StateDB`
+ 
+ ## What Depends On It
+-- MCP tool handlers returning responses to remote/local clients.
++- `mcp_agy_link.cli` (`stdio` and `up` subcommands)
++- Remote Streamable HTTP `/mcp` app (`AGYLINK-9`)
+ 
+-## Behavioral Contracts
+-- `format_tts_reply(lead_summary, ref, untrusted_body=None)` normalizes em/en-dashes to ` - `, strips Markdown table pipes and code fences, caps the lead to `<= 2` sentences and `<= 280` chars, always includes `ref.format_canonical()`, and redacts + nonce-fences `untrusted_body` when provided.
++## Behavioral & Security Contracts
++- `send_msg_yolo` is omitted from `tools/list` and hard-blocked in `tools/call` whenever `--no-yolo` is active or `"agy:yolo"` is absent from `ClientAuthContext.scopes`.
++- Target workspace and conversation resolution (`ProjectConversationMismatchError` / `CatalogError`) executes **before** `elicitation/create` and pins the resolved `UUID` prior to `runnerd.dispatch_turn` (eliminating confused-deputy UI prompts and TOCTOU drift).
++- YOLO approval is **never cached** across turns, conversations, or sessions; every `send_msg_yolo` call triggers a fresh `elicitation/create` when `supports_elicitation=True` and requires strict `action == "accept"` + `approved is True`.
++- Every tool return path (successes, acks, and errors) passes through `format_tts_reply`.
+diff --git a/src/mcp_agy_link/mcp_server/__init__.py b/src/mcp_agy_link/mcp_server/__init__.py
+index 259aebe..415b6c3 100644
+--- a/src/mcp_agy_link/mcp_server/__init__.py
++++ b/src/mcp_agy_link/mcp_server/__init__.py
+@@ -1,5 +1,31 @@
+-"""MCP server presentation and formatting helpers."""
++"""MCP server presentation, 7-tool server factory, and per-launch YOLO gate."""
+ 
+ from mcp_agy_link.mcp_server.formatting import format_tts_reply
++from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client, run_stdio_server
++from mcp_agy_link.mcp_server.yolo_gate import (
++    READ_SCOPE,
++    YOLO_SCOPE,
++    YoloGateDeniedError,
++    bind_client_auth_context,
++    default_stdio_auth_context,
++    enforce_yolo_launch_gate,
++    is_yolo_visible,
++    resolve_client_auth_context,
++    validate_slash_command,
++)
+ 
+-__all__ = ["format_tts_reply"]
++__all__ = [
++    "READ_SCOPE",
++    "YOLO_SCOPE",
++    "YoloGateDeniedError",
++    "bind_client_auth_context",
++    "create_mcp_server",
++    "default_stdio_auth_context",
++    "enforce_yolo_launch_gate",
++    "ensure_runner_client",
++    "format_tts_reply",
++    "is_yolo_visible",
++    "resolve_client_auth_context",
++    "run_stdio_server",
++    "validate_slash_command",
++]
+diff --git a/src/mcp_agy_link/mcp_server/server.py b/src/mcp_agy_link/mcp_server/server.py
+new file mode 100644
+index 0000000..c4649d7
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/server.py
+@@ -0,0 +1,1032 @@
++"""7-tool MCP server (send_msg, send_msg_yolo, read/cancel/quota tools) and stdio runner."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import os
++import re
++import sqlite3
++import stat
++import time
++from collections.abc import AsyncIterator, Sequence
++from contextlib import asynccontextmanager
++from pathlib import Path
++from typing import Any, cast
++
++import mcp.types as types
++from mcp.server.lowlevel.server import NotificationOptions, Server
++from mcp.server.session import ServerSession
++from mcp.server.stdio import stdio_server
++
++from mcp_agy_link import __version__
++from mcp_agy_link.agy.brain import search_brain
++from mcp_agy_link.agy.catalog import (
++    CatalogError,
++    ExistingConversationTarget,
++    discover_projects,
++    list_conversations,
++    open_readonly_summary_db,
++    resolve_conversation,
++    resolve_workspace,
++)
++from mcp_agy_link.agy.quota import get_quota_status
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.formatting import format_tts_reply
++from mcp_agy_link.mcp_server.yolo_gate import (
++    READ_SCOPE,
++    YoloGateDeniedError,
++    enforce_yolo_launch_gate,
++    is_yolo_visible,
++    resolve_client_auth_context,
++    validate_slash_command,
++)
++from mcp_agy_link.models import ClientAuthContext, ConversationRef, JobStatus, provisional_slug
++from mcp_agy_link.runner.client import RunnerClient, RunnerClientError
++from mcp_agy_link.runner.daemon import RunnerDaemon
++from mcp_agy_link.runner.spool import read_spool_events
++from mcp_agy_link.store.state_db import StateDB
++
++_SYSTEM_REF = ConversationRef(
++    uuid="00000000-0000-0000-0000-000000000000",
++    title="Antigravity System",
++)
++_SAFE_CONV_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
++_MAX_TAIL_BYTES = 262_144  # 256 KiB tail window
++_MAX_RENDER_CHARS = 16_384
++_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
++_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
++_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
++
++SEND_MSG_TOOL = types.Tool(
++    name="send_msg",
++    description=(
++        "Send a message to Antigravity in hands-free Low Permissions (read-only plan) mode. "
++        "Omit conversation_id to start a NEW chat; provide conversation_id to continue an "
++        "existing chat. Omit project to use the default workspace folder."
++    ),
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "message": {
++                "type": "string",
++                "minLength": 1,
++                "description": "Prompt to send in read-only plan mode.",
++            },
++            "conversation_id": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": (
++                    "Omit or null to start a NEW conversation; pass UUID, prefix, title, "
++                    "or 'latest' to continue an existing conversation."
++                ),
++            },
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Omit or null for default workspace; pass project name otherwise.",
++            },
++            "wait_seconds": {
++                "type": "integer",
++                "minimum": 0,
++                "maximum": 15,
++                "default": 8,
++                "description": "Seconds to wait inline for turn completion (0..15).",
++            },
++            "when_quota_ready": {
++                "type": "boolean",
++                "default": False,
++                "description": "Queue turn until model quota is available.",
++            },
++        },
++        "required": ["message"],
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Send Message (Low Permissions / Plan)",
++        readOnlyHint=True,
++        destructiveHint=False,
++        idempotentHint=False,
++        openWorldHint=False,
++    ),
++)
++
++SEND_MSG_YOLO_TOOL = types.Tool(
++    name="send_msg_yolo",
++    description=(
++        "Send a message to Antigravity in YOLO Mode (unsandboxed always-proceed execution with "
++        "full file, shell, git, subagent, MCP, and /browser access). Requires human re-approval "
++        "on every launch. Omit conversation_id to start a NEW chat; provide conversation_id to "
++        "continue an existing chat."
++    ),
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "message": {
++                "type": "string",
++                "minLength": 1,
++                "description": "Prompt to execute in unsandboxed always-proceed YOLO mode.",
++            },
++            "conversation_id": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": (
++                    "Omit or null to start a NEW YOLO conversation; pass UUID, prefix, title, "
++                    "or 'latest' to continue an existing conversation."
++                ),
++            },
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Omit or null for default workspace; pass project name otherwise.",
++            },
++            "enable_browser": {
++                "type": "boolean",
++                "default": False,
++                "description": "Enable /browser automation for this turn.",
++            },
++            "slash_command": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Optional leading Antigravity slash command (e.g. '/plan').",
++            },
++            "wait_seconds": {
++                "type": "integer",
++                "minimum": 0,
++                "maximum": 15,
++                "default": 8,
++                "description": "Seconds to wait inline for turn completion (0..15).",
++            },
++            "when_quota_ready": {
++                "type": "boolean",
++                "default": False,
++                "description": "Queue turn until model quota is available.",
++            },
++        },
++        "required": ["message"],
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Send Message (YOLO Mode - Re-Approved Every Launch)",
++        readOnlyHint=False,
++        destructiveHint=True,
++        idempotentHint=False,
++        openWorldHint=True,
++    ),
++)
++
++GET_CONVERSATION_TOOL = types.Tool(
++    name="get_conversation",
++    description="Read recent turns and live progress of an existing Antigravity conversation.",
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "conversation_id": {
++                "type": ["string", "null"],
++                "default": "latest",
++                "description": "UUID, prefix, title/tokens, or 'latest' (default).",
++            },
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Optional project filter.",
++            },
++            "wait_seconds": {
++                "type": "integer",
++                "minimum": 0,
++                "maximum": 15,
++                "default": 8,
++                "description": "Seconds to wait if an active turn is currently running (0..15).",
++            },
++            "max_turns": {
++                "type": "integer",
++                "minimum": 1,
++                "maximum": 20,
++                "default": 3,
++                "description": "Maximum recent turns to hydrate.",
++            },
++        },
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Get Conversation",
++        readOnlyHint=True,
++        destructiveHint=False,
++        idempotentHint=True,
++        openWorldHint=False,
++    ),
++)
++
++CANCEL_TURN_TOOL = types.Tool(
++    name="cancel_turn",
++    description="Gracefully cancel an active or queued runnerd turn via session/cancel + SIGTERM.",
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "conversation_id": {
++                "type": ["string", "null"],
++                "default": "latest",
++                "description": "UUID, prefix, title/tokens, or 'latest' (default).",
++            },
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Optional project filter.",
++            },
++        },
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Cancel Active or Queued Turn",
++        readOnlyHint=False,
++        destructiveHint=False,
++        idempotentHint=True,
++        openWorldHint=False,
++    ),
++)
++
++LIST_CONVERSATIONS_TOOL = types.Tool(
++    name="list_conversations",
++    description="List discovered Antigravity projects and recent conversations.",
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Optional project name filter.",
++            },
++            "limit": {
++                "type": "integer",
++                "minimum": 1,
++                "maximum": 50,
++                "default": 10,
++                "description": "Maximum conversations to list.",
++            },
++        },
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="List Projects and Conversations",
++        readOnlyHint=True,
++        destructiveHint=False,
++        idempotentHint=True,
++        openWorldHint=False,
++    ),
++)
++
++SEARCH_BRAIN_TOOL = types.Tool(
++    name="search_brain",
++    description="Full-text search across Antigravity conversation summaries and brain artifacts.",
++    inputSchema={
++        "type": "object",
++        "properties": {
++            "query": {
++                "type": "string",
++                "minLength": 1,
++                "description": "Search query across conversations and brain Markdown/transcripts.",
++            },
++            "project": {
++                "type": ["string", "null"],
++                "default": None,
++                "description": "Optional project name filter.",
++            },
++            "limit": {
++                "type": "integer",
++                "minimum": 1,
++                "maximum": 25,
++                "default": 5,
++                "description": "Maximum hits to return.",
++            },
++        },
++        "required": ["query"],
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Search Antigravity Brain",
++        readOnlyHint=True,
++        destructiveHint=False,
++        idempotentHint=True,
++        openWorldHint=False,
++    ),
++)
++
++GET_QUOTA_STATUS_TOOL = types.Tool(
++    name="get_quota_status",
++    description="Retrieve zero-token Antigravity model quota buckets and active runner status.",
++    inputSchema={
++        "type": "object",
++        "properties": {},
++        "additionalProperties": False,
++    },
++    annotations=types.ToolAnnotations(
++        title="Get Antigravity Quota & Runner Status",
++        readOnlyHint=True,
++        destructiveHint=False,
++        idempotentHint=True,
++        openWorldHint=False,
++    ),
++)
++
++
++def _tool_result(
++    lead: str,
++    ref: ConversationRef,
++    body: str | None = None,
++    *,
++    is_error: bool = False,
++) -> types.CallToolResult:
++    text = format_tts_reply(lead_summary=lead, ref=ref, untrusted_body=body)
++    return types.CallToolResult(
++        content=[types.TextContent(type="text", text=text)],
++        isError=is_error,
++    )
++
++
++def _read_regular_tail_bounded(path: Path, max_bytes: int = _MAX_TAIL_BYTES) -> str | None:
++    """Open *path* with O_NOFOLLOW|O_NONBLOCK, verify S_ISREG, and read up to *max_bytes* tail."""
++    if path.is_symlink():
++        return None
++    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
++    try:
++        fd = os.open(path, flags)
++    except OSError:
++        return None
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            return None
++        partial_first = False
++        if st.st_size > max_bytes:
++            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
++            partial_first = True
++        chunks: list[bytes] = []
++        remaining = max_bytes
++        while remaining > 0:
++            chunk = os.read(fd, min(remaining, 65536))
++            if not chunk:
++                break
++            chunks.append(chunk)
++            remaining -= len(chunk)
++        decoded = b"".join(chunks).decode("utf-8", errors="replace")
++        if partial_first and "\n" in decoded:
++            decoded = decoded.split("\n", 1)[1]
++        return decoded
++    except OSError:
++        return None
++    finally:
++        os.close(fd)
++
++
++def _hydrate_conversation_turns(
++    conv_uuid: str,
++    *,
++    max_turns: int,
++    app_data_dirs: Sequence[Path],
++    fallback_preview: str,
++    spooled_output: str,
++) -> str:
++    """Hydrate up to *max_turns* recent turns from transcript.jsonl, <uuid>.db, or spool."""
++    if not _SAFE_CONV_UUID_RE.fullmatch(conv_uuid):
++        return fallback_preview[:_MAX_RENDER_CHARS]
++
++    turns: list[str] = []
++    # Source A: brain/<uuid>/.system_generated/logs/transcript.jsonl + brain/<uuid>/*.md
++    for base in app_data_dirs:
++        brain_root = base / "brain"
++        if brain_root.is_symlink() or not brain_root.is_dir():
++            continue
++        conv_dir = brain_root / conv_uuid
++        if conv_dir.is_symlink() or not conv_dir.is_dir():
++            continue
++        try:
++            conv_dir.resolve().relative_to(brain_root.resolve())
++        except ValueError:
++            continue
++
++        sys_dir = conv_dir / ".system_generated"
++        logs_dir = sys_dir / "logs"
++        if not sys_dir.is_symlink() and not logs_dir.is_symlink() and logs_dir.is_dir():
++            raw_jsonl = _read_regular_tail_bounded(logs_dir / "transcript.jsonl")
++            if raw_jsonl:
++                for line in raw_jsonl.splitlines():
++                    stripped = line.strip()
++                    if not stripped:
++                        continue
++                    try:
++                        obj = json.loads(stripped)
++                    except json.JSONDecodeError:
++                        continue
++                    if not isinstance(obj, dict):
++                        continue
++                    role = str(obj.get("role") or obj.get("type") or "turn")
++                    content = obj.get("text") or obj.get("content") or obj.get("message") or ""
++                    if isinstance(content, str) and content.strip():
++                        turns.append(f"[{role}] {content.strip()}")
++        if turns:
++            break
++
++        md_snippets: list[str] = []
++        for md_path in sorted(conv_dir.glob("*.md"))[:3]:
++            md_text = _read_regular_tail_bounded(md_path, max_bytes=32_768)
++            if md_text and md_text.strip():
++                md_snippets.append(f"[{md_path.name}] {md_text.strip()[:2000]}")
++        if md_snippets:
++            turns.extend(md_snippets)
++            break
++
++    # Source B: conversations/<uuid>.db (read-only SQLite steps table)
++    if not turns:
++        for base in app_data_dirs:
++            conv_dir_db = base / "conversations"
++            if conv_dir_db.is_symlink() or not conv_dir_db.is_dir():
++                continue
++            db_file = conv_dir_db / f"{conv_uuid}.db"
++            try:
++                conn = open_readonly_summary_db(db_file)
++            except (OSError, sqlite3.Error):
++                continue
++            try:
++                with contextlib.suppress(sqlite3.Error):
++                    rows = conn.execute(
++                        "SELECT payload FROM steps ORDER BY idx DESC LIMIT ?",
++                        (max_turns,),
++                    ).fetchall()
++                    for row in reversed(rows):
++                        val = row[0]
++                        if isinstance(val, str) and val.strip():
++                            turns.append(val.strip())
++            finally:
++                conn.close()
++            if turns:
++                break
++
++    if spooled_output.strip():
++        turns.append(f"[live_spool] {spooled_output.strip()}")
++
++    if not turns and fallback_preview.strip():
++        turns.append(fallback_preview.strip())
++
++    selected = turns[-max_turns:] if turns else ["No recorded turns yet."]
++    return "\n\n".join(selected)[:_MAX_RENDER_CHARS]
++
++
++def _render_dispatch_result(
++    payload: dict[str, Any],
++    *,
++    fallback_title: str,
++) -> types.CallToolResult:
++    if not payload.get("ok", False):
++        err = str(payload.get("error") or payload.get("error_message") or "Runner dispatch failed.")
++        return _tool_result(
++            f"Antigravity turn failed to start. {err}",
++            _SYSTEM_REF,
++            err,
++            is_error=True,
++        )
++
++    status = str(payload.get("status") or JobStatus.RUNNING.value)
++    conv_uuid = str(payload.get("conversation_uuid") or _SYSTEM_REF.uuid)
++    title = str(payload.get("title") or fallback_title)
++    ref = ConversationRef(uuid=conv_uuid, title=title)
++    body = str(payload.get("response_text") or "")
++    err_msg = payload.get("error_message")
++
++    if status == JobStatus.COMPLETED.value:
++        lead = body.strip()[:280] if body.strip() else f"Completed Antigravity turn in {title}."
++        return _tool_result(lead, ref, body or "Turn completed with no text output.")
++    if status == JobStatus.QUEUED.value:
++        return _tool_result(
++            "Queued Antigravity turn waiting for model quota. "
++            "Use get_conversation or cancel_turn to inspect or abort it.",
++            ref,
++            f"status={status} job_id={payload.get('job_id')}",
++        )
++    if status == JobStatus.RUNNING.value:
++        return _tool_result(
++            "Antigravity turn is actively running in the background. "
++            "Call get_conversation to check progress or cancel_turn to stop it.",
++            ref,
++            body or f"status={status} job_id={payload.get('job_id')}",
++        )
++    if status == JobStatus.CANCELLED.value:
++        return _tool_result(
++            "Antigravity turn was cancelled cleanly.",
++            ref,
++            body or "Turn cancelled.",
++        )
++    fail_detail = str(err_msg or "Turn failed.")
++    return _tool_result(
++        f"Antigravity turn failed during execution. {fail_detail}",
++        ref,
++        f"{fail_detail}\n{body}".strip(),
++        is_error=True,
++    )
++
++
++def create_mcp_server(
++    config: AppConfig,
++    runner_client: RunnerClient,
++    *,
++    state_db: StateDB | None = None,
++    agy_bin: Sequence[str] = ("agy",),
++    app_data_dir: Path | None = None,
++    desktop_data_dir: Path | None = None,
++    projects_dir: Path | None = None,
++    default_auth_ctx: ClientAuthContext | None = None,
++) -> Server[object, object]:
++    """Create the 7-tool MCP lowlevel Server instance."""
++    server: Server[object, object] = Server("mcp-agy-link", version=__version__)
++    cli_home = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
++    desk_home = desktop_data_dir or (Path.home() / ".gemini" / "antigravity")
++    cli_db_path = cli_home / "conversation_summaries.db"
++    desktop_db_path = desk_home / "conversation_summaries.db"
++
++    def _current_session_and_req_id() -> tuple[ServerSession | None, types.RequestId | None]:
++        try:
++            ctx = server.request_context
++            return ctx.session, ctx.request_id
++        except LookupError:
++            return None, None
++
++    @contextlib.contextmanager
++    def _borrow_state_db() -> Any:
++        if state_db is not None:
++            yield state_db
++            return
++        temp_db = StateDB(config.state_db_path)
++        try:
++            yield temp_db
++        finally:
++            temp_db.close()
++
++    @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
++    async def handle_list_tools() -> list[types.Tool]:
++        auth_ctx = resolve_client_auth_context(config, server=server, fallback=default_auth_ctx)
++        if READ_SCOPE not in auth_ctx.scopes:
++            return []
++        tools: list[types.Tool] = [SEND_MSG_TOOL]
++        if is_yolo_visible(config, auth_ctx):
++            tools.append(SEND_MSG_YOLO_TOOL)
++        tools.extend(
++            [
++                GET_CONVERSATION_TOOL,
++                CANCEL_TURN_TOOL,
++                LIST_CONVERSATIONS_TOOL,
++                SEARCH_BRAIN_TOOL,
++                GET_QUOTA_STATUS_TOOL,
++            ]
++        )
++        return tools
++
++    @server.call_tool(validate_input=True)  # type: ignore[untyped-decorator]
++    async def handle_call_tool(
++        name: str,
++        arguments: dict[str, Any] | None,
++    ) -> types.CallToolResult:
++        args = arguments or {}
++        auth_ctx = resolve_client_auth_context(config, server=server, fallback=default_auth_ctx)
++        if READ_SCOPE not in auth_ctx.scopes:
++            return _tool_result(
++                "Access denied because client lacks the required agy:read scope.",
++                _SYSTEM_REF,
++                "Missing required scope: agy:read",
++                is_error=True,
++            )
++
++        try:
++            if name == "send_msg":
++                msg = str(args.get("message") or "")
++                if not msg.strip():
++                    return _tool_result(
++                        "Message cannot be empty.",
++                        _SYSTEM_REF,
++                        "Provide a non-empty message string.",
++                        is_error=True,
++                    )
++                project = str(args["project"]) if args.get("project") else None
++                conv_arg = str(args["conversation_id"]) if args.get("conversation_id") else None
++                wait_s = max(0, min(15, int(args.get("wait_seconds", config.wait_seconds))))
++                when_ready = bool(args.get("when_quota_ready", False))
++                with _borrow_state_db() as sdb:
++                    target = resolve_conversation(
++                        conv_arg,
++                        config,
++                        project=project,
++                        default_to_new=True,
++                        cli_db_path=cli_db_path,
++                        desktop_db_path=desktop_db_path,
++                        state_db=sdb,
++                        projects_dir=projects_dir,
++                    )
++                pinned_conv = (
++                    target.ref.uuid if isinstance(target, ExistingConversationTarget) else None
++                )
++                payload = await runner_client.dispatch_turn(
++                    message=msg,
++                    pathway="low",
++                    project=project,
++                    conversation_id=pinned_conv,
++                    wait_seconds=wait_s,
++                    when_quota_ready=when_ready,
++                )
++                return _render_dispatch_result(payload, fallback_title=provisional_slug(msg))
++
++            if name == "send_msg_yolo":
++                # 1. Fail-closed config & scope check BEFORE target resolution or elicitation
++                if not config.allow_yolo or not is_yolo_visible(config, auth_ctx):
++                    raise YoloGateDeniedError(
++                        "send_msg_yolo is disabled (--no-yolo) or client lacks 'agy:yolo' scope."
++                    )
++                msg = str(args.get("message") or "")
++                if not msg.strip():
++                    return _tool_result(
++                        "Message cannot be empty.",
++                        _SYSTEM_REF,
++                        "Provide a non-empty message string.",
++                        is_error=True,
++                    )
++                clean_slash = validate_slash_command(
++                    str(args["slash_command"]) if args.get("slash_command") is not None else None
++                )
++                enable_browser = bool(args.get("enable_browser", False))
++                project = str(args["project"]) if args.get("project") else None
++                conv_arg = str(args["conversation_id"]) if args.get("conversation_id") else None
++                wait_s = max(0, min(15, int(args.get("wait_seconds", config.wait_seconds))))
++                when_ready = bool(args.get("when_quota_ready", False))
++
++                # 2. Resolve workspace & conversation BEFORE elicitation (prevents spoofing/TOCTOU)
++                with _borrow_state_db() as sdb:
++                    target = resolve_conversation(
++                        conv_arg,
++                        config,
++                        project=project,
++                        default_to_new=True,
++                        cli_db_path=cli_db_path,
++                        desktop_db_path=desktop_db_path,
++                        state_db=sdb,
++                        projects_dir=projects_dir,
++                    )
++                if isinstance(target, ExistingConversationTarget):
++                    pinned_conv = target.ref.uuid
++                    ws_label = str(target.workspace_root)
++                    chat_label = target.ref.format_canonical()
++                else:
++                    pinned_conv = None
++                    ws_label = str(target.workspace_root)
++                    chat_label = "New Chat"
++
++                # 3. Uncached per-launch elicitation/create gate
++                session, req_id = _current_session_and_req_id()
++                await enforce_yolo_launch_gate(
++                    config=config,
++                    auth_ctx=auth_ctx,
++                    session=session,
++                    related_request_id=req_id,
++                    target_workspace_label=ws_label,
++                    target_chat_label=chat_label,
++                    message=msg,
++                    enable_browser=enable_browser,
++                    slash_command=clean_slash,
++                )
++
++                # 4. Dispatch pinned target to runnerd
++                payload = await runner_client.dispatch_turn(
++                    message=msg,
++                    pathway="yolo",
++                    project=project,
++                    conversation_id=pinned_conv,
++                    wait_seconds=wait_s,
++                    when_quota_ready=when_ready,
++                    enable_browser=enable_browser,
++                    slash_command=clean_slash,
++                )
++                return _render_dispatch_result(payload, fallback_title=provisional_slug(msg))
++
++            if name == "get_conversation":
++                conv_arg = (
++                    str(args["conversation_id"])
++                    if args.get("conversation_id") is not None
++                    else "latest"
++                )
++                project = str(args["project"]) if args.get("project") else None
++                wait_s = max(0, min(15, int(args.get("wait_seconds", config.wait_seconds))))
++                max_turns = max(1, min(20, int(args.get("max_turns", 3))))
++
++                with _borrow_state_db() as sdb:
++                    target = cast(
++                        ExistingConversationTarget,
++                        resolve_conversation(
++                            conv_arg,
++                            config,
++                            project=project,
++                            default_to_new=False,
++                            cli_db_path=cli_db_path,
++                            desktop_db_path=desktop_db_path,
++                            state_db=sdb,
++                            projects_dir=projects_dir,
++                        ),
++                    )
++                    active_job = sdb.find_active_or_queued_job_for_conversation(target.ref.uuid)
++
++                job_status = active_job.status.value if active_job is not None else "IDLE"
++                spooled_text = ""
++                if active_job is not None:
++                    deadline = time.monotonic() + wait_s
++                    while job_status == JobStatus.RUNNING.value and time.monotonic() < deadline:
++                        try:
++                            polled = await runner_client.get_job(active_job.job_id)
++                            job_status = str(polled.get("status") or job_status)
++                            spooled_text = str(polled.get("response_text") or spooled_text)
++                        except RunnerClientError:
++                            break
++                        if job_status != JobStatus.RUNNING.value:
++                            break
++                        await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
++                    if not spooled_text:
++                        with contextlib.suppress(RunnerClientError):
++                            polled = await runner_client.get_job(active_job.job_id)
++                            job_status = str(polled.get("status") or job_status)
++                            spooled_text = str(polled.get("response_text") or "")
++                    if not spooled_text:
++                        evs = read_spool_events(config.state_dir, active_job.job_id)
++                        spooled_text = "".join(
++                            str(e.get("text", "")) for e in evs if e.get("type") == "chunk"
++                        )
++
++                # Look up summary preview from read-only catalog
++                convs = list_conversations(
++                    config,
++                    project=None,
++                    limit=500,
++                    cli_db_path=cli_db_path,
++                    desktop_db_path=desktop_db_path,
++                    projects_dir=projects_dir,
++                )
++                preview = next(
++                    (c.preview for c in convs if c.conversation_id == target.ref.uuid),
++                    "",
++                )
++                hydrated = _hydrate_conversation_turns(
++                    target.ref.uuid,
++                    max_turns=max_turns,
++                    app_data_dirs=(cli_home, desk_home),
++                    fallback_preview=preview,
++                    spooled_output=spooled_text,
++                )
++                if job_status == JobStatus.RUNNING.value:
++                    lead = (
++                        f"Conversation {target.ref.title} is currently running. "
++                        "Showing the latest live output."
++                    )
++                elif job_status == JobStatus.QUEUED.value:
++                    lead = f"Conversation {target.ref.title} has a turn queued waiting for quota."
++                else:
++                    lead = f"Retrieved the latest {max_turns} turns for {target.ref.title}."
++                return _tool_result(lead, target.ref, hydrated)
++
++            if name == "cancel_turn":
++                conv_arg = (
++                    str(args["conversation_id"])
++                    if args.get("conversation_id") is not None
++                    else "latest"
++                )
++                project = str(args["project"]) if args.get("project") else None
++                with _borrow_state_db() as sdb:
++                    target = cast(
++                        ExistingConversationTarget,
++                        resolve_conversation(
++                            conv_arg,
++                            config,
++                            project=project,
++                            default_to_new=False,
++                            cli_db_path=cli_db_path,
++                            desktop_db_path=desktop_db_path,
++                            state_db=sdb,
++                            projects_dir=projects_dir,
++                        ),
++                    )
++                resp = await runner_client.cancel_turn(
++                    conversation_id=target.ref.uuid,
++                    project=project,
++                )
++                if not resp.get("ok", False):
++                    err = str(resp.get("error") or "Cancel failed.")
++                    return _tool_result(f"Cancel failed. {err}", target.ref, err, is_error=True)
++                st = str(resp.get("status") or "NO_ACTIVE_TURN")
++                if st == "NO_ACTIVE_TURN":
++                    return _tool_result(
++                        f"No active turn is running for {target.ref.title}.",
++                        target.ref,
++                        "status=NO_ACTIVE_TURN",
++                    )
++                return _tool_result(
++                    f"Turn status for {target.ref.title} is now {st}.",
++                    target.ref,
++                    f"status={st} job_id={resp.get('job_id', '')}",
++                )
++
++            if name == "list_conversations":
++                project = str(args["project"]) if args.get("project") else None
++                limit = max(1, min(50, int(args.get("limit", 10))))
++                if project is not None:
++                    resolve_workspace(project, config, projects_dir=projects_dir)
++                target_proj_dir = (
++                    projects_dir
++                    if projects_dir is not None
++                    else Path.home() / ".gemini" / "config" / "projects"
++                )
++                projects = discover_projects(target_proj_dir, default_dir=config.default_dir)
++                with _borrow_state_db() as sdb:
++                    convs = list_conversations(
++                        config,
++                        project=project,
++                        limit=limit,
++                        cli_db_path=cli_db_path,
++                        desktop_db_path=desktop_db_path,
++                        state_db=sdb,
++                        projects_dir=projects_dir,
++                    )
++                proj_lines = [f"- {p.name}: {p.path}" for p in projects]
++                conv_lines = [
++                    f"- {c.to_ref().format_canonical()} [{c.status}] {c.preview[:120]}"
++                    for c in convs
++                ]
++                body = (
++                    "Projects:\n"
++                    + ("\n".join(proj_lines) or "(none)")
++                    + "\n\nConversations:\n"
++                    + ("\n".join(conv_lines) or "(none)")
++                )
++                top_ref = convs[0].to_ref() if convs else _SYSTEM_REF
++                lead = (
++                    f"Found {len(convs)} conversations across {len(projects)} discovered projects."
++                )
++                return _tool_result(lead, top_ref, body)
++
++            if name == "search_brain":
++                query = str(args.get("query") or "")
++                project = str(args["project"]) if args.get("project") else None
++                limit = max(1, min(25, int(args.get("limit", 5))))
++                if project is not None:
++                    resolve_workspace(project, config, projects_dir=projects_dir)
++                hits = search_brain(
++                    query,
++                    project=project,
++                    limit=limit,
++                    config=config,
++                    cli_db_path=cli_db_path,
++                    desktop_db_path=desktop_db_path,
++                    cli_brain_dir=cli_home / "brain",
++                    desktop_brain_dir=desk_home / "brain",
++                    projects_dir=projects_dir,
++                )
++                top_ref = hits[0].ref if hits else _SYSTEM_REF
++                hit_lines = [h.format_canonical() for h in hits]
++                lead = f"Found {len(hits)} brain matches for your search query."
++                return _tool_result(lead, top_ref, "\n\n".join(hit_lines) or "No matches found.")
++
++            if name == "get_quota_status":
++                with _borrow_state_db() as sdb:
++                    quota = await get_quota_status(sdb, agy_bin=tuple(agy_bin))
++                lines = [f"Mode: {quota.raw_mode} (cached={quota.cached})"]
++                bucket_summaries: list[str] = []
++                for grp in quota.groups:
++                    lines.append(f"Group {grp.name}:")
++                    for bkt in grp.buckets:
++                        lines.append(
++                            f"  - {bkt.name} ({bkt.window}): {bkt.remaining_percent:.1f}% "
++                            f"remaining (reset={bkt.reset_time or 'n/a'})"
++                        )
++                        bucket_summaries.append(f"{bkt.name} {bkt.remaining_percent:.1f}%")
++                lines.append(
++                    f"Active turns: {len(quota.telemetry.active_job_ids)}, "
++                    f"Queued turns: {quota.telemetry.queued_count}"
++                )
++                top_ref = (
++                    quota.telemetry.active_turns[0] if quota.telemetry.active_turns else _SYSTEM_REF
++                )
++                summary_str = ", ".join(bucket_summaries[:3]) or f"mode {quota.raw_mode}"
++                lead = (
++                    f"Antigravity quota status is {summary_str}. "
++                    f"{len(quota.telemetry.active_job_ids)} active and "
++                    f"{quota.telemetry.queued_count} queued turns."
++                )
++                return _tool_result(lead, top_ref, "\n".join(lines))
++
++            return _tool_result(
++                f"Unknown tool {name}.",
++                _SYSTEM_REF,
++                f"Tool {name!r} is not registered.",
++                is_error=True,
++            )
++        except YoloGateDeniedError as exc:
++            return _tool_result(
++                f"YOLO launch denied. {exc}",
++                _SYSTEM_REF,
++                str(exc),
++                is_error=True,
++            )
++        except CatalogError as exc:
++            return _tool_result(
++                f"Could not resolve target workspace or conversation. {exc}",
++                _SYSTEM_REF,
++                str(exc),
++                is_error=True,
++            )
++        except RunnerClientError as exc:
++            return _tool_result(
++                f"Local Antigravity runner daemon is unavailable. {exc}",
++                _SYSTEM_REF,
++                str(exc),
++                is_error=True,
++            )
++        except ValueError as exc:
++            return _tool_result(
++                f"Invalid request parameter. {exc}",
++                _SYSTEM_REF,
++                str(exc),
++                is_error=True,
++            )
++
++    return server
++
++
++@asynccontextmanager
++async def ensure_runner_client(
++    config: AppConfig,
++    *,
++    socket_path: Path | None = None,
++    agy_bin: tuple[str, ...] = ("agy",),
++    app_data_dir: Path | None = None,
++    skip_uid_check: bool = False,
++) -> AsyncIterator[tuple[RunnerClient, StateDB]]:
++    """Connect to an active runnerd.sock or start an embedded in-process RunnerDaemon."""
++    sock = socket_path or (config.state_dir / "runnerd.sock")
++    client = RunnerClient(sock)
++    if await client.ping():
++        ext_db = StateDB(config.state_db_path)
++        try:
++            yield client, ext_db
++        finally:
++            ext_db.close()
++        return
++
++    daemon = RunnerDaemon(
++        config,
++        socket_path=sock,
++        agy_bin=agy_bin,
++        app_data_dir=app_data_dir,
++        skip_uid_check=skip_uid_check,
++    )
++    try:
++        await daemon.start()
++    except RuntimeError:
++        if await client.ping():
++            daemon.state_db.close()
++            ext_db = StateDB(config.state_db_path)
++            try:
++                yield client, ext_db
++            finally:
++                ext_db.close()
++            return
++        daemon.state_db.close()
++        raise
++
++    try:
++        yield client, daemon.state_db
++    finally:
++        await daemon.stop()
++
++
++async def run_stdio_server(
++    config: AppConfig,
++    *,
++    socket_path: Path | None = None,
++    agy_bin: tuple[str, ...] = ("agy",),
++    app_data_dir: Path | None = None,
++    skip_uid_check: bool = False,
++    stream_factory: Any = None,
++) -> None:
++    """Run the 7-tool MCP server over stdio transport with automatic runnerd lifecycle."""
++    open_streams = stdio_server if stream_factory is None else stream_factory
++    async with ensure_runner_client(
++        config,
++        socket_path=socket_path,
++        agy_bin=agy_bin,
++        app_data_dir=app_data_dir,
++        skip_uid_check=skip_uid_check,
++    ) as (runner_client, sdb):
++        mcp_server = create_mcp_server(
++            config,
++            runner_client,
++            state_db=sdb,
++            agy_bin=agy_bin,
++            app_data_dir=app_data_dir,
++        )
++        init_options = mcp_server.create_initialization_options(
++            notification_options=NotificationOptions(tools_changed=False),
++        )
++        async with open_streams() as (read_stream, write_stream):
++            await mcp_server.run(read_stream, write_stream, init_options)
+diff --git a/src/mcp_agy_link/mcp_server/yolo_gate.py b/src/mcp_agy_link/mcp_server/yolo_gate.py
+new file mode 100644
+index 0000000..f10282a
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/yolo_gate.py
+@@ -0,0 +1,200 @@
++"""Per-launch authorization and uncached MCP elicitation gate for send_msg_yolo."""
++
++from __future__ import annotations
++
++import asyncio
++import contextvars
++import re
++from collections.abc import Iterator, Mapping
++from contextlib import contextmanager
++
++import mcp.types as types
++from mcp.server.auth.middleware.auth_context import get_access_token
++from mcp.server.lowlevel.server import Server
++from mcp.server.session import ServerSession
++from mcp.shared.exceptions import McpError
++
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.models import ClientAuthContext
++from mcp_agy_link.security.redactor import redact
++
++READ_SCOPE = "agy:read"
++YOLO_SCOPE = "agy:yolo"
++
++_STDIO_FULL_SCOPES: frozenset[str] = frozenset({READ_SCOPE, YOLO_SCOPE})
++_STDIO_READ_ONLY_SCOPES: frozenset[str] = frozenset({READ_SCOPE})
++_SAFE_SLASH_COMMAND_RE = re.compile(r"^/?[A-Za-z0-9][A-Za-z0-9:_-]{0,63}$")
++
++_AUTH_CTX_VAR: contextvars.ContextVar[ClientAuthContext | None] = contextvars.ContextVar(
++    "mcp_agy_client_auth_ctx",
++    default=None,
++)
++
++YOLO_CONFIRM_SCHEMA: types.ElicitRequestedSchema = {
++    "type": "object",
++    "properties": {
++        "approved": {
++            "type": "boolean",
++            "title": "Approve unsandboxed YOLO execution for this turn",
++            "description": (
++                "Confirm running Antigravity with --dangerously-skip-permissions "
++                "(full file, shell, git, subagent, and MCP access) for this single launch."
++            ),
++            "default": False,
++        }
++    },
++    "required": ["approved"],
++}
++
++
++class YoloGateDeniedError(PermissionError):
++    """Raised when send_msg_yolo is disabled, out of scope, or declined via elicitation."""
++
++
++def default_stdio_auth_context(config: AppConfig) -> ClientAuthContext:
++    """Build the default local stdio ClientAuthContext respecting --no-yolo."""
++    scopes = _STDIO_FULL_SCOPES if config.allow_yolo else _STDIO_READ_ONLY_SCOPES
++    return ClientAuthContext(client_id="stdio-local", scopes=scopes, supports_elicitation=False)
++
++
++@contextmanager
++def bind_client_auth_context(ctx: ClientAuthContext) -> Iterator[None]:
++    """Bind an explicit ClientAuthContext for the current async task or request."""
++    token = _AUTH_CTX_VAR.set(ctx)
++    try:
++        yield
++    finally:
++        _AUTH_CTX_VAR.reset(token)
++
++
++def session_supports_form_elicitation(session: ServerSession | None) -> bool:
++    """Return True if the connected MCP client declared form elicitation support."""
++    if session is None or session.client_params is None:
++        return False
++    elic = session.client_params.capabilities.elicitation
++    if elic is None:
++        return False
++    return elic.form is not None or (elic.form is None and elic.url is None)
++
++
++def resolve_client_auth_context(
++    config: AppConfig,
++    *,
++    server: Server[object, object] | None = None,
++    fallback: ClientAuthContext | None = None,
++) -> ClientAuthContext:
++    """Resolve active ClientAuthContext from override ContextVar, OAuth AccessToken, or stdio."""
++    session: ServerSession | None = None
++    if server is not None:
++        try:
++            session = server.request_context.session
++        except LookupError:
++            session = None
++    supports_elic = session_supports_form_elicitation(session)
++
++    explicit = _AUTH_CTX_VAR.get()
++    if explicit is not None:
++        return ClientAuthContext(
++            client_id=explicit.client_id,
++            scopes=explicit.scopes,
++            supports_elicitation=explicit.supports_elicitation or supports_elic,
++        )
++
++    oauth_token = get_access_token()
++    if oauth_token is not None:
++        return ClientAuthContext(
++            client_id=oauth_token.client_id,
++            scopes=frozenset(oauth_token.scopes),
++            supports_elicitation=supports_elic,
++        )
++
++    base = fallback if fallback is not None else default_stdio_auth_context(config)
++    return ClientAuthContext(
++        client_id=base.client_id,
++        scopes=base.scopes,
++        supports_elicitation=base.supports_elicitation or supports_elic,
++    )
++
++
++def validate_slash_command(slash_command: str | None) -> str | None:
++    """Validate optional slash_command token against newline or argument injection."""
++    if slash_command is None:
++        return None
++    cleaned = slash_command.strip()
++    if not cleaned:
++        return None
++    if not _SAFE_SLASH_COMMAND_RE.fullmatch(cleaned):
++        raise YoloGateDeniedError(f"Invalid slash_command token: {redact(cleaned[:40])!r}")
++    return f"/{cleaned.lstrip('/')}"
++
++
++def is_yolo_visible(config: AppConfig, auth_ctx: ClientAuthContext) -> bool:
++    """Return True iff YOLO is enabled in AppConfig AND authorized in client scopes."""
++    return bool(
++        config.allow_yolo and (READ_SCOPE in auth_ctx.scopes) and (YOLO_SCOPE in auth_ctx.scopes)
++    )
++
++
++async def enforce_yolo_launch_gate(
++    *,
++    config: AppConfig,
++    auth_ctx: ClientAuthContext,
++    session: ServerSession | None,
++    related_request_id: types.RequestId | None,
++    target_workspace_label: str,
++    target_chat_label: str,
++    message: str,
++    enable_browser: bool = False,
++    slash_command: str | None = None,
++    elicitation_timeout_seconds: float = 120.0,
++) -> None:
++    """Enforce config, scope, and uncached per-call elicitation/create before YOLO dispatch.
++
++    Never caches approval across turns or conversations. Raises YoloGateDeniedError on refusal.
++    """
++    if not config.allow_yolo:
++        raise YoloGateDeniedError("send_msg_yolo is disabled on this server (--no-yolo).")
++    if READ_SCOPE not in auth_ctx.scopes or YOLO_SCOPE not in auth_ctx.scopes:
++        raise YoloGateDeniedError(
++            f"Client {auth_ctx.client_id!r} lacks required '{YOLO_SCOPE}' scope."
++        )
++
++    should_elicit = session is not None and (
++        session_supports_form_elicitation(session) or auth_ctx.supports_elicitation
++    )
++    if not should_elicit or session is None:
++        return
++
++    preview = redact(" ".join(message.split())[:160])
++    extras: list[str] = []
++    if enable_browser:
++        extras.append("enable_browser=True")
++    if slash_command:
++        extras.append(f"slash_command={redact(slash_command[:40])!r}")
++    extra_line = f"\nOptions: {', '.join(extras)}" if extras else ""
++    prompt = (
++        f"Approve YOLO launch in {redact(target_workspace_label)} "
++        f"({redact(target_chat_label)})?{extra_line}\n"
++        f"Message preview: {preview}"
++    )
++    try:
++        result = await asyncio.wait_for(
++            session.elicit_form(
++                message=prompt,
++                requestedSchema=YOLO_CONFIRM_SCHEMA,
++                related_request_id=related_request_id,
++            ),
++            timeout=elicitation_timeout_seconds,
++        )
++    except (TimeoutError, McpError, OSError) as exc:
++        raise YoloGateDeniedError(f"YOLO elicitation confirmation failed: {exc}") from exc
++
++    confirmed = (
++        result.action == "accept"
++        and isinstance(result.content, Mapping)
++        and (result.content.get("approved") is True or result.content.get("confirm_yolo") is True)
++    )
++    if not confirmed:
++        raise YoloGateDeniedError(
++            f"YOLO launch was not approved by user (action={result.action!r})."
++        )
+diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
+index af4c1e9..dfc7e92 100644
+--- a/tests/unit/test_config_and_models.py
++++ b/tests/unit/test_config_and_models.py
+@@ -114,12 +114,47 @@ def test_cli_version_and_subcommand_stubs(
+     assert f"mcp-agy-link {__version__}" in captured.out
+ 
+     assert cli.main([]) == 2
+-    for sub in ("stdio", "up", "pair", "auth"):
++    for sub in ("up", "pair", "auth"):
+         rc = cli.main([sub])
+         assert rc == 1
+         err = capsys.readouterr().err
+         assert f"{sub}: not yet implemented" in err
+ 
++    # Verify `cli.main(["stdio", ...])` wires run_stdio_server cleanly
++    stdio_calls: list[Path | None] = []
++
++    async def _fake_run_stdio(
++        cfg: AppConfig, *, socket_path: Path | None = None, agy_bin: tuple[str, ...] = ("agy",)
++    ) -> None:
++        del cfg, agy_bin
++        stdio_calls.append(socket_path)
++
++    monkeypatch.setattr("mcp_agy_link.mcp_server.server.run_stdio_server", _fake_run_stdio)
++    assert (
++        cli.main(
++            [
++                "stdio",
++                "--default-dir",
++                str(tmp_path),
++                "--socket-path",
++                str(tmp_path / "stdio.sock"),
++                "--agy-bin",
++                "/bin/true",
++            ]
++        )
++        == 0
++    )
++    assert stdio_calls == [tmp_path / "stdio.sock"]
++
++    async def _fake_stdio_kb(
++        cfg: AppConfig, *, socket_path: Path | None = None, agy_bin: tuple[str, ...] = ("agy",)
++    ) -> None:
++        del cfg, socket_path, agy_bin
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr("mcp_agy_link.mcp_server.server.run_stdio_server", _fake_stdio_kb)
++    assert cli.main(["stdio", "--default-dir", str(tmp_path)]) == 0
++
+     # Verify `cli.main(["runnerd", ...])` wires RunnerDaemon.serve_forever cleanly
+     from mcp_agy_link.runner.daemon import RunnerDaemon
+ 
+diff --git a/tests/unit/test_mcp_tools_and_yolo_gate.py b/tests/unit/test_mcp_tools_and_yolo_gate.py
+new file mode 100644
+index 0000000..6029e59
+--- /dev/null
++++ b/tests/unit/test_mcp_tools_and_yolo_gate.py
+@@ -0,0 +1,846 @@
++"""Unit and in-memory MCP protocol tests for the 7-tool catalog, yolo_gate, and stdio runner."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import re
++import sys
++import tempfile
++from pathlib import Path
++from typing import Any
++
++import mcp.types as types
++import pytest
++from mcp.client.session import ClientSession
++from mcp.client.stdio import StdioServerParameters, stdio_client
++from mcp.server.auth.middleware.auth_context import auth_context_var
++from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
++from mcp.server.auth.provider import AccessToken
++from mcp.shared.context import RequestContext
++from mcp.shared.exceptions import McpError
++from mcp.shared.memory import create_connected_server_and_client_session
++
++from mcp_agy_link.agy.quota import clear_quota_cache
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.server import (
++    _hydrate_conversation_turns,
++    _read_regular_tail_bounded,
++    _render_dispatch_result,
++    create_mcp_server,
++    ensure_runner_client,
++)
++from mcp_agy_link.mcp_server.yolo_gate import (
++    READ_SCOPE,
++    YOLO_SCOPE,
++    YoloGateDeniedError,
++    bind_client_auth_context,
++    default_stdio_auth_context,
++    enforce_yolo_launch_gate,
++    is_yolo_visible,
++    resolve_client_auth_context,
++    session_supports_form_elicitation,
++    validate_slash_command,
++)
++from mcp_agy_link.models import ClientAuthContext, JobRecord, JobStatus
++from mcp_agy_link.runner.client import RunnerClient
++from mcp_agy_link.runner.daemon import RunnerDaemon
++
++_FAKE_AGY = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
++_CANONICAL_REF_RE = re.compile(r'"[^"]+" \(UUID: [0-9a-fA-F-]{8,}\)')
++
++
++def _extract_text(result: types.CallToolResult) -> str:
++    parts = [b.text for b in result.content if isinstance(b, types.TextContent)]
++    return "\n".join(parts)
++
++
++def _setup_env(
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    *,
++    allow_yolo: bool = True,
++) -> tuple[AppConfig, Path, Path, Path]:
++    home = tmp_path / "home"
++    app_data = home / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True, exist_ok=True)
++    projects_dir = home / ".gemini" / "config" / "projects"
++    projects_dir.mkdir(parents=True, exist_ok=True)
++    kanban_ws = tmp_path / "kanban"
++    kanban_ws.mkdir(exist_ok=True)
++    (projects_dir / "11111111-1111-4111-8111-111111111111.json").write_text(
++        json.dumps(
++            {
++                "name": "kanban",
++                "projectResources": {"resources": [{"folderUri": kanban_ws.as_uri()}]},
++            }
++        ),
++        encoding="utf-8",
++    )
++    default_ws = tmp_path / "MeatloafBot"
++    default_ws.mkdir(exist_ok=True)
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("HOME", str(home))
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
++    cfg = AppConfig(
++        default_dir=default_ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=allow_yolo,
++        wait_seconds=8,
++    )
++    return cfg, app_data, projects_dir, kanban_ws
++
++
++@pytest.mark.asyncio
++async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitation(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    clear_quota_cache()
++    cfg, app_data, projects_dir, kanban_ws = _setup_env(tmp_path, monkeypatch)
++    with tempfile.TemporaryDirectory(prefix="agymcp-") as sdir:
++        sock = Path(sdir) / "r.sock"
++        daemon = RunnerDaemon(
++            cfg,
++            socket_path=sock,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=app_data / "conversation_summaries.db",
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            presence_dir=app_data / "presence",
++            skip_uid_check=True,
++        )
++        await daemon.start()
++        try:
++            rc = RunnerClient(sock)
++            server = create_mcp_server(
++                cfg,
++                rc,
++                state_db=daemon.state_db,
++                agy_bin=(sys.executable, str(_FAKE_AGY)),
++                app_data_dir=app_data,
++                desktop_data_dir=tmp_path / "desk_none",
++                projects_dir=projects_dir,
++            )
++
++            elicit_prompts: list[str] = []
++            elicit_decisions: list[types.ElicitResult] = [
++                types.ElicitResult(action="accept", content={"approved": True}),
++                types.ElicitResult(action="decline", content=None),
++                types.ElicitResult(action="accept", content={"approved": True}),
++            ]
++
++            async def _elicit_cb(
++                context: RequestContext[ClientSession, Any],
++                params: types.ElicitRequestParams,
++            ) -> types.ElicitResult | types.ErrorData:
++                del context
++                elicit_prompts.append(params.message)
++                return elicit_decisions.pop(0)
++
++            async with create_connected_server_and_client_session(
++                server,
++                elicitation_callback=_elicit_cb,
++            ) as client:
++                # 1. Verify all 7 tools and exact ToolAnnotations out of the box
++                tools_res = await client.list_tools()
++                names = [t.name for t in tools_res.tools]
++                assert names == [
++                    "send_msg",
++                    "send_msg_yolo",
++                    "get_conversation",
++                    "cancel_turn",
++                    "list_conversations",
++                    "search_brain",
++                    "get_quota_status",
++                ]
++                by_name = {t.name: t for t in tools_res.tools}
++                assert by_name["send_msg"].annotations is not None
++                assert by_name["send_msg"].annotations.readOnlyHint is True
++                assert by_name["send_msg"].annotations.destructiveHint is False
++                assert by_name["send_msg_yolo"].annotations is not None
++                assert by_name["send_msg_yolo"].annotations.readOnlyHint is False
++                assert by_name["send_msg_yolo"].annotations.destructiveHint is True
++                assert by_name["send_msg_yolo"].annotations.openWorldHint is True
++                assert by_name["cancel_turn"].annotations is not None
++                assert by_name["cancel_turn"].annotations.idempotentHint is True
++                assert by_name["cancel_turn"].annotations.destructiveHint is False
++
++                # 2. send_msg starts a NEW low-perm chat in default_dir returning <uuid>
++                monkeypatch.setenv("FAKE_AGY_SESSION_TITLE", "Meatloaf Proposal Plan")
++                low_call = await client.call_tool("send_msg", {"message": "Create a plan"})
++                assert low_call.isError is False
++                low_text = _extract_text(low_call)
++                assert _CANONICAL_REF_RE.search(low_text)
++                assert "<untrusted_workspace_data" in low_text
++                assert "mode=plan" in low_text
++                uuid_match = re.search(r"\(UUID: ([0-9a-f-]{36})\)", low_text)
++                assert uuid_match is not None
++                conv_uuid = uuid_match.group(1)
++
++                # 3. send_msg_yolo continues THAT EXACT chat with fresh elicitation #1 (accepted)
++                yolo_ok = await client.call_tool(
++                    "send_msg_yolo",
++                    {
++                        "conversation_id": conv_uuid,
++                        "message": "Execute plan",
++                        "enable_browser": True,
++                    },
++                )
++                assert yolo_ok.isError is False
++                yolo_text = _extract_text(yolo_ok)
++                assert conv_uuid in yolo_text
++                assert "skip_perms=True" in yolo_text
++                assert "/browser Execute plan" in yolo_text
++                assert len(elicit_prompts) == 1
++                assert "Meatloaf Proposal Plan" in elicit_prompts[0]
++
++                # 4. Second consecutive send_msg_yolo triggers FRESH elicitation #2 (never cached!)
++                #    and declines cleanly without spawning agy acp
++                yolo_declined = await client.call_tool(
++                    "send_msg_yolo",
++                    {"conversation_id": conv_uuid, "message": "Do not run"},
++                )
++                assert yolo_declined.isError is True
++                assert len(elicit_prompts) == 2
++                assert "not approved" in _extract_text(yolo_declined)
++
++                # 5. Cross-project UUID mismatch is rejected BEFORE elicitation/create fires!
++                mismatch = await client.call_tool(
++                    "send_msg_yolo",
++                    {
++                        "project": "kanban",
++                        "conversation_id": conv_uuid,
++                        "message": "cross project attempt",
++                    },
++                )
++                assert mismatch.isError is True
++                assert len(elicit_prompts) == 2  # Elicitation did NOT fire on mismatch!
++
++                # 6. Boundary: send_msg_yolo with conversation_id=None and project="kanban"
++                #    starts a brand-new YOLO chat directly in kanban (elicitation #3 accepted)
++                monkeypatch.setenv("FAKE_AGY_SESSION_TITLE", "Kanban Prototype")
++                yolo_new = await client.call_tool(
++                    "send_msg_yolo",
++                    {
++                        "project": "kanban",
++                        "message": "Quick prototype",
++                        "slash_command": "/plan",
++                    },
++                )
++                assert yolo_new.isError is False
++                assert len(elicit_prompts) == 3
++                assert str(kanban_ws) in elicit_prompts[2]
++                assert "New Chat" in elicit_prompts[2]
++                new_text = _extract_text(yolo_new)
++                assert "/plan Quick prototype" in new_text
++
++                # 7. Read tools: get_conversation, list_conversations, search_brain,
++                #    get_quota_status, and cancel_turn
++                got_conv = await client.call_tool(
++                    "get_conversation",
++                    {"conversation_id": conv_uuid, "max_turns": 3},
++                )
++                assert got_conv.isError is False
++                assert conv_uuid in _extract_text(got_conv)
++
++                listed = await client.call_tool("list_conversations", {"limit": 10})
++                assert listed.isError is False
++                assert "kanban" in _extract_text(listed)
++
++                searched = await client.call_tool("search_brain", {"query": "Meatloaf"})
++                assert searched.isError is False
++                assert _CANONICAL_REF_RE.search(_extract_text(searched))
++
++                quota = await client.call_tool("get_quota_status", {})
++                assert quota.isError is False
++                assert "Pro" in _extract_text(quota)
++
++                cancelled = await client.call_tool("cancel_turn", {"conversation_id": conv_uuid})
++                assert cancelled.isError is False
++                assert "NO_ACTIVE_TURN" in _extract_text(cancelled)
++
++            # 8. Non-elicitation client (no elicitation_callback) succeeds via destructiveHint=True
++            async with create_connected_server_and_client_session(server) as non_elic_client:
++                no_elic_yolo = await non_elic_client.call_tool(
++                    "send_msg_yolo",
++                    {"message": "Hands-off client with destructiveHint UI"},
++                )
++                assert no_elic_yolo.isError is False
++                assert "skip_perms=True" in _extract_text(no_elic_yolo)
++        finally:
++            await daemon.stop()
++
++
++@pytest.mark.asyncio
++async def test_no_yolo_scope_restrictions_truthiness_traps_and_redaction(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    # 1. --no-yolo omits send_msg_yolo from tools/list AND blocks tools/call
++    cfg_ny, app_data, projects_dir, _ = _setup_env(tmp_path, monkeypatch, allow_yolo=False)
++    with tempfile.TemporaryDirectory(prefix="agyny-") as sdir:
++        sock = Path(sdir) / "ny.sock"
++        daemon = RunnerDaemon(
++            cfg_ny,
++            socket_path=sock,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=app_data / "conversation_summaries.db",
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            presence_dir=app_data / "presence",
++            skip_uid_check=True,
++        )
++        await daemon.start()
++        try:
++            rc = RunnerClient(sock)
++            ny_server = create_mcp_server(
++                cfg_ny,
++                rc,
++                state_db=daemon.state_db,
++                app_data_dir=app_data,
++                projects_dir=projects_dir,
++            )
++            async with create_connected_server_and_client_session(ny_server) as client:
++                t_list = await client.list_tools()
++                assert "send_msg_yolo" not in [t.name for t in t_list.tools]
++                assert len(t_list.tools) == 6
++                direct_yolo = await client.call_tool("send_msg_yolo", {"message": "blocked"})
++                assert direct_yolo.isError is True
++                assert "no-yolo" in _extract_text(direct_yolo).lower()
++        finally:
++            await daemon.stop()
++
++    # 2. OAuth token carrying only agy:read hides and blocks send_msg_yolo; missing agy:read
++    #    hides all tools and denies calls; secret in error argument is redacted
++    cfg_ok, app_data2, projects_dir2, _ = _setup_env(tmp_path / "s2", monkeypatch, allow_yolo=True)
++    secret = "gh" + "p_" + "Z" * 36
++    with tempfile.TemporaryDirectory(prefix="agysc-") as sdir2:
++        sock2 = Path(sdir2) / "sc.sock"
++        daemon2 = RunnerDaemon(
++            cfg_ok,
++            socket_path=sock2,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=app_data2 / "conversation_summaries.db",
++            app_data_dir=app_data2,
++            home_dir=tmp_path / "s2" / "home",
++            presence_dir=app_data2 / "presence",
++            skip_uid_check=True,
++        )
++        await daemon2.start()
++        try:
++            rc2 = RunnerClient(sock2)
++            read_only_ctx = ClientAuthContext(
++                client_id="oauth-reader",
++                scopes=frozenset({READ_SCOPE}),
++            )
++            ro_server = create_mcp_server(
++                cfg_ok,
++                rc2,
++                state_db=daemon2.state_db,
++                app_data_dir=app_data2,
++                projects_dir=projects_dir2,
++                default_auth_ctx=read_only_ctx,
++            )
++            async with create_connected_server_and_client_session(ro_server) as ro_client:
++                ro_tools = await ro_client.list_tools()
++                assert "send_msg_yolo" not in [t.name for t in ro_tools.tools]
++                denied = await ro_client.call_tool("send_msg_yolo", {"message": "try yolo"})
++                assert denied.isError is True
++                assert "agy:yolo" in _extract_text(denied)
++
++                # Error reflection redaction check
++                bad_proj = await ro_client.call_tool(
++                    "send_msg",
++                    {"project": f"proj-{secret}", "message": "hi"},
++                )
++                assert bad_proj.isError is True
++                assert secret not in _extract_text(bad_proj)
++                assert "[REDACTED]" in _extract_text(bad_proj)
++
++            # Missing agy:read scope completely
++            zero_server = create_mcp_server(
++                cfg_ok,
++                rc2,
++                state_db=daemon2.state_db,
++                default_auth_ctx=ClientAuthContext(client_id="none", scopes=frozenset()),
++            )
++            async with create_connected_server_and_client_session(zero_server) as z_client:
++                assert (await z_client.list_tools()).tools == []
++                z_call = await z_client.call_tool("get_quota_status", {})
++                assert z_call.isError is True
++                assert "agy:read" in _extract_text(z_call)
++        finally:
++            await daemon2.stop()
++
++    # 3. Direct unit tests for yolo_gate truthiness traps, auth_context_var, and slash validation
++    assert default_stdio_auth_context(cfg_ny).scopes == frozenset({READ_SCOPE})
++    assert default_stdio_auth_context(cfg_ok).scopes == frozenset({READ_SCOPE, YOLO_SCOPE})
++    assert is_yolo_visible(cfg_ok, default_stdio_auth_context(cfg_ok)) is True
++    assert validate_slash_command(None) is None
++    assert validate_slash_command("   ") is None
++    assert validate_slash_command("browser") == "/browser"
++    with pytest.raises(YoloGateDeniedError, match="Invalid slash_command"):
++        validate_slash_command("/browser; rm -rf /")
++
++    # ContextVar & OAuth AccessToken resolution
++    explicit_ctx = ClientAuthContext(
++        client_id="explicit", scopes=frozenset({READ_SCOPE, YOLO_SCOPE})
++    )
++    with bind_client_auth_context(explicit_ctx):
++        resolved = resolve_client_auth_context(cfg_ok)
++        assert resolved.client_id == "explicit"
++
++    tok = auth_context_var.set(
++        AuthenticatedUser(
++            AccessToken(token="t", client_id="http-oauth", scopes=[READ_SCOPE, YOLO_SCOPE])
++        )
++    )
++    try:
++        oauth_resolved = resolve_client_auth_context(cfg_ok)
++        assert oauth_resolved.client_id == "http-oauth"
++        assert YOLO_SCOPE in oauth_resolved.scopes
++    finally:
++        auth_context_var.reset(tok)
++
++    assert session_supports_form_elicitation(None) is False
++
++    # Truthiness traps on elicit_form: "true" string, 1 int, False, cancel, McpError/Timeout
++    class _FakeElicitSession:
++        client_params = None
++
++        def __init__(self, outcome: Any) -> None:
++            self._outcome = outcome
++
++        async def elicit_form(self, **_kwargs: Any) -> Any:
++            if isinstance(self._outcome, Exception):
++                raise self._outcome
++            return self._outcome
++
++    full_elic_ctx = ClientAuthContext(
++        client_id="c",
++        scopes=frozenset({READ_SCOPE, YOLO_SCOPE}),
++        supports_elicitation=True,
++    )
++    for bad_outcome in [
++        types.ElicitResult(action="cancel", content=None),
++        types.ElicitResult(action="accept", content={}),
++        types.ElicitResult(action="accept", content={"approved": False}),
++        types.ElicitResult(action="accept", content={"approved": "true"}),
++        TimeoutError("timed out"),
++        McpError(types.ErrorData(code=-32603, message="elicit failed")),
++    ]:
++        with pytest.raises(YoloGateDeniedError):
++            await enforce_yolo_launch_gate(
++                config=cfg_ok,
++                auth_ctx=full_elic_ctx,
++                session=_FakeElicitSession(bad_outcome),  # type: ignore[arg-type]
++                related_request_id=1,
++                target_workspace_label="/ws",
++                target_chat_label="New Chat",
++                message="run",
++                enable_browser=True,
++                slash_command="/plan",
++            )
++
++
++@pytest.mark.asyncio
++async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transport(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    cfg, app_data, projects_dir, _ = _setup_env(tmp_path, monkeypatch)
++
++    # 1. Symlink & FIFO defenses + >256 KiB tail truncation + .md & .db fallbacks
++    secret_file = tmp_path / "outside_secret.txt"
++    secret_file.write_text("TOP_SECRET", encoding="utf-8")
++    sym_file = tmp_path / "sym.txt"
++    sym_file.symlink_to(secret_file)
++    assert _read_regular_tail_bounded(sym_file) is None
++    fifo_file = tmp_path / "fifo.txt"
++    os.mkfifo(fifo_file)
++    assert _read_regular_tail_bounded(fifo_file) is None
++
++    big_jsonl = tmp_path / "big.jsonl"
++    lines = [json.dumps({"role": "user", "text": f"msg-{i}-" + ("x" * 400)}) for i in range(900)]
++    big_jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
++    tail = _read_regular_tail_bounded(big_jsonl, max_bytes=4096)
++    assert tail is not None and "msg-899-" in tail and "msg-0-" not in tail
++
++    # Unsafe conv uuid rejected cleanly
++    assert (
++        _hydrate_conversation_turns(
++            "../escape",
++            max_turns=2,
++            app_data_dirs=(app_data,),
++            fallback_preview="preview-ok",
++            spooled_output="",
++        )
++        == "preview-ok"
++    )
++
++    # Markdown fallback when transcript.jsonl is absent
++    md_uuid = "44444444-4444-4444-8444-444444444444"
++    md_dir = app_data / "brain" / md_uuid
++    md_dir.mkdir(parents=True)
++    (md_dir / "plan.md").write_text("# Implementation Plan\nStep 1", encoding="utf-8")
++    md_hydrated = _hydrate_conversation_turns(
++        md_uuid,
++        max_turns=2,
++        app_data_dirs=(app_data,),
++        fallback_preview="",
++        spooled_output="live chunk",
++    )
++    assert "Implementation Plan" in md_hydrated and "live chunk" in md_hydrated
++
++    # conversations/<uuid>.db SQLite steps fallback when brain/<uuid> is absent
++    import sqlite3
++
++    db_uuid = "55555555-5555-4555-8555-555555555555"
++    conv_db_dir = app_data / "conversations"
++    conv_db_dir.mkdir(parents=True, exist_ok=True)
++    cconn = sqlite3.connect(conv_db_dir / f"{db_uuid}.db")
++    cconn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, payload TEXT)")
++    cconn.execute("INSERT INTO steps (payload) VALUES ('step-one'), ('step-two')")
++    cconn.commit()
++    cconn.close()
++    db_hydrated = _hydrate_conversation_turns(
++        db_uuid,
++        max_turns=2,
++        app_data_dirs=(app_data,),
++        fallback_preview="",
++        spooled_output="",
++    )
++    assert "step-one" in db_hydrated and "step-two" in db_hydrated
++
++    # _render_dispatch_result branches (QUEUED, RUNNING, CANCELLED, FAILED, ok=False)
++    assert _render_dispatch_result({"ok": False, "error": "boom"}, fallback_title="T").isError
++    for st in ("QUEUED", "RUNNING", "CANCELLED"):
++        r_st = _render_dispatch_result(
++            {"ok": True, "status": st, "conversation_uuid": db_uuid, "title": "T", "job_id": "j1"},
++            fallback_title="T",
++        )
++        assert r_st.isError is False
++    r_fail = _render_dispatch_result(
++        {
++            "ok": True,
++            "status": "FAILED",
++            "conversation_uuid": db_uuid,
++            "title": "T",
++            "error_message": "err",
++        },
++        fallback_title="T",
++    )
++    assert r_fail.isError is True
++
++    # 2. ensure_runner_client connects to an already-running daemon OR starts an embedded daemon,
++    #    plus get_conversation live polling on an active RUNNING turn
++    with tempfile.TemporaryDirectory(prefix="agyens-") as sdir:
++        sock = Path(sdir) / "ens.sock"
++        async with ensure_runner_client(
++            cfg,
++            socket_path=sock,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            app_data_dir=app_data,
++            skip_uid_check=True,
++        ) as (rc_emb, sdb_emb):
++            assert await rc_emb.ping() is True
++            # Nested ensure_runner_client reuses the already-active socket!
++            async with ensure_runner_client(
++                cfg,
++                socket_path=sock,
++                agy_bin=(sys.executable, str(_FAKE_AGY)),
++                app_data_dir=app_data,
++                skip_uid_check=True,
++            ) as (rc_reuse, _):
++                assert await rc_reuse.ping() is True
++
++            # Test get_conversation short-polling on a slow turn + active cancel_turn
++            monkeypatch.setenv("FAKE_AGY_PROMPT_DELAY_SECONDS", "0.35")
++            srv = create_mcp_server(
++                cfg,
++                rc_emb,
++                state_db=None,  # Exercises temporary StateDB borrow path
++                agy_bin=(sys.executable, str(_FAKE_AGY)),
++                app_data_dir=app_data,
++                projects_dir=projects_dir,
++            )
++            async with create_connected_server_and_client_session(srv) as cl:
++                started = await cl.call_tool(
++                    "send_msg",
++                    {"message": "slow background turn", "wait_seconds": 0},
++                )
++                assert started.isError is False
++                # Wait briefly for session_bound to bind UUID
++                await asyncio.sleep(0.1)
++                polled_conv = await cl.call_tool(
++                    "get_conversation",
++                    {"conversation_id": "latest", "wait_seconds": 2},
++                )
++                assert polled_conv.isError is False
++                assert "prompt=slow background turn" in _extract_text(polled_conv)
++
++                # Queue a turn and cancel it via MCP cancel_turn
++                q_res = await cl.call_tool(
++                    "send_msg",
++                    {
++                        "conversation_id": "latest",
++                        "message": "queued via mcp",
++                        "when_quota_ready": True,
++                    },
++                )
++                assert q_res.isError is False
++                c_res = await cl.call_tool("cancel_turn", {"conversation_id": "latest"})
++                assert c_res.isError is False
++                assert "CANCELLED" in _extract_text(c_res)
++            monkeypatch.delenv("FAKE_AGY_PROMPT_DELAY_SECONDS", raising=False)
++            _ = sdb_emb
++
++    # 3. End-to-end real subprocess `mcp-agy-link stdio` transport test
++    with tempfile.TemporaryDirectory(prefix="agystdio-") as stdio_sdir:
++        stdio_sock = Path(stdio_sdir) / "stdio.sock"
++        child_env = os.environ.copy()
++        child_env["HOME"] = str(tmp_path / "home")
++        child_env["XDG_STATE_HOME"] = str(tmp_path / "stdio_state")
++        child_env["XDG_CACHE_HOME"] = str(tmp_path / "stdio_cache")
++        child_env["FAKE_AGY_DB_PATH"] = str(app_data / "conversation_summaries.db")
++        params = StdioServerParameters(
++            command=sys.executable,
++            args=[
++                "-m",
++                "mcp_agy_link",
++                "stdio",
++                "--default-dir",
++                str(cfg.default_dir),
++                "--socket-path",
++                str(stdio_sock),
++                "--agy-bin",
++                f"{sys.executable} {_FAKE_AGY}",
++            ],
++            env=child_env,
++        )
++        async with (
++            stdio_client(params) as (read_s, write_s),
++            ClientSession(read_s, write_s) as stdio_sess,
++        ):
++            await stdio_sess.initialize()
++            stdio_tools = await stdio_sess.list_tools()
++            assert len(stdio_tools.tools) == 7
++            res = await stdio_sess.call_tool("send_msg", {"message": "hello over real stdio"})
++            assert res.isError is False
++            assert "hello over real stdio" in _extract_text(res)
++            _ = JobRecord
++            _ = JobStatus
++
++    # 4. Cover remaining server.py and yolo_gate.py branches (>= 95.00% per-module)
++    from contextlib import asynccontextmanager as _acm
++
++    from mcp.shared.memory import create_client_server_memory_streams
++
++    from mcp_agy_link.mcp_server.server import run_stdio_server
++
++    # yolo_gate direct refusal branches + non-context resolve_client_auth_context(server=...)
++    dummy_srv = create_mcp_server(cfg, RunnerClient(tmp_path / "dead.sock"))
++    assert resolve_client_auth_context(cfg, server=dummy_srv).client_id == "stdio-local"
++    cfg_dis = AppConfig(
++        default_dir=cfg.default_dir,
++        state_dir=cfg.state_dir,
++        state_db_path=cfg.state_db_path,
++        cache_dir=cfg.cache_dir,
++        allow_yolo=False,
++    )
++    with pytest.raises(YoloGateDeniedError, match="no-yolo"):
++        await enforce_yolo_launch_gate(
++            config=cfg_dis,
++            auth_ctx=default_stdio_auth_context(cfg),
++            session=None,
++            related_request_id=None,
++            target_workspace_label="/ws",
++            target_chat_label="New Chat",
++            message="x",
++        )
++    with pytest.raises(YoloGateDeniedError, match="agy:yolo"):
++        await enforce_yolo_launch_gate(
++            config=cfg,
++            auth_ctx=ClientAuthContext(client_id="ro", scopes=frozenset({READ_SCOPE})),
++            session=None,
++            related_request_id=None,
++            target_workspace_label="/ws",
++            target_chat_label="New Chat",
++            message="x",
++        )
++
++    # Missing file + malformed JSONL fallback in _hydrate_conversation_turns
++    assert _read_regular_tail_bounded(tmp_path / "missing_file.txt") is None
++    bad_uuid = "66666666-6666-4666-8666-666666666666"
++    bad_logs = app_data / "brain" / bad_uuid / ".system_generated" / "logs"
++    bad_logs.mkdir(parents=True)
++    (bad_logs / "transcript.jsonl").write_text("\n{bad\n[1,2]\n", encoding="utf-8")
++    assert (
++        _hydrate_conversation_turns(
++            bad_uuid,
++            max_turns=2,
++            app_data_dirs=(tmp_path / "no_app", app_data),
++            fallback_preview="fallback-text",
++            spooled_output="",
++        )
++        == "fallback-text"
++    )
++
++    # Offline runnerd error branches, empty message, unknown tool, list_conversations/search_brain
++    # with explicit project filter, get_conversation when RUNNING/QUEUED & offline spool fallback
++    from mcp_agy_link.runner.spool import append_spool_event
++    from mcp_agy_link.store.state_db import StateDB
++
++    dead_rc = RunnerClient(tmp_path / "offline.sock", timeout_seconds=0.2)
++    with StateDB(cfg.state_db_path) as sdb_off:
++        sdb_off.create_job(
++            JobRecord(
++                job_id="job-off-run",
++                conversation_uuid=bad_uuid,
++                title="Offline Running",
++                pathway="low",
++                status=JobStatus.RUNNING,
++            )
++        )
++        append_spool_event(cfg.state_dir, "job-off-run", {"type": "chunk", "text": "spool-chunk"})
++        # Seed bad_uuid into cli_db so resolve_conversation finds it
++        import sqlite3 as _sq
++
++        sconn = _sq.connect(app_data / "conversation_summaries.db")
++        sconn.execute(
++            "INSERT OR REPLACE INTO conversation_summaries "
++            "(conversation_id, title, preview, last_modified_time, workspace_uris, status, "
++            "parent_conversation_id, nesting_depth, killed) "
++            "VALUES (?, 'Offline Running', 'prev', '2026-12-21T00:00:00Z', ?, 'RUNNING', '', 0, 0)",
++            (bad_uuid, json.dumps([cfg.default_dir.as_uri()])),
++        )
++        sconn.commit()
++        sconn.close()
++
++        off_srv = create_mcp_server(
++            cfg,
++            dead_rc,
++            state_db=sdb_off,
++            app_data_dir=app_data,
++            projects_dir=projects_dir,
++        )
++        async with create_connected_server_and_client_session(off_srv) as off_cl:
++            # Offline runnerd error on send_msg
++            r_dead = await off_cl.call_tool("send_msg", {"message": "ping offline"})
++            assert r_dead.isError is True and "unavailable" in _extract_text(r_dead)
++
++            # Empty whitespace message on send_msg and send_msg_yolo
++            r_emp1 = await off_cl.call_tool("send_msg", {"message": "   "})
++            assert r_emp1.isError is True
++            r_emp2 = await off_cl.call_tool("send_msg_yolo", {"message": "   "})
++            assert r_emp2.isError is True
++
++            # get_conversation while RUNNING & runnerd offline -> reads spool fallback cleanly
++            r_get_run = await off_cl.call_tool(
++                "get_conversation",
++                {"conversation_id": bad_uuid, "wait_seconds": 1},
++            )
++            assert r_get_run.isError is False
++            assert "currently running" in _extract_text(r_get_run)
++            assert "spool-chunk" in _extract_text(r_get_run)
++
++            # get_conversation while QUEUED
++            sdb_off.update_job_status("job-off-run", JobStatus.QUEUED)
++            r_get_q = await off_cl.call_tool(
++                "get_conversation",
++                {"conversation_id": bad_uuid, "wait_seconds": 0},
++            )
++            assert r_get_q.isError is False and "queued" in _extract_text(r_get_q)
++
++            # list_conversations & search_brain with explicit project="kanban"
++            r_list_p = await off_cl.call_tool("list_conversations", {"project": "kanban"})
++            assert r_list_p.isError is False
++            r_search_p = await off_cl.call_tool(
++                "search_brain",
++                {"query": "Kanban", "project": "kanban"},
++            )
++            assert r_search_p.isError is False
++
++        # Direct call to registered CallToolRequest handler for unknown tool name
++        raw_handler = off_srv.request_handlers[types.CallToolRequest]
++        unk_res = await raw_handler(
++            types.CallToolRequest(
++                method="tools/call",
++                params=types.CallToolRequestParams(name="nonexistent_tool", arguments={}),
++            )
++        )
++        assert isinstance(unk_res.root, types.CallToolResult) and unk_res.root.isError is True
++
++    # Stub RunnerClient returning ok=False on cancel_turn + ensure_runner_client RuntimeError race
++    class _FailCancelClient(RunnerClient):
++        async def cancel_turn(self, **_kw: Any) -> dict[str, Any]:
++            return {"ok": False, "error": "cannot cancel"}
++
++    fail_srv = create_mcp_server(
++        cfg,
++        _FailCancelClient(tmp_path / "none.sock"),
++        app_data_dir=app_data,
++        projects_dir=projects_dir,
++    )
++    async with create_connected_server_and_client_session(fail_srv) as f_cl:
++        fc_res = await f_cl.call_tool("cancel_turn", {"conversation_id": bad_uuid})
++        assert fc_res.isError is True and "cannot cancel" in _extract_text(fc_res)
++
++    with tempfile.TemporaryDirectory(prefix="agyrace-") as race_dir:
++        race_sock = Path(race_dir) / "race.sock"
++        race_daemon = RunnerDaemon(cfg, socket_path=race_sock, skip_uid_check=True)
++        await race_daemon.start()
++        try:
++            first_ping = True
++            orig_ping = RunnerClient.ping
++
++            async def _delayed_ping(self: RunnerClient) -> bool:
++                nonlocal first_ping
++                if first_ping:
++                    first_ping = False
++                    return False
++                return await orig_ping(self)
++
++            with monkeypatch.context() as mp:
++                mp.setattr(RunnerClient, "ping", _delayed_ping)
++                async with ensure_runner_client(
++                    cfg,
++                    socket_path=race_sock,
++                    skip_uid_check=True,
++                ) as (race_rc, _):
++                    assert await race_rc.ping() is True
++        finally:
++            await race_daemon.stop()
++
++    # In-process run_stdio_server via memory stream_factory
++    with tempfile.TemporaryDirectory(prefix="agyinproc-") as ip_dir:
++        ip_sock = Path(ip_dir) / "ip.sock"
++        async with create_client_server_memory_streams() as (c_streams, s_streams):
++
++            @_acm
++            async def _mem_factory() -> Any:
++                yield s_streams
++
++            srv_task = asyncio.create_task(
++                run_stdio_server(
++                    cfg,
++                    socket_path=ip_sock,
++                    agy_bin=(sys.executable, str(_FAKE_AGY)),
++                    app_data_dir=app_data,
++                    skip_uid_check=True,
++                    stream_factory=_mem_factory,
++                )
++            )
++            try:
++                async with ClientSession(c_streams[0], c_streams[1]) as ip_client:
++                    await ip_client.initialize()
++                    tl = await ip_client.list_tools()
++                    assert len(tl.tools) == 7
++            finally:
++                srv_task.cancel()
++                with pytest.raises(asyncio.CancelledError):
++                    await srv_task
+diff --git a/tests/unit/test_overlay_and_hook_guard.py b/tests/unit/test_overlay_and_hook_guard.py
+index 5014d03..1d17574 100644
+--- a/tests/unit/test_overlay_and_hook_guard.py
++++ b/tests/unit/test_overlay_and_hook_guard.py
+@@ -402,7 +402,7 @@ def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture
+     capsys.readouterr()
+ 
+     # Unimplemented stub -> exit 1
+-    assert main(["stdio"]) == 1
++    assert main(["auth"]) == 1
+     capsys.readouterr()
+ 
+     # Doctor subcommand

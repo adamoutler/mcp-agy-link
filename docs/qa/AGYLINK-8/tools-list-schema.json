@@ -1,0 +1,291 @@
+{
+  "tools": [
+    {
+      "name": "send_msg",
+      "description": "Send a message to Antigravity in hands-free Low Permissions (read-only plan) mode. Omit conversation_id to start a NEW chat; provide conversation_id to continue an existing chat. Omit project to use the default workspace folder.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Prompt to send in read-only plan mode."
+          },
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Omit or null to start a NEW conversation; pass UUID, prefix, title, or 'latest' to continue an existing conversation."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Omit or null for default workspace; pass project name otherwise."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 15,
+            "default": 8,
+            "description": "Seconds to wait inline for turn completion (0..15)."
+          },
+          "when_quota_ready": {
+            "type": "boolean",
+            "default": false,
+            "description": "Queue turn until model quota is available."
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Send Message (Low Permissions / Plan)",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "send_msg_yolo",
+      "description": "Send a message to Antigravity in YOLO Mode (unsandboxed always-proceed execution with full file, shell, git, subagent, MCP, and /browser access). Requires human re-approval on every launch. Omit conversation_id to start a NEW chat; provide conversation_id to continue an existing chat.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Prompt to execute in unsandboxed always-proceed YOLO mode."
+          },
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Omit or null to start a NEW YOLO conversation; pass UUID, prefix, title, or 'latest' to continue an existing conversation."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Omit or null for default workspace; pass project name otherwise."
+          },
+          "enable_browser": {
+            "type": "boolean",
+            "default": false,
+            "description": "Enable /browser automation for this turn."
+          },
+          "slash_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Optional leading Antigravity slash command (e.g. '/plan')."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 15,
+            "default": 8,
+            "description": "Seconds to wait inline for turn completion (0..15)."
+          },
+          "when_quota_ready": {
+            "type": "boolean",
+            "default": false,
+            "description": "Queue turn until model quota is available."
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Send Message (YOLO Mode - Re-Approved Every Launch)",
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "get_conversation",
+      "description": "Read recent turns and live progress of an existing Antigravity conversation.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": "latest",
+            "description": "UUID, prefix, title/tokens, or 'latest' (default)."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Optional project filter."
+          },
+          "wait_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 15,
+            "default": 8,
+            "description": "Seconds to wait if an active turn is currently running (0..15)."
+          },
+          "max_turns": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 3,
+            "description": "Maximum recent turns to hydrate."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Conversation",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "cancel_turn",
+      "description": "Gracefully cancel an active or queued runnerd turn via session/cancel + SIGTERM.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": "latest",
+            "description": "UUID, prefix, title/tokens, or 'latest' (default)."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Optional project filter."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Cancel Active or Queued Turn",
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_conversations",
+      "description": "List discovered Antigravity projects and recent conversations.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Optional project name filter."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 10,
+            "description": "Maximum conversations to list."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "List Projects and Conversations",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "search_brain",
+      "description": "Full-text search across Antigravity conversation summaries and brain artifacts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Search query across conversations and brain Markdown/transcripts."
+          },
+          "project": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null,
+            "description": "Optional project name filter."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 25,
+            "default": 5,
+            "description": "Maximum hits to return."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Search Antigravity Brain",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_quota_status",
+      "description": "Retrieve zero-token Antigravity model quota buckets and active runner status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "annotations": {
+        "title": "Get Antigravity Quota & Runner Status",
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  ]
+}
