@@ -729,6 +729,9 @@ class StateDB:
     ) -> bool:
         """Constant-time verify *code* against active pairing sessions and consume it."""
         clean_code = code.strip().upper()
+        compact = clean_code.replace("-", "").replace(" ", "")
+        if len(compact) == 8 and compact.isalnum():
+            clean_code = f"{compact[:4]}-{compact[4:]}"
         digest = hash_token(clean_code or "EMPTY", key=self._hmac_key)
         now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
         matched_session_id: str | None = None
@@ -757,6 +760,32 @@ class StateDB:
             return cur.rowcount == 1
 
     # --- Pairing Sessions CRUD ---
+
+    def invalidate_active_pairing_sessions(self) -> int:
+        """Mark all unconsumed pairing sessions consumed so at most 1 code is active."""
+        with self._lock:
+            cur = self._conn.execute("UPDATE pairing_sessions SET consumed = 1 WHERE consumed = 0")
+            self._commit_locked()
+            return int(cur.rowcount)
+
+    def is_pairing_session_consumed(self, session_id: str) -> bool:
+        """Return True if *session_id* exists and has been consumed."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT consumed FROM pairing_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return bool(row is not None and int(row["consumed"]) != 0)
+
+    def invalidate_pairing_session(self, session_id: str) -> bool:
+        """Close/consume a specific pairing session on wizard timeout or SIGINT."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pairing_sessions SET consumed = 1 WHERE session_id = ? AND consumed = 0",
+                (session_id,),
+            )
+            self._commit_locked()
+            return cur.rowcount > 0
 
     def create_pairing_session(
         self,

@@ -1,7 +1,7 @@
 # GEMINI.md - `mcp_agy_link.oauth`
 
 ## What This Module Is
-Single-owner OAuth 2.1 Persistent Linking authorization server (`OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, and RFC 7009 revocation.
+Single-owner OAuth 2.1 Persistent Linking authorization server (`endpoints.py`: `OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, RFC 7009 revocation, and the 60-second `mcp-agy-link pair` pre-flight wizard + single-window 10-minute pairing manager (`pairing.py`).
 
 ## What It Depends On
 - `mcp.server.auth.provider` (`OAuthAuthorizationServerProvider`, `AuthorizationCode`, `RefreshToken`, `AccessToken`, `AuthorizationParams`) and `mcp.shared.auth` (`OAuthClientInformationFull`, `OAuthToken`)

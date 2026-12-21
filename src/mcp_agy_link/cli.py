@@ -81,17 +81,37 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Disable the send_msg_yolo pathway.",
             )
-            if name in ("runnerd", "stdio", "up"):
+            if name in ("runnerd", "stdio", "up", "pair"):
                 sub.add_argument(
                     "--agy-bin",
                     default=None,
                     help="Path or command for the agy CLI binary.",
                 )
+            if name in ("runnerd", "stdio", "up"):
                 sub.add_argument(
                     "--socket-path",
                     type=str,
                     default=None,
                     help="Override path for the 0600 Unix domain socket.",
+                )
+            if name == "pair":
+                sub.add_argument(
+                    "--public-url",
+                    type=str,
+                    default=None,
+                    help="Canonical external HTTPS URL (e.g. https://agy.example.com).",
+                )
+                sub.add_argument(
+                    "--dry-run",
+                    action="store_true",
+                    default=False,
+                    help="Run pre-flight checks without opening a pairing window.",
+                )
+                sub.add_argument(
+                    "--timeout",
+                    type=float,
+                    default=600.0,
+                    help="Seconds to wait for pairing completion (max 600, default 600).",
                 )
             if name == "up":
                 sub.add_argument(
@@ -288,5 +308,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 1
                 print(f"Revoked {removed} client registration(s).")
                 return 0
-    print(f"{args.command}: not yet implemented", file=sys.stderr)
-    return 1
+    if args.command == "pair":
+        from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.oauth.pairing import run_pair_wizard
+
+        try:
+            cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        except ValueError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+        return run_pair_wizard(
+            cfg,
+            public_url=args.public_url,
+            agy_bin=args.agy_bin,
+            dry_run=bool(args.dry_run),
+            timeout_seconds=float(args.timeout),
+        )
+    return 2

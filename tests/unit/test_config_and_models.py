@@ -115,11 +115,8 @@ def test_cli_version_and_subcommand_stubs(
     assert f"mcp-agy-link {__version__}" in captured.out
 
     assert cli.main([]) == 2
-    for sub in ("pair",):
-        rc = cli.main([sub])
-        assert rc == 1
-        err = capsys.readouterr().err
-        assert f"{sub}: not yet implemented" in err
+    assert cli.main(["auth", "revoke"]) == 2
+    capsys.readouterr()
 
     # Verify `cli.main(["auth", ...])` and `cli.main(["up", ...])`
     assert cli.main(["auth"]) == 2

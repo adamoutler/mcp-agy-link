@@ -401,8 +401,8 @@ def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture
     assert main([]) == 2
     capsys.readouterr()
 
-    # Unimplemented stub -> exit 1
-    assert main(["pair"]) == 1
+    # Invalid pair timeout -> exit 2
+    assert main(["pair", "--timeout", "-1"]) == 2
     capsys.readouterr()
 
     # Doctor subcommand

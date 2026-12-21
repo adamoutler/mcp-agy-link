@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run quality gates, py3-none-any.whl verification, and multi-arch build without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Quality Gate & Pure-Python Wheel
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --dev
+
+      - name: Verify git tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          pkg_ver="$(uv run python -P -s -c 'import mcp_agy_link; print(mcp_agy_link.__version__)')"
+          expected_ver="${TAG_NAME#v}"
+          if [[ "$pkg_ver" != "$expected_ver" ]]; then
+            echo "Tag/version mismatch: tag=${TAG_NAME} package=${pkg_ver}" >&2
+            exit 1
+          fi
+
+      - name: Static No-SIGKILL and No-killpg AST gate
+        run: uv run python scripts/check_no_sigkill.py
+
+      - name: Ruff lint
+        run: uv run ruff check src tests scripts
+
+      - name: Ruff format check
+        run: uv run ruff format --check src tests scripts
+
+      - name: Mypy strict type check
+        run: uv run mypy --strict src tests scripts
+
+      - name: Run unit and integration tests with coverage
+        run: uv run pytest -W error --cov=src/mcp_agy_link --cov=scripts --cov-report=term-missing
+
+      - name: Build pure-Python wheel
+        run: uv build --wheel
+
+      - name: Verify single py3-none-any.whl artifact
+        run: |
+          test "$(ls dist/*.whl | wc -l)" -eq 1
+          wheel_path="$(ls dist/*.whl | head -n 1)"
+          echo "Built wheel: $wheel_path"
+          [[ "$wheel_path" == *py3-none-any.whl ]]
+
+      - name: Verify --no-build wheel install and licenses in isolated venv
+        run: |
+          uv venv .isolated-venv --python "3.12"
+          uv pip install --python .isolated-venv/bin/python --no-build dist/*py3-none-any.whl
+          .isolated-venv/bin/mcp-agy-link --version
+          .isolated-venv/bin/python -P -s -m mcp_agy_link --version
+          .isolated-venv/bin/python scripts/check_licenses.py
+          rm -rf .isolated-venv
+
+      - name: Upload verified wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: verify-and-build
+    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mcp-agy-link
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download verified wheel artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distribution to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          attestations: true
+
+  publish-ghcr:
+    name: Build & Push Multi-Arch GHCR Container
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine push mode
+        id: mode
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* && "${{ github.event.inputs.dry_run }}" != "true" ]]; then
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.mode.outputs.push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI metadata and tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch rootless image
+        id: build-and-push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ steps.mode.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest GHCR container provenance
+        if: steps.mode.outputs.push == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build-and-push.outputs.digest }}
+          push-to-registry: true
