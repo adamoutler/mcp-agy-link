@@ -1,0 +1,1812 @@
+diff --git a/src/mcp_agy_link/agy/brain.py b/src/mcp_agy_link/agy/brain.py
+new file mode 100644
+index 0000000..329cf7f
+--- /dev/null
++++ b/src/mcp_agy_link/agy/brain.py
+@@ -0,0 +1,539 @@
++"""FTS5 search and bounded hydration across Antigravity ``brain/`` artifacts."""
++
++from __future__ import annotations
++
++import os
++import re
++import sqlite3
++import stat
++from dataclasses import dataclass
++from pathlib import Path
++
++from mcp_agy_link.agy.catalog import (
++    CatalogError,
++    _normalize_name,
++    _parse_workspace_uris,
++    _uri_to_path,
++    open_readonly_summary_db,
++    resolve_workspace,
++)
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.models import ConversationRef
++from mcp_agy_link.security.redactor import redact
++from mcp_agy_link.security.spotlight import wrap_untrusted
++
++_MAX_READ_BYTES = 256 * 1024  # 256 KiB per file
++_MAX_EXCERPT_CHARS = 600
++_TOKEN_RE = re.compile(r"\S+")
++_WORD_RE = re.compile(r"\w+")
++_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
++
++_FTS_SELECT_WITH_ARCHIVED_SQL = """
++    SELECT conversation_id, title, workspace, project, user_body, agent_body,
++           bm25(conversations_fts) AS rank
++      FROM conversations_fts
++     WHERE conversations_fts MATCH ?
++       AND COALESCE(archived, 0) = 0
++     ORDER BY rank ASC
++     LIMIT ?
++"""
++
++_FTS_SELECT_NO_ARCHIVED_SQL = """
++    SELECT conversation_id, title, workspace, project, user_body, agent_body,
++           bm25(conversations_fts) AS rank
++      FROM conversations_fts
++     WHERE conversations_fts MATCH ?
++     ORDER BY rank ASC
++     LIMIT ?
++"""
++
++_LIKE_FALLBACK_WITH_KILLED_SQL = """
++    SELECT conversation_id, title, preview, workspace_uris, project_id
++      FROM conversation_summaries
++     WHERE COALESCE(parent_conversation_id, '') = ''
++       AND COALESCE(nesting_depth, 0) = 0
++       AND COALESCE(killed, 0) = 0
++       AND (
++            title LIKE ? ESCAPE '\\'
++         OR preview LIKE ? ESCAPE '\\'
++         OR workspace_uris LIKE ? ESCAPE '\\'
++       )
++     ORDER BY last_modified_time DESC
++     LIMIT ?
++"""
++
++_LIKE_FALLBACK_NO_KILLED_SQL = """
++    SELECT conversation_id, title, preview, workspace_uris, project_id
++      FROM conversation_summaries
++     WHERE COALESCE(parent_conversation_id, '') = ''
++       AND COALESCE(nesting_depth, 0) = 0
++       AND (
++            title LIKE ? ESCAPE '\\'
++         OR preview LIKE ? ESCAPE '\\'
++         OR workspace_uris LIKE ? ESCAPE '\\'
++       )
++     ORDER BY last_modified_time DESC
++     LIMIT ?
++"""
++
++_ALL_TOP_SUMMARIES_WITH_KILLED_SQL = """
++    SELECT conversation_id, title, workspace_uris, project_id
++      FROM conversation_summaries
++     WHERE COALESCE(parent_conversation_id, '') = ''
++       AND COALESCE(nesting_depth, 0) = 0
++       AND COALESCE(killed, 0) = 0
++"""
++
++_ALL_TOP_SUMMARIES_NO_KILLED_SQL = """
++    SELECT conversation_id, title, workspace_uris, project_id
++      FROM conversation_summaries
++     WHERE COALESCE(parent_conversation_id, '') = ''
++       AND COALESCE(nesting_depth, 0) = 0
++"""
++
++
++@dataclass(frozen=True, slots=True)
++class BrainSearchHit:
++    """Single search hit from Antigravity FTS5 or fallback brain scan."""
++
++    ref: ConversationRef
++    excerpt: str
++    source: str
++    score: float
++
++    def format_canonical(self) -> str:
++        """Return the canonical ``"<Title>" (UUID: <uuid>)`` conversation reference."""
++        return self.ref.format_canonical()
++
++
++def sanitize_fts5_query(raw_query: str) -> str:
++    """Sanitize an arbitrary user query into a safe FTS5 ``MATCH`` expression.
++
++    Drops standalone punctuation-only tokens (such as ``-``, ``/``, ``&``, ``*``, ``--``)
++    that would otherwise compile to 0-term ``unicode61`` phrases (``bEof = 1``) and
++    silently poison implicit-``AND`` ``MATCH`` queries to return zero rows.
++    """
++    tokens = [tok for tok in _TOKEN_RE.findall(raw_query.strip()) if _WORD_RE.search(tok)]
++    if not tokens:
++        return ""
++    quoted = ['"' + tok.replace('"', '""') + '"' for tok in tokens]
++    return " ".join(quoted)
++
++
++def _extract_search_terms(raw_query: str) -> list[str]:
++    """Extract normalized word terms for snippet matching/centering and LIKE fallback."""
++    seen: set[str] = set()
++    terms: list[str] = []
++    for match in _WORD_RE.finditer(raw_query):
++        word = match.group(0)
++        low = word.lower()
++        if low not in seen:
++            seen.add(low)
++            terms.append(word)
++    return terms
++
++
++def _escape_like_pattern(term: str) -> str:
++    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
++    return f"%{escaped}%"
++
++
++def _is_within(child: Path, parent: Path) -> bool:
++    try:
++        child.relative_to(parent)
++        return True
++    except ValueError:
++        return False
++
++
++def _safe_conv_dir(brain_dir: Path, conversation_id: str) -> Path | None:
++    """Validate ``conversation_id`` against CWE-22 traversal and symlink escapes."""
++    if not _SAFE_CONV_ID_RE.fullmatch(conversation_id):
++        return None
++    if not brain_dir.is_dir() or brain_dir.is_symlink():
++        return None
++    candidate = brain_dir / conversation_id
++    if candidate.is_symlink() or not candidate.is_dir():
++        return None
++    real_brain = brain_dir.resolve()
++    real_candidate = candidate.resolve()
++    if real_candidate == real_brain or not _is_within(real_candidate, real_brain):
++        return None
++    return candidate
++
++
++def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_READ_BYTES) -> str | None:
++    """Read up to ``max_bytes`` from a regular, non-symlink file."""
++    if path.is_symlink():
++        return None
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
++    try:
++        fd = os.open(path, flags)
++    except OSError:
++        return None
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            return None
++        chunks: list[bytes] = []
++        remaining = max_bytes
++        while remaining > 0:
++            chunk = os.read(fd, min(remaining, 65536))
++            if not chunk:
++                break
++            chunks.append(chunk)
++            remaining -= len(chunk)
++        return b"".join(chunks).decode("utf-8", errors="replace")
++    except OSError:
++        return None
++    finally:
++        os.close(fd)
++
++
++def _has_term_match(text: str, terms: list[str]) -> bool:
++    if not text:
++        return False
++    lower = text.lower()
++    return any(term.lower() in lower for term in terms)
++
++
++def _extract_snippet(text: str, terms: list[str], max_chars: int = _MAX_EXCERPT_CHARS) -> str:
++    """Extract a bounded snippet centered around the first matching term."""
++    cleaned = " ".join(text.split())
++    if not cleaned:
++        return ""
++    lower = cleaned.lower()
++    idx = -1
++    for term in terms:
++        pos = lower.find(term.lower())
++        if pos != -1:
++            idx = pos
++            break
++    if idx == -1:
++        return cleaned[:max_chars]
++    start = max(0, idx - max_chars // 3)
++    end = min(len(cleaned), start + max_chars)
++    return cleaned[start:end]
++
++
++def _read_transcript_safe(conv_dir: Path) -> str | None:
++    """Read ``.system_generated/logs/transcript.jsonl`` rejecting intermediate symlinks."""
++    sys_dir = conv_dir / ".system_generated"
++    if sys_dir.is_symlink() or not sys_dir.is_dir():
++        return None
++    logs_dir = sys_dir / "logs"
++    if logs_dir.is_symlink() or not logs_dir.is_dir():
++        return None
++    transcript = logs_dir / "transcript.jsonl"
++    if not transcript.exists():
++        return None
++    return _read_regular_file_bounded(transcript)
++
++
++def _hydrate_excerpt(
++    brain_dir: Path,
++    conversation_id: str,
++    terms: list[str],
++    fallback_text: str,
++) -> str:
++    """Hydrate an excerpt prioritizing files that actually match search terms."""
++    conv_dir = _safe_conv_dir(brain_dir, conversation_id)
++    first_nonempty_md: str = ""
++    transcript_content: str | None = None
++
++    if conv_dir is not None:
++        for md_file in sorted(conv_dir.glob("*.md")):
++            content = _read_regular_file_bounded(md_file)
++            if not content:
++                continue
++            if not first_nonempty_md:
++                first_nonempty_md = content
++            if _has_term_match(content, terms):
++                return _extract_snippet(content, terms)
++
++        transcript_content = _read_transcript_safe(conv_dir)
++        if transcript_content and _has_term_match(transcript_content, terms):
++            return _extract_snippet(transcript_content, terms)
++
++    if fallback_text and _has_term_match(fallback_text, terms):
++        return _extract_snippet(fallback_text, terms)
++    if first_nonempty_md:
++        return _extract_snippet(first_nonempty_md, terms)
++    if transcript_content:
++        return _extract_snippet(transcript_content, terms)
++    return _extract_snippet(fallback_text, terms)
++
++
++def _project_matches(
++    project_filter: str | None,
++    resolved_project_path: Path | None,
++    row_project: str | None,
++    row_workspace_raw: str | None,
++) -> bool:
++    """Verify workspace/project scoping using canonical path boundaries and normalized names."""
++    if project_filter is None or not project_filter.strip():
++        return True
++    norm_filter = _normalize_name(project_filter)
++
++    if row_project and _normalize_name(row_project) == norm_filter:
++        return True
++
++    uris = _parse_workspace_uris(row_workspace_raw)
++    for uri in uris:
++        uri_path = _uri_to_path(uri)
++        if uri_path is None:
++            continue
++        if resolved_project_path is not None and uri_path == resolved_project_path:
++            return True
++        if _normalize_name(uri_path.name) == norm_filter:
++            return True
++    return False
++
++
++def _search_single_db(
++    db_path: Path,
++    brain_dir: Path,
++    source_label: str,
++    fts_query: str,
++    terms: list[str],
++    project: str | None,
++    resolved_project_path: Path | None,
++    limit: int,
++) -> list[BrainSearchHit]:
++    """Search one ``conversation_summaries.db`` with FTS5 and real-schema LIKE+scan fallback."""
++    if not db_path.exists() or not db_path.is_file():
++        return []
++
++    conn: sqlite3.Connection | None = None
++    try:
++        conn = open_readonly_summary_db(db_path)
++        try:
++            fts_cols = {
++                str(r["name"])
++                for r in conn.execute("PRAGMA table_info(conversations_fts);").fetchall()
++            }
++            if not fts_cols:
++                raise sqlite3.OperationalError("conversations_fts missing")
++            fts_sql = (
++                _FTS_SELECT_WITH_ARCHIVED_SQL
++                if "archived" in fts_cols
++                else _FTS_SELECT_NO_ARCHIVED_SQL
++            )
++            rows = conn.execute(fts_sql, (fts_query, max(limit * 10, 50))).fetchall()
++
++            best_by_id: dict[str, BrainSearchHit] = {}
++            for row in rows:
++                if not _project_matches(
++                    project,
++                    resolved_project_path,
++                    row["project"],
++                    row["workspace"],
++                ):
++                    continue
++                conv_id = str(row["conversation_id"])
++                if not _SAFE_CONV_ID_RE.fullmatch(conv_id):
++                    continue
++                rank = float(row["rank"]) if row["rank"] is not None else 0.0
++                score = -rank
++                prev = best_by_id.get(conv_id)
++                if prev is not None and prev.score >= score:
++                    continue
++                title = str(row["title"] or conv_id)
++                fallback = f"{row['user_body'] or ''} {row['agent_body'] or ''}".strip()
++                raw_excerpt = _hydrate_excerpt(brain_dir, conv_id, terms, fallback)
++                safe_excerpt = wrap_untrusted(redact(raw_excerpt), source_label="brain")
++                best_by_id[conv_id] = BrainSearchHit(
++                    ref=ConversationRef(uuid=conv_id, title=title),
++                    excerpt=safe_excerpt,
++                    source=source_label,
++                    score=score,
++                )
++            ranked = sorted(best_by_id.values(), key=lambda h: h.score, reverse=True)
++            return ranked[:limit]
++        except sqlite3.DatabaseError:
++            like_pattern = _escape_like_pattern(terms[0]) if terms else "%"
++            sum_cols: set[str] = set()
++            try:
++                sum_cols = {
++                    str(r["name"])
++                    for r in conn.execute("PRAGMA table_info(conversation_summaries);").fetchall()
++                }
++                if sum_cols:
++                    like_sql = (
++                        _LIKE_FALLBACK_WITH_KILLED_SQL
++                        if "killed" in sum_cols
++                        else _LIKE_FALLBACK_NO_KILLED_SQL
++                    )
++                    rows = conn.execute(
++                        like_sql,
++                        (like_pattern, like_pattern, like_pattern, max(limit * 5, 25)),
++                    ).fetchall()
++                else:
++                    rows = []
++            except sqlite3.DatabaseError:
++                rows = []
++
++            hits: list[BrainSearchHit] = []
++            seen_ids: set[str] = set()
++            for row in rows:
++                conv_id = str(row["conversation_id"])
++                if not _SAFE_CONV_ID_RE.fullmatch(conv_id):
++                    continue
++                if not _project_matches(
++                    project,
++                    resolved_project_path,
++                    row["project_id"],
++                    row["workspace_uris"],
++                ):
++                    continue
++                seen_ids.add(conv_id)
++                title = str(row["title"] or conv_id)
++                fallback = f"{title} {row['preview'] or ''}".strip()
++                raw_excerpt = _hydrate_excerpt(brain_dir, conv_id, terms, fallback)
++                safe_excerpt = wrap_untrusted(redact(raw_excerpt), source_label="brain")
++                hits.append(
++                    BrainSearchHit(
++                        ref=ConversationRef(uuid=conv_id, title=title),
++                        excerpt=safe_excerpt,
++                        source=f"{source_label}_fallback",
++                        score=0.5,
++                    )
++                )
++
++            if len(hits) < limit and brain_dir.is_dir() and not brain_dir.is_symlink():
++                summary_meta: dict[str, tuple[str, str, str]] = {}
++                if sum_cols:
++                    all_sql = (
++                        _ALL_TOP_SUMMARIES_WITH_KILLED_SQL
++                        if "killed" in sum_cols
++                        else _ALL_TOP_SUMMARIES_NO_KILLED_SQL
++                    )
++                    try:
++                        for srow in conn.execute(all_sql).fetchall():
++                            summary_meta[str(srow["conversation_id"])] = (
++                                str(srow["title"] or srow["conversation_id"]),
++                                str(srow["project_id"] or ""),
++                                str(srow["workspace_uris"] or ""),
++                            )
++                    except sqlite3.DatabaseError:
++                        summary_meta = {}
++
++                has_project_filter = bool(project and project.strip())
++                for child in sorted(brain_dir.iterdir()):
++                    if len(hits) >= limit:
++                        break
++                    conv_dir = _safe_conv_dir(brain_dir, child.name)
++                    if conv_dir is None:
++                        continue
++                    conv_id = conv_dir.name
++                    if conv_id in seen_ids:
++                        continue
++                    meta = summary_meta.get(conv_id)
++                    if has_project_filter:
++                        if meta is None:
++                            continue
++                        if not _project_matches(project, resolved_project_path, meta[1], meta[2]):
++                            continue
++                    conv_title = meta[0] if meta is not None else conv_id
++                    matched_snippet: str | None = None
++                    for md_file in sorted(conv_dir.glob("*.md")):
++                        content = _read_regular_file_bounded(md_file)
++                        if content and _has_term_match(content, terms):
++                            matched_snippet = _extract_snippet(content, terms)
++                            break
++                    if matched_snippet is None:
++                        t_content = _read_transcript_safe(conv_dir)
++                        if t_content and _has_term_match(t_content, terms):
++                            matched_snippet = _extract_snippet(t_content, terms)
++                    if matched_snippet is not None:
++                        safe_excerpt = wrap_untrusted(redact(matched_snippet), source_label="brain")
++                        hits.append(
++                            BrainSearchHit(
++                                ref=ConversationRef(uuid=conv_id, title=conv_title),
++                                excerpt=safe_excerpt,
++                                source=f"{source_label}_scan",
++                                score=0.25,
++                            )
++                        )
++                        seen_ids.add(conv_id)
++            return hits[:limit]
++    finally:
++        if conn is not None:
++            conn.close()
++
++
++def search_brain(
++    query: str,
++    project: str | None = None,
++    limit: int = 5,
++    *,
++    config: AppConfig | None = None,
++    cli_db_path: Path | None = None,
++    desktop_db_path: Path | None = None,
++    cli_brain_dir: Path | None = None,
++    desktop_brain_dir: Path | None = None,
++    projects_dir: Path | None = None,
++) -> list[BrainSearchHit]:
++    """Search CLI and Desktop ``conversation_summaries.db`` and ``brain/`` artifacts."""
++    if limit <= 0:
++        return []
++    fts_query = sanitize_fts5_query(query)
++    if not fts_query:
++        return []
++    terms = _extract_search_terms(query)
++
++    norm_project = project.strip() if project and project.strip() else None
++    resolved_project_path: Path | None = None
++    if norm_project is not None:
++        active_cfg = config if config is not None else AppConfig.from_env()
++        try:
++            resolved_project_path = resolve_workspace(
++                norm_project,
++                active_cfg,
++                projects_dir=projects_dir,
++            )
++        except CatalogError:
++            resolved_project_path = None
++
++    resolved_cli_db = (
++        cli_db_path
++        if cli_db_path is not None
++        else Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
++    )
++    resolved_desktop_db = (
++        desktop_db_path
++        if desktop_db_path is not None
++        else Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
++    )
++    resolved_cli_brain = (
++        cli_brain_dir
++        if cli_brain_dir is not None
++        else Path.home() / ".gemini" / "antigravity-cli" / "brain"
++    )
++    resolved_desktop_brain = (
++        desktop_brain_dir
++        if desktop_brain_dir is not None
++        else Path.home() / ".gemini" / "antigravity" / "brain"
++    )
++
++    combined: dict[str, BrainSearchHit] = {}
++    for db_path, b_dir, label in (
++        (resolved_cli_db, resolved_cli_brain, "cli"),
++        (resolved_desktop_db, resolved_desktop_brain, "desktop"),
++    ):
++        for hit in _search_single_db(
++            db_path,
++            b_dir,
++            label,
++            fts_query,
++            terms,
++            norm_project,
++            resolved_project_path,
++            limit,
++        ):
++            existing = combined.get(hit.ref.uuid)
++            if existing is None or hit.score > existing.score:
++                combined[hit.ref.uuid] = hit
++
++    ranked = sorted(combined.values(), key=lambda h: h.score, reverse=True)
++    return ranked[:limit]
+diff --git a/src/mcp_agy_link/agy/quota.py b/src/mcp_agy_link/agy/quota.py
+new file mode 100644
+index 0000000..5d06163
+--- /dev/null
++++ b/src/mcp_agy_link/agy/quota.py
+@@ -0,0 +1,184 @@
++"""Async ``agy usage --json`` quota telemetry with bounded execution and caching."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import math
++import time
++from collections.abc import Sequence
++from dataclasses import dataclass
++
++from mcp_agy_link.agy.proc_safety import safe_terminate_async
++from mcp_agy_link.models import RunnerTelemetry
++from mcp_agy_link.security.redactor import redact
++from mcp_agy_link.store.state_db import StateDB
++
++
++@dataclass(frozen=True, slots=True)
++class QuotaBucket:
++    """Single quota bucket within an Antigravity usage group."""
++
++    bucket_id: str
++    name: str
++    window: str
++    remaining_percent: float
++    reset_time: str | None
++
++
++@dataclass(frozen=True, slots=True)
++class QuotaGroup:
++    """Logical group of quota buckets (e.g., Pro, Ultra, Workspace)."""
++
++    name: str
++    buckets: tuple[QuotaBucket, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class QuotaStatus:
++    """Combined quota snapshot and live local runner telemetry."""
++
++    groups: tuple[QuotaGroup, ...]
++    telemetry: RunnerTelemetry
++    raw_mode: str
++    cached: bool
++
++
++@dataclass(frozen=True, slots=True)
++class _CachedQuota:
++    groups: tuple[QuotaGroup, ...]
++    raw_mode: str
++    expires_at: float
++
++
++_QUOTA_CACHE: dict[tuple[str, ...], _CachedQuota] = {}
++
++
++def clear_quota_cache() -> None:
++    """Clear the in-memory quota cache (primarily for deterministic testing)."""
++    _QUOTA_CACHE.clear()
++
++
++def _parse_quota_payload(payload: dict[str, object]) -> tuple[tuple[QuotaGroup, ...], str]:
++    """Parse ``agy usage --json`` output across all billing/plan modes."""
++    command_obj = payload.get("command")
++    data_obj = command_obj.get("data") if isinstance(command_obj, dict) else payload.get("data")
++    if not isinstance(data_obj, dict):
++        data_obj = payload
++
++    raw_mode = str(data_obj.get("mode") or data_obj.get("plan") or "unknown")
++    raw_groups = data_obj.get("groups")
++    if not isinstance(raw_groups, list):
++        return (), raw_mode
++
++    parsed_groups: list[QuotaGroup] = []
++    for grp in raw_groups:
++        if not isinstance(grp, dict):
++            continue
++        grp_name = str(grp.get("name") or grp.get("id") or "default")
++        raw_buckets = grp.get("buckets")
++        if not isinstance(raw_buckets, list):
++            parsed_groups.append(QuotaGroup(name=grp_name, buckets=()))
++            continue
++
++        buckets: list[QuotaBucket] = []
++        for bkt in raw_buckets:
++            if not isinstance(bkt, dict):
++                continue
++            raw_frac = bkt.get("remaining_fraction", 0.0)
++            if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float, str)):
++                frac = 0.0
++            else:
++                try:
++                    frac = float(raw_frac)
++                except ValueError:
++                    frac = 0.0
++                if not math.isfinite(frac):
++                    frac = 0.0
++            frac = max(0.0, min(1.0, frac))
++            remaining_percent = round(frac * 100.0, 1)
++            raw_reset = bkt.get("reset_time")
++            reset_time = str(raw_reset) if raw_reset is not None else None
++            buckets.append(
++                QuotaBucket(
++                    bucket_id=str(bkt.get("id") or ""),
++                    name=str(bkt.get("name") or ""),
++                    window=str(bkt.get("window") or ""),
++                    remaining_percent=remaining_percent,
++                    reset_time=reset_time,
++                )
++            )
++        parsed_groups.append(QuotaGroup(name=grp_name, buckets=tuple(buckets)))
++
++    return tuple(parsed_groups), raw_mode
++
++
++async def get_quota_status(
++    state_db: StateDB,
++    *,
++    agy_bin: Sequence[str] = ("agy",),
++    timeout_seconds: float = 20.0,
++    cache_ttl_seconds: float = 30.0,
++) -> QuotaStatus:
++    """Fetch ``agy usage --json`` with timeout, SIGTERM-only termination, and TTL caching."""
++    cache_key = tuple(agy_bin)
++    now = time.monotonic()
++    cached_entry = _QUOTA_CACHE.get(cache_key)
++    if cached_entry is not None and cache_ttl_seconds > 0 and now < cached_entry.expires_at:
++        return QuotaStatus(
++            groups=cached_entry.groups,
++            telemetry=state_db.get_runner_telemetry(),
++            raw_mode=cached_entry.raw_mode,
++            cached=True,
++        )
++
++    proc = await asyncio.create_subprocess_exec(
++        *agy_bin,
++        "usage",
++        "--json",
++        stdin=asyncio.subprocess.DEVNULL,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    try:
++        stdout_bytes, stderr_bytes = await asyncio.wait_for(
++            proc.communicate(),
++            timeout=timeout_seconds,
++        )
++    except BaseException:
++        if proc.returncode is None:
++            await asyncio.shield(
++                safe_terminate_async(proc, eof_wait_seconds=0.0, term_wait_seconds=3.0)
++            )
++        raise
++
++    if proc.returncode != 0:
++        err_msg = redact(stderr_bytes.decode("utf-8", errors="replace").strip())
++        raise RuntimeError(f"agy usage --json failed (exit {proc.returncode}): {err_msg}")
++
++    raw_text = stdout_bytes.decode("utf-8", errors="replace").strip()
++    if raw_text:
++        try:
++            payload = json.loads(raw_text)
++        except json.JSONDecodeError as exc:
++            safe_preview = redact(raw_text[:200])
++            raise RuntimeError(f"agy usage --json returned invalid JSON: {safe_preview}") from exc
++    else:
++        payload = {}
++    if not isinstance(payload, dict):
++        payload = {}
++
++    groups, raw_mode = _parse_quota_payload(payload)
++    if cache_ttl_seconds > 0:
++        _QUOTA_CACHE[cache_key] = _CachedQuota(
++            groups=groups,
++            raw_mode=raw_mode,
++            expires_at=time.monotonic() + cache_ttl_seconds,
++        )
++
++    return QuotaStatus(
++        groups=groups,
++        telemetry=state_db.get_runner_telemetry(),
++        raw_mode=raw_mode,
++        cached=False,
++    )
+diff --git a/tests/fake_agy/cli.py b/tests/fake_agy/cli.py
+new file mode 100644
+index 0000000..38a6052
+--- /dev/null
++++ b/tests/fake_agy/cli.py
+@@ -0,0 +1,211 @@
++#!/usr/bin/env python3
++"""Minimal line-delimited JSON-RPC simulator for `agy acp`."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import shlex
++import sqlite3
++import subprocess
++import sys
++import time
++import uuid
++from pathlib import Path
++
++
++def _touch_wal_db(db_path: Path, session_id: str) -> None:
++    db_path.parent.mkdir(parents=True, exist_ok=True)
++    conn = sqlite3.connect(db_path)
++    try:
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY)")
++        conn.execute(
++            "INSERT OR REPLACE INTO sessions (session_id) VALUES (?)",
++            (session_id,),
++        )
++        conn.commit()
++    finally:
++        conn.close()
++
++
++def _run_acp(log_file: str | None) -> int:
++    if log_file:
++        log_path = Path(log_file)
++        log_path.parent.mkdir(parents=True, exist_ok=True)
++        log_path.write_text("fake_agy acp started\n", encoding="utf-8")
++
++    pre_tool_cmd = os.environ.get("PRE_TOOL_USE_CMD")
++    if pre_tool_cmd:
++        proc = subprocess.run(
++            shlex.split(pre_tool_cmd),
++            capture_output=True,
++            text=True,
++            timeout=5,
++            check=False,
++        )
++        if proc.returncode != 0:
++            sys.stderr.write(proc.stderr or "PreToolUse hook failed\n")
++            return proc.returncode
++
++    db_env = os.environ.get("FAKE_AGY_DB_PATH")
++    db_path = (
++        Path(db_env)
++        if db_env
++        else Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
++    )
++
++    for raw in sys.stdin:
++        line = raw.strip()
++        if not line:
++            continue
++        req = json.loads(line)
++        req_id = req.get("id")
++        method = req.get("method")
++        if method == "initialize":
++            resp = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "result": {
++                    "protocolVersion": 1,
++                    "capabilities": {"sessions": True},
++                },
++            }
++        elif method == "session/new":
++            session_id = str(uuid.uuid4())
++            _touch_wal_db(db_path, session_id)
++            resp = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "result": {"sessionId": session_id},
++            }
++        else:
++            resp = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "error": {"code": -32601, "message": f"Method not found: {method}"},
++            }
++        sys.stdout.write(json.dumps(resp) + "\n")
++        sys.stdout.flush()
++    return 0
++
++
++def _run_usage(json_output: bool) -> int:
++    sleep_raw = os.environ.get("FAKE_AGY_USAGE_SLEEP_SECONDS")
++    if sleep_raw:
++        time.sleep(float(sleep_raw))
++
++    mode = os.environ.get("FAKE_AGY_USAGE_MODE", "pro")
++    if mode == "free":
++        groups = [
++            {
++                "name": "Free",
++                "buckets": [
++                    {
++                        "id": "weekly",
++                        "name": "Weekly",
++                        "window": "7d",
++                        "remaining_fraction": 0.75,
++                        "reset_time": "2026-12-27T00:00:00Z",
++                    }
++                ],
++            }
++        ]
++    elif mode == "workspace":
++        groups = [
++            {
++                "name": "Google Workspace Team Premium",
++                "buckets": [
++                    {
++                        "id": "team_pro",
++                        "name": "Team Pro",
++                        "window": "5h",
++                        "remaining_fraction": 0.95,
++                        "reset_time": "2026-12-21T04:00:00Z",
++                    },
++                    {
++                        "id": "workspace_credits",
++                        "name": "AI Credits",
++                        "window": "30d",
++                        "remaining_fraction": 0.88,
++                        "reset_time": "2027-01-01T00:00:00Z",
++                    },
++                ],
++            }
++        ]
++    elif mode in ("payg", "gemini_api_key"):
++        groups = []
++    else:
++        groups = [
++            {
++                "name": "Pro",
++                "buckets": [
++                    {
++                        "id": "flash",
++                        "name": "Flash",
++                        "window": "5h",
++                        "remaining_fraction": 1.0,
++                    },
++                    {
++                        "id": "pro",
++                        "name": "Pro",
++                        "window": "5h",
++                        "remaining_fraction": 0.825,
++                        "reset_time": "2026-12-21T03:00:00Z",
++                    },
++                    {
++                        "id": "ultra",
++                        "name": "Ultra",
++                        "window": "7d",
++                        "remaining_fraction": 0.5,
++                        "reset_time": "2026-12-27T00:00:00Z",
++                    },
++                    {
++                        "id": "credits",
++                        "name": "AI Credits",
++                        "window": "30d",
++                        "remaining_fraction": 0.9,
++                        "reset_time": "2027-01-01T00:00:00Z",
++                    },
++                ],
++            }
++        ]
++
++    payload = {
++        "command": {
++            "name": "usage",
++            "data": {
++                "mode": mode,
++                "groups": groups,
++            },
++        }
++    }
++    if json_output:
++        sys.stdout.write(json.dumps(payload) + "\n")
++    else:
++        sys.stdout.write(f"Usage mode: {mode}\n")
++    sys.stdout.flush()
++    return 0
++
++
++def main(argv: list[str] | None = None) -> int:
++    parser = argparse.ArgumentParser(prog="fake-agy")
++    sub = parser.add_subparsers(dest="command")
++    acp_p = sub.add_parser("acp")
++    acp_p.add_argument("--process-per-session", action="store_true")
++    acp_p.add_argument("--log-file", default=None)
++    acp_p.add_argument("--cli_dir_name", default=None)
++    acp_p.add_argument("--dangerously-skip-permissions", action="store_true")
++    usage_p = sub.add_parser("usage")
++    usage_p.add_argument("--json", action="store_true")
++    args = parser.parse_args(argv)
++    if args.command == "acp":
++        return _run_acp(args.log_file)
++    if args.command == "usage":
++        return _run_usage(args.json)
++    return 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/unit/test_brain_fts5.py b/tests/unit/test_brain_fts5.py
+new file mode 100644
+index 0000000..c94b174
+--- /dev/null
++++ b/tests/unit/test_brain_fts5.py
+@@ -0,0 +1,611 @@
++"""Unit tests for FTS5 brain search, sanitization, real-schema fallback, and redaction."""
++
++from __future__ import annotations
++
++import json
++import sqlite3
++from pathlib import Path
++
++from mcp_agy_link.agy.brain import sanitize_fts5_query, search_brain
++from mcp_agy_link.config import AppConfig
++
++
++def _make_config(tmp_path: Path) -> AppConfig:
++    ws = tmp_path / "ws"
++    ws.mkdir(parents=True, exist_ok=True)
++    state_dir = tmp_path / "state"
++    state_dir.mkdir(parents=True, exist_ok=True)
++    cache_dir = tmp_path / "cache"
++    cache_dir.mkdir(parents=True, exist_ok=True)
++    return AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++    )
++
++
++def _create_fts_db(
++    db_path: Path,
++    rows: list[tuple[str, int, int, str, str, str, str, str]],
++) -> None:
++    """Create a realistic `conversations_fts` table supporting multiple chunks and `archived`."""
++    db_path.parent.mkdir(parents=True, exist_ok=True)
++    conn = sqlite3.connect(db_path)
++    try:
++        conn.execute(
++            """
++            CREATE VIRTUAL TABLE conversations_fts USING fts5(
++                conversation_id UNINDEXED,
++                chunk_index UNINDEXED,
++                chunk_first_step UNINDEXED,
++                chunk_last_step UNINDEXED,
++                last_modified_time UNINDEXED,
++                step_count UNINDEXED,
++                last_step_created_at UNINDEXED,
++                archived UNINDEXED,
++                user_step_byte_offsets UNINDEXED,
++                agent_step_byte_offsets UNINDEXED,
++                title,
++                workspace,
++                project,
++                user_body,
++                agent_body
++            )
++            """
++        )
++        for conv_id, chunk_idx, archived, title, workspace, project, user_body, agent_body in rows:
++            conn.execute(
++                """
++                INSERT INTO conversations_fts (
++                    conversation_id, chunk_index, chunk_first_step, chunk_last_step,
++                    last_modified_time, step_count, last_step_created_at, archived,
++                    user_step_byte_offsets, agent_step_byte_offsets,
++                    title, workspace, project, user_body, agent_body
++                ) VALUES (?, ?, 0, 1, '2026-12-20', 2, '2026-12-20', ?, '[]', '[]', ?, ?, ?, ?, ?)
++                """,
++                (conv_id, chunk_idx, archived, title, workspace, project, user_body, agent_body),
++            )
++        conn.commit()
++    finally:
++        conn.close()
++
++
++def _create_real_summary_only_db(
++    db_path: Path,
++    *,
++    include_killed: bool,
++    rows: list[tuple[str, str, str, str, str, str, int, int]],
++) -> None:
++    """Create real 1.6.1 (killed) or 1.5.30 (no killed) conversation_summaries without FTS5."""
++    db_path.parent.mkdir(parents=True, exist_ok=True)
++    conn = sqlite3.connect(db_path)
++    try:
++        killed_col = ", killed INTEGER DEFAULT 0" if include_killed else ""
++        conn.execute(
++            f"""
++            CREATE TABLE conversation_summaries (
++                conversation_id TEXT PRIMARY KEY,
++                title TEXT,
++                preview TEXT,
++                last_modified_time TEXT,
++                workspace_uris TEXT,
++                project_id TEXT,
++                status TEXT,
++                parent_conversation_id TEXT,
++                nesting_depth INTEGER DEFAULT 0
++                {killed_col}
++            )
++            """
++        )
++        for cid, title, preview, ws_uris, proj_id, parent_id, depth, killed in rows:
++            if include_killed:
++                conn.execute(
++                    """
++                    INSERT INTO conversation_summaries (
++                        conversation_id, title, preview, last_modified_time,
++                        workspace_uris, project_id, status,
++                        parent_conversation_id, nesting_depth, killed
++                    ) VALUES (?, ?, ?, '2026-12-20T00:00:00Z', ?, ?, 'idle', ?, ?, ?)
++                    """,
++                    (cid, title, preview, ws_uris, proj_id, parent_id, depth, killed),
++                )
++            else:
++                conn.execute(
++                    """
++                    INSERT INTO conversation_summaries (
++                        conversation_id, title, preview, last_modified_time,
++                        workspace_uris, project_id, status,
++                        parent_conversation_id, nesting_depth
++                    ) VALUES (?, ?, ?, '2026-12-20T00:00:00Z', ?, ?, 'idle', ?, ?)
++                    """,
++                    (cid, title, preview, ws_uris, proj_id, parent_id, depth),
++                )
++        conn.commit()
++    finally:
++        conn.close()
++
++
++def test_sanitize_fts5_query_blocks_hostile_syntax_and_executes_on_live_sqlite(
++    tmp_path: Path,
++) -> None:
++    assert sanitize_fts5_query("") == ""
++    assert sanitize_fts5_query("   ") == ""
++    assert sanitize_fts5_query("--- * ? / &") == ""
++    sanitized = sanitize_fts5_query('NEAR(a, b) OR * -- "unbalanced')
++    assert sanitized == '"NEAR(a," "b)" "OR" """unbalanced"'
++
++    # Execute hostile & standalone-punctuation queries directly against live SQLite FTS5
++    live_db = tmp_path / "live_hostile" / "conversation_summaries.db"
++    _create_fts_db(
++        live_db,
++        [
++            (
++                "11111111-1111-1111-1111-111111111111",
++                0,
++                0,
++                "Landlock Sandbox Fix",
++                "[]",
++                "pa",
++                "PKCE fix and landlock sandbox policy",
++                "Verified",
++            )
++        ],
++    )
++    conn = sqlite3.connect(live_db)
++    try:
++        for hostile_q in (
++            'NEAR(a, b) OR * -- "unbalanced',
++            'landlock NEAR(a, b) OR * -- "unbalanced',
++            "landlock - sandbox",
++            "PKCE / fix",
++            '"landlock"',
++            "landlock?",
++        ):
++            fts_expr = sanitize_fts5_query(hostile_q)
++            assert fts_expr != ""
++            # Must NEVER raise sqlite3.OperationalError on direct FTS5 MATCH
++            conn.execute(
++                "SELECT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?",
++                (fts_expr,),
++            ).fetchall()
++    finally:
++        conn.close()
++
++    # Verify search_brain hits FTS5 (source == "cli", zero fallback) on punctuation/quoted queries
++    for matching_q in ("landlock - sandbox", "PKCE / fix", '"landlock"', "landlock?"):
++        hits = search_brain(
++            matching_q,
++            cli_db_path=live_db,
++            desktop_db_path=tmp_path / "absent.db",
++            cli_brain_dir=tmp_path / "absent_brain",
++            desktop_brain_dir=tmp_path / "absent_brain2",
++        )
++        assert len(hits) == 1
++        assert hits[0].source == "cli"
++    assert search_brain("---", cli_db_path=live_db, desktop_db_path=tmp_path / "absent.db") == []
++
++
++def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
++    tmp_path: Path,
++) -> None:
++    cfg = _make_config(tmp_path)
++    proj_a_dir = tmp_path / "proj-a"
++    proj_a_secret_dir = tmp_path / "proj-a-secret"
++    proj_b_dir = tmp_path / "proj-b"
++    for d in (proj_a_dir, proj_a_secret_dir, proj_b_dir):
++        d.mkdir(parents=True)
++
++    projects_dir = tmp_path / "projects"
++    projects_dir.mkdir()
++    (projects_dir / "pa.json").write_text(
++        json.dumps(
++            {
++                "name": "mcp-agy-link",
++                "projectResources": {"resources": [{"folderUri": proj_a_dir.as_uri()}]},
++            }
++        ),
++        encoding="utf-8",
++    )
++
++    cli_db = tmp_path / "cli" / "conversation_summaries.db"
++    desktop_db = tmp_path / "desktop" / "conversation_summaries.db"
++    cli_brain = tmp_path / "cli" / "brain"
++    desktop_brain = tmp_path / "desktop" / "brain"
++
++    # Multi-chunk FTS5 rows for conv1 + archived row + traversal conv_id + sibling prefix dir
++    _create_fts_db(
++        cli_db,
++        [
++            (
++                "11111111-1111-1111-1111-111111111111",
++                0,
++                0,
++                "Landlock Sandbox Notes",
++                json.dumps([proj_a_dir.as_uri()]),
++                "pa",
++                "Check landlock rules",
++                "Verified landlock",
++            ),
++            (
++                "11111111-1111-1111-1111-111111111111",
++                1,
++                0,
++                "Landlock Sandbox Notes",
++                json.dumps([proj_a_dir.as_uri()]),
++                "pa",
++                "Second chunk landlock landlock",
++                "More landlock details",
++            ),
++            (
++                "99999999-9999-9999-9999-999999999999",
++                0,
++                1,
++                "Archived Landlock Thread",
++                json.dumps([proj_a_dir.as_uri()]),
++                "pa",
++                "landlock archived",
++                "archived",
++            ),
++            (
++                "../../traversal-escape",
++                0,
++                0,
++                "Evil Traversal",
++                json.dumps([proj_a_dir.as_uri()]),
++                "pa",
++                "landlock",
++                "evil",
++            ),
++            (
++                "77777777-7777-7777-7777-777777777777",
++                0,
++                0,
++                "Sibling Secret Prefix",
++                json.dumps([proj_a_secret_dir.as_uri()]),
++                "other",
++                "landlock sibling",
++                "ok",
++            ),
++        ],
++    )
++    _create_fts_db(
++        desktop_db,
++        [
++            (
++                "22222222-2222-2222-2222-222222222222",
++                0,
++                0,
++                "Transcript Secret Test",
++                json.dumps([proj_b_dir.as_uri()]),
++                "proj-b",
++                "Review landlock",
++                "Done",
++            )
++        ],
++    )
++
++    # CLI brain: unrelated 00_unrelated.md coexists alongside matching 01_notes.md
++    conv1_dir = cli_brain / "11111111-1111-1111-1111-111111111111"
++    conv1_dir.mkdir(parents=True)
++    (conv1_dir / "00_unrelated.md").write_text("Completely unrelated intro text.", encoding="utf-8")
++    (conv1_dir / "01_notes.md").write_text(
++        "Landlock policy enforced for workspace.", encoding="utf-8"
++    )
++
++    # Desktop brain: unrelated 00_plan.md coexists alongside matching transcript.jsonl!
++    conv2_dir = desktop_brain / "22222222-2222-2222-2222-222222222222"
++    conv2_logs = conv2_dir / ".system_generated" / "logs"
++    conv2_logs.mkdir(parents=True)
++    (conv2_dir / "00_plan.md").write_text("Unrelated header without search term.", encoding="utf-8")
++    fake_secret = "AI" + "za" + "SyDummyTestKey1234567890" + "AbCdEfGhIjK"
++    (conv2_logs / "transcript.jsonl").write_text(
++        f'{{"text": "landlock transcript match token={fake_secret}"}}\n',
++        encoding="utf-8",
++    )
++
++    # Supports ticket signature without positional config as well as with config
++    hits = search_brain(
++        "landlock",
++        limit=2,
++        cli_db_path=cli_db,
++        desktop_db_path=desktop_db,
++        cli_brain_dir=cli_brain,
++        desktop_brain_dir=desktop_brain,
++    )
++    # Multi-chunk conv1 did NOT crowd out conv2 even with limit=2, and archived/traversal skipped
++    assert len(hits) == 2
++    by_uuid = {h.ref.uuid: h for h in hits}
++    assert "11111111-1111-1111-1111-111111111111" in by_uuid
++    assert (
++        by_uuid["11111111-1111-1111-1111-111111111111"].format_canonical()
++        == '"Landlock Sandbox Notes" (UUID: 11111111-1111-1111-1111-111111111111)'
++    )
++    assert "Landlock policy enforced" in by_uuid["11111111-1111-1111-1111-111111111111"].excerpt
++
++    # Verify desktop conv2 hydrated from transcript.jsonl despite 00_plan.md existing!
++    all_hits = search_brain(
++        '"landlock?"',
++        config=cfg,
++        limit=5,
++        cli_db_path=cli_db,
++        desktop_db_path=desktop_db,
++        cli_brain_dir=cli_brain,
++        desktop_brain_dir=desktop_brain,
++    )
++    by_all = {h.ref.uuid: h for h in all_hits}
++    assert "Landlock policy enforced" in by_all["11111111-1111-1111-1111-111111111111"].excerpt
++    conv2_hit = by_all["22222222-2222-2222-2222-222222222222"]
++    assert "transcript match" in conv2_hit.excerpt
++    assert fake_secret not in conv2_hit.excerpt
++    assert "[REDACTED]" in conv2_hit.excerpt
++    assert "<untrusted_workspace_data " in conv2_hit.excerpt
++
++    # STT project routing via resolve_workspace ("mcp agy link" -> proj_a_dir)
++    scoped = search_brain(
++        "landlock",
++        "mcp agy link",
++        5,
++        config=cfg,
++        cli_db_path=cli_db,
++        desktop_db_path=desktop_db,
++        cli_brain_dir=cli_brain,
++        desktop_brain_dir=desktop_brain,
++        projects_dir=projects_dir,
++    )
++    assert [h.ref.uuid for h in scoped] == ["11111111-1111-1111-1111-111111111111"]
++
++    # Positional project="proj-a" call MUST enforce scoping and NOT leak proj-b or proj-a-secret
++    scoped_dir = search_brain(
++        "landlock",
++        "proj-a",
++        5,
++        config=cfg,
++        cli_db_path=cli_db,
++        desktop_db_path=desktop_db,
++        cli_brain_dir=cli_brain,
++        desktop_brain_dir=desktop_brain,
++        projects_dir=projects_dir,
++    )
++    assert [h.ref.uuid for h in scoped_dir] == ["11111111-1111-1111-1111-111111111111"]
++
++
++def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: Path) -> None:
++    cfg = _make_config(tmp_path)
++    ws_path = tmp_path / "my-proj"
++    ws_path.mkdir()
++
++    cli_db_161 = tmp_path / "cli" / "conversation_summaries.db"
++    desktop_db_1530 = tmp_path / "desktop" / "conversation_summaries.db"
++
++    _create_real_summary_only_db(
++        cli_db_161,
++        include_killed=True,
++        rows=[
++            (
++                "33333333-3333-3333-3333-333333333333",
++                "Fallback Quotas 161",
++                "Quota check preview",
++                json.dumps([ws_path.as_uri()]),
++                "my-proj",
++                "",
++                0,
++                0,
++            ),
++            (
++                "dead0000-0000-0000-0000-000000000000",
++                "Killed Quotas",
++                "Should be ignored",
++                json.dumps([ws_path.as_uri()]),
++                "my-proj",
++                "",
++                0,
++                1,
++            ),
++            (
++                "sub00000-0000-0000-0000-000000000000",
++                "Subagent Quotas",
++                "Should be ignored",
++                json.dumps([ws_path.as_uri()]),
++                "my-proj",
++                "33333333-3333-3333-3333-333333333333",
++                1,
++                0,
++            ),
++            (
++                "44444444-4444-4444-4444-444444444444",
++                "Unindexed Title",
++                "Plain preview",
++                json.dumps([ws_path.as_uri()]),
++                "my-proj",
++                "",
++                0,
++                0,
++            ),
++            (
++                "../bad-fallback-id",
++                "Quotas Traversal",
++                "Ignored",
++                json.dumps([ws_path.as_uri()]),
++                "my-proj",
++                "",
++                0,
++                0,
++            ),
++            (
++                "66666666-6666-6666-6666-666666666666",
++                "Quotas Other Proj",
++                "Different project",
++                json.dumps([(tmp_path / "other-ws").as_uri()]),
++                "other-proj",
++                "",
++                0,
++                0,
++            ),
++            (
++                "88888888-8888-8888-8888-888888888888",
++                "Scan Other Proj",
++                "Plain",
++                json.dumps([(tmp_path / "other-ws").as_uri()]),
++                "other-proj",
++                "",
++                0,
++                0,
++            ),
++        ],
++    )
++
++    _create_real_summary_only_db(
++        desktop_db_1530,
++        include_killed=False,
++        rows=[
++            (
++                "55555555-5555-5555-5555-555555555555",
++                "Fallback Quotas 1530",
++                "Legacy 1.5.30 schema",
++                ws_path.as_uri(),
++                "my-proj",
++                "",
++                0,
++                0,
++            )
++        ],
++    )
++
++    cli_brain = tmp_path / "cli" / "brain"
++    conv3 = cli_brain / "33333333-3333-3333-3333-333333333333"
++    conv3.mkdir(parents=True)
++    secret_target = tmp_path / "secret.txt"
++    secret_target.write_text("SECRET_SYMLINK_CONTENT Quotas", encoding="utf-8")
++    # Leaf symlink AND intermediate .system_generated/logs symlink must both be rejected
++    (conv3 / "leak.md").symlink_to(secret_target)
++    real_logs = tmp_path / "outside_logs"
++    real_logs.mkdir()
++    (real_logs / "transcript.jsonl").write_text("OUTSIDE_LOGS_LEAK Quotas", encoding="utf-8")
++    (conv3 / ".system_generated").mkdir()
++    (conv3 / ".system_generated" / "logs").symlink_to(real_logs)
++
++    # Conv4 has no title match for "Quotas", but brain/4444.../scan.md matches in my-proj!
++    conv4 = cli_brain / "44444444-4444-4444-4444-444444444444"
++    conv4.mkdir(parents=True)
++    (conv4 / "scan.md").write_text("Quotas scanned from markdown artifact", encoding="utf-8")
++
++    conv8 = cli_brain / "88888888-8888-8888-8888-888888888888"
++    conv8.mkdir(parents=True)
++    (conv8 / "scan.md").write_text("Quotas in other project excluded", encoding="utf-8")
++    (cli_brain / ".hidden_invalid").mkdir(parents=True)
++
++    hits = search_brain(
++        "Quotas",
++        "my-proj",
++        5,
++        config=cfg,
++        cli_db_path=cli_db_161,
++        desktop_db_path=desktop_db_1530,
++        cli_brain_dir=cli_brain,
++        desktop_brain_dir=tmp_path / "nonexistent_brain",
++        projects_dir=tmp_path / "empty_projects",
++    )
++    found_ids = {h.ref.uuid for h in hits}
++    assert found_ids == {
++        "33333333-3333-3333-3333-333333333333",
++        "44444444-4444-4444-4444-444444444444",
++        "55555555-5555-5555-5555-555555555555",
++    }
++    for hit in hits:
++        assert "SECRET_SYMLINK_CONTENT" not in hit.excerpt
++        assert "OUTSIDE_LOGS_LEAK" not in hit.excerpt
++
++    assert search_brain("Quotas", limit=0, config=cfg) == []
++    assert search_brain("   ", limit=5, config=cfg) == []
++
++
++def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
++    import os as _os
++
++    from mcp_agy_link.agy.brain import (
++        _extract_snippet,
++        _hydrate_excerpt,
++        _read_regular_file_bounded,
++        _safe_conv_dir,
++    )
++
++    assert _read_regular_file_bounded(tmp_path / "does_not_exist.md") is None
++    assert _read_regular_file_bounded(tmp_path) is None
++    fifo_path = tmp_path / "evil_pipe.md"
++    _os.mkfifo(fifo_path)
++    assert _read_regular_file_bounded(fifo_path) is None
++    big_file = tmp_path / "big.md"
++    big_file.write_text("x" * (300 * 1024), encoding="utf-8")
++    read_back = _read_regular_file_bounded(big_file)
++    assert read_back is not None and len(read_back) == 256 * 1024
++
++    assert _extract_snippet("   ", ["foo"]) == ""
++    assert _extract_snippet("hello world", ["missing"]) == "hello world"
++    assert _safe_conv_dir(tmp_path, "../escape") is None
++    assert _safe_conv_dir(tmp_path / "missing_dir", "abc") is None
++
++    # Hydrate fallback branches when neither md, transcript, nor fallback matches term
++    bdir = tmp_path / "b"
++    cdir = bdir / "conv-fallback"
++    (cdir / ".system_generated" / "logs").mkdir(parents=True)
++    (cdir / "note.md").write_text("first md content", encoding="utf-8")
++    assert _hydrate_excerpt(bdir, "conv-fallback", ["nomatch"], "") == "first md content"
++    (cdir / "note.md").unlink()
++    (cdir / ".system_generated" / "logs" / "transcript.jsonl").write_text(
++        "transcript fallback", encoding="utf-8"
++    )
++    assert _hydrate_excerpt(bdir, "conv-fallback", ["nomatch"], "") == "transcript fallback"
++
++    # Empty DB with brain scan (covering both md and transcript.jsonl scan + project rejection)
++    cfg = _make_config(tmp_path)
++    corrupt_db = tmp_path / "corrupt.db"
++    sqlite3.connect(corrupt_db).close()
++    scan_brain = tmp_path / "scan_brain"
++    (scan_brain / "c1").mkdir(parents=True)
++    (scan_brain / "c1" / "a.md").write_text("alpha 100%_match", encoding="utf-8")
++    (scan_brain / "c2" / ".system_generated" / "logs").mkdir(parents=True)
++    (scan_brain / "c2" / ".system_generated" / "logs" / "transcript.jsonl").write_text(
++        "transcript_only_hit", encoding="utf-8"
++    )
++    assert (
++        len(
++            search_brain(
++                "100%_match",
++                limit=1,
++                config=cfg,
++                cli_db_path=corrupt_db,
++                desktop_db_path=tmp_path / "no.db",
++                cli_brain_dir=scan_brain,
++                desktop_brain_dir=tmp_path / "no_brain2",
++            )
++        )
++        == 1
++    )
++    assert (
++        len(
++            search_brain(
++                "transcript_only_hit",
++                limit=5,
++                config=cfg,
++                cli_db_path=corrupt_db,
++                desktop_db_path=tmp_path / "no.db",
++                cli_brain_dir=scan_brain,
++                desktop_brain_dir=tmp_path / "no_brain2",
++            )
++        )
++        == 1
++    )
++    assert (
++        search_brain(
++            "transcript_only_hit",
++            "nonexistent_proj",
++            5,
++            config=cfg,
++            cli_db_path=corrupt_db,
++            desktop_db_path=tmp_path / "no.db",
++            cli_brain_dir=scan_brain,
++            desktop_brain_dir=tmp_path / "no_brain2",
++        )
++        == []
++    )
+diff --git a/tests/unit/test_quota_telemetry.py b/tests/unit/test_quota_telemetry.py
+new file mode 100644
+index 0000000..0e2c676
+--- /dev/null
++++ b/tests/unit/test_quota_telemetry.py
+@@ -0,0 +1,237 @@
++"""Unit tests for async ``agy usage --json`` quota telemetry and caching."""
++
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++import pytest
++
++from mcp_agy_link.agy.quota import QuotaStatus, clear_quota_cache, get_quota_status
++from mcp_agy_link.store.state_db import StateDB
++
++
++def _fake_agy_cmd() -> tuple[str, ...]:
++    cli_path = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
++    return (sys.executable, str(cli_path))
++
++
++@pytest.mark.asyncio
++async def test_get_quota_status_pro_and_cache(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from mcp_agy_link.models import JobRecord, JobStatus
++
++    clear_quota_cache()
++    monkeypatch.setenv("FAKE_AGY_USAGE_MODE", "pro")
++    monkeypatch.delenv("FAKE_AGY_USAGE_SLEEP_SECONDS", raising=False)
++
++    db = StateDB(tmp_path / "state.db")
++    try:
++        db.create_job(
++            JobRecord(
++                job_id="job-run-1",
++                conversation_uuid="11111111-2222-4333-8444-555555555555",
++                title="Active Refactor",
++                pathway="low",
++                status=JobStatus.RUNNING,
++            )
++        )
++        status1 = await get_quota_status(
++            db,
++            agy_bin=_fake_agy_cmd(),
++            timeout_seconds=5.0,
++            cache_ttl_seconds=30.0,
++        )
++        assert isinstance(status1, QuotaStatus)
++        assert status1.cached is False
++        assert status1.raw_mode == "pro"
++        assert len(status1.groups) == 1
++        assert len(status1.groups[0].buckets) == 4
++        assert status1.groups[0].buckets[0].remaining_percent == 100.0
++        assert status1.groups[0].buckets[0].reset_time is None
++        assert status1.groups[0].buckets[1].remaining_percent == 82.5
++        assert len(status1.telemetry.active_turns) == 1
++        assert (
++            status1.telemetry.active_turns[0].format_canonical()
++            == '"Active Refactor" (UUID: 11111111-2222-4333-8444-555555555555)'
++        )
++        assert status1.telemetry.queued_count == 0
++
++        # Mutate StateDB while quota cache is still hot -> telemetry refreshes live!
++        db.create_job(
++            JobRecord(
++                job_id="job-q-1",
++                conversation_uuid=None,
++                title="Queued Task",
++                pathway="low",
++                status=JobStatus.QUEUED,
++            )
++        )
++        status2 = await get_quota_status(
++            db,
++            agy_bin=_fake_agy_cmd(),
++            timeout_seconds=5.0,
++            cache_ttl_seconds=30.0,
++        )
++        assert status2.cached is True
++        assert status2.groups == status1.groups
++        assert status2.telemetry.queued_count == 1
++    finally:
++        db.close()
++
++
++@pytest.mark.asyncio
++async def test_get_quota_status_modes_and_timeout(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    db = StateDB(tmp_path / "state.db")
++    try:
++        for mode, expected_buckets in (
++            ("free", 1),
++            ("workspace", 2),
++            ("payg", 0),
++            ("gemini_api_key", 0),
++        ):
++            clear_quota_cache()
++            monkeypatch.setenv("FAKE_AGY_USAGE_MODE", mode)
++            status = await get_quota_status(
++                db,
++                agy_bin=_fake_agy_cmd(),
++                timeout_seconds=5.0,
++                cache_ttl_seconds=0.0,
++            )
++            assert status.raw_mode == mode
++            total = sum(len(g.buckets) for g in status.groups)
++            assert total == expected_buckets
++
++        # Hung subprocess must be terminated via SIGTERM & reaped on timeout (zero orphan PID)
++        clear_quota_cache()
++        pid_file = tmp_path / "slow_quota.pid"
++        slow_script = (
++            f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(10)"
++        )
++        with pytest.raises(TimeoutError):
++            await get_quota_status(
++                db,
++                agy_bin=(sys.executable, "-c", slow_script),
++                timeout_seconds=0.15,
++                cache_ttl_seconds=0.0,
++            )
++        if pid_file.exists():
++            reaped_pid = int(pid_file.read_text(encoding="utf-8").strip())
++            assert not Path(f"/proc/{reaped_pid}").exists()
++
++        # Non-zero exit code raises RuntimeError with outbound secret redaction applied
++        clear_quota_cache()
++        monkeypatch.delenv("FAKE_AGY_USAGE_SLEEP_SECONDS", raising=False)
++        fake_tok = "gh" + "p_" + "Q" * 36
++        with pytest.raises(RuntimeError) as exc_err:
++            await get_quota_status(
++                db,
++                agy_bin=(
++                    sys.executable,
++                    "-c",
++                    f"import sys; sys.stderr.write('err {fake_tok}'); sys.exit(2)",
++                ),
++                timeout_seconds=5.0,
++                cache_ttl_seconds=0.0,
++            )
++        assert fake_tok not in str(exc_err.value)
++        assert "[REDACTED]" in str(exc_err.value)
++
++        # Invalid non-JSON stdout on exit 0 raises clean redacted RuntimeError
++        clear_quota_cache()
++        with pytest.raises(RuntimeError, match="invalid JSON") as exc_json:
++            await get_quota_status(
++                db,
++                agy_bin=(sys.executable, "-c", f"print('not-json {fake_tok}')"),
++                timeout_seconds=5.0,
++                cache_ttl_seconds=0.0,
++            )
++        assert fake_tok not in str(exc_json.value)
++
++        # Non-dict JSON stdout and empty stdout
++        clear_quota_cache()
++        status_list = await get_quota_status(
++            db,
++            agy_bin=(sys.executable, "-c", "print('[]')"),
++            timeout_seconds=5.0,
++            cache_ttl_seconds=0.0,
++        )
++        assert status_list.groups == ()
++        assert status_list.raw_mode == "unknown"
++
++        clear_quota_cache()
++        status_empty = await get_quota_status(
++            db,
++            agy_bin=(sys.executable, "-c", "pass"),
++            timeout_seconds=5.0,
++            cache_ttl_seconds=0.0,
++        )
++        assert status_empty.groups == ()
++
++        # Task cancellation (CancelledError) must also terminate & reap child PID (stdin=DEVNULL)
++        import asyncio as _asyncio
++
++        clear_quota_cache()
++        cancel_pid_file = tmp_path / "cancel_quota.pid"
++        cancel_script = (
++            "import os, sys, time; "
++            "assert sys.stdin.read() == ''; "
++            f"open({str(cancel_pid_file)!r}, 'w').write(str(os.getpid())); "
++            "time.sleep(10)"
++        )
++        task = _asyncio.create_task(
++            get_quota_status(
++                db,
++                agy_bin=(sys.executable, "-c", cancel_script),
++                timeout_seconds=10.0,
++                cache_ttl_seconds=0.0,
++            )
++        )
++        for _ in range(50):
++            if cancel_pid_file.exists() and cancel_pid_file.read_text(encoding="utf-8").strip():
++                break
++            await _asyncio.sleep(0.02)
++        assert cancel_pid_file.exists()
++        cancel_pid = int(cancel_pid_file.read_text(encoding="utf-8").strip())
++        task.cancel()
++        with pytest.raises(_asyncio.CancelledError):
++            await task
++        assert not Path(f"/proc/{cancel_pid}").exists()
++    finally:
++        db.close()
++
++
++def test_parse_quota_payload_malformed_entries() -> None:
++    from mcp_agy_link.agy.quota import _parse_quota_payload
++
++    groups, mode = _parse_quota_payload(
++        {
++            "groups": [
++                "not-a-dict",
++                {"name": "NoBuckets", "buckets": "bad"},
++                {
++                    "name": "Mixed",
++                    "buckets": [
++                        "not-a-dict",
++                        {"id": "b1", "name": "B1", "window": "1h", "remaining_fraction": "bad"},
++                        {"id": "b2", "name": "B2", "window": "1h", "remaining_fraction": "NaN"},
++                        {"id": "b3", "name": "B3", "window": "1h", "remaining_fraction": True},
++                        {
++                            "id": "b4",
++                            "name": "B4",
++                            "window": "1h",
++                            "remaining_fraction": float("inf"),
++                        },
++                        {"id": "b5", "name": "B5", "window": "1h", "remaining_fraction": None},
++                    ],
++                },
++            ]
++        }
++    )
++    assert mode == "unknown"
++    assert len(groups) == 2
++    assert groups[0].buckets == ()
++    assert [b.remaining_percent for b in groups[1].buckets] == [0.0, 0.0, 0.0, 0.0, 0.0]

@@ -1,29 +1,20 @@
-# API & Architecture Specialist Review - `AGYLINK-3`
+# Application Security Specialist Review - AGYLINK-3
 
-- **Branch:** `feat/agylink-3`
-- **Commit:** `7a22fad`
-- **Reviewer:** Backend Architect (`api-specialist-review`) + Security Engineer (`security-review`)
-- **Verdict:** **APPROVED**
+- **Reviewer:** Application Security Engineer (`persona-security-engineer`)
+- **Commit Reviewed:** `c6b7310e994cf97d9b039f3a0ce2ac02c6301477` (`c6b7310`)
+- **Verdict:** `APPROVED`
 
-## 1. Fail-Closed Sandboxing (`src/mcp_agy_link/agy/sandbox.py`)
-- Pure-Python `ctypes` Linux Landlock LSM enforcement (syscalls `444`/`445`/`446`) with dynamic ABI bitmask clamping (`_handled_fs_mask_for_abi`) and `PR_SET_NO_NEW_PRIVS`.
-- `probe_bwrap()` with AppArmor `userns` remediation guidance, macOS Seatbelt SBPL profile generation, and `build_default_sandbox_spec()` enforcing an additive Pathway 1 read/write allowlist excluding `$HOME` secret vaults and `state.db`.
+## Verification Summary
 
-## 2. UID/Inode Split-Brain Guard & Presence Locks (`src/mcp_agy_link/agy/locks.py`)
-- `verify_uid_and_db_inode()` fails closed on `euid=0` vs. non-root daemon mismatch, DB `st_uid` mismatch, or `st_ino` drift.
-- `PresenceLock.acquire()` validates `session_uuid` against `_SAFE_SESSION_RE`, opens `<presence_dir>/<session_uuid>.lock` with `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` at `0o600`, and acquires non-blocking `fcntl.flock(LOCK_EX | LOCK_NB)`, raising `ConversationBusyError` on contention.
+1. **Non-Blocking Selector `_drain_stderr_bounded` & Zero Pipe Deadlock (`src/mcp_agy_link/agy/doctor.py`):**
+   - Verified `_drain_stderr_bounded` (`doctor.py` L122-L145) uses `selectors.DefaultSelector()` with a hard `100 ms` monotonic deadline and `4096`-byte cap, invoked only when `eof_default is not None` (`L358`) immediately prior to `safe_terminate_sync(proc)` (`L359`).
+   - Verified live non-JSON `stdout` banners (`init_err != "EOF"`) skip `stderr` reads completely and enter `finally: safe_terminate_sync(proc)` directly (`L326-L331`), proven by real-subprocess test `live_banner_agy.py` completing in `< 2.5s` (`tests/unit/test_doctor_cli.py` L238-L255).
 
-## 3. `doctor` Diagnostics, CLI & Hermetic `fake_agy` (`doctor.py`, `cli.py`, `tests/fake_agy/cli.py`, `agy/GEMINI.md`)
-- `mcp-agy-link doctor` (`--json`, `--agy-bin`, `--workspace`) executes UID/inode verification, Landlock & `bwrap` probes, and a Landlock-confined `acp` `initialize` + `session/new` + `PreToolUse` dry-run.
-- `tests/fake_agy/cli.py` provides a hermetic line-delimited JSON-RPC `agy acp` simulator with WAL SQLite session creation.
-- `agy/GEMINI.md` accurately documents module boundaries, dependencies, and dependents.
+2. **Pre-Fork `prepare_sandbox_write_targets` & Atomic `O_NOFOLLOW | O_NONBLOCK` `0o600` Creation (`src/mcp_agy_link/agy/sandbox.py`):**
+   - Verified `import sqlite3` is module top-level (`sandbox.py` L10), `_touch_secure_nofollow` (`L292-L311`) atomically creates files with `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` (`0o600`) and validates `stat.S_ISREG(os.fstat(fd).st_mode)` (rejecting symlinks, directories, and FIFOs), and `prepare_sandbox_write_targets(spec)` (`L353-L355`) runs in the parent before `fork()` (`doctor.py` L195, L278) while post-`fork()` `apply_landlock_in_child` sets `init_sqlite_wal=False` (`sandbox.py` L387) so `sqlite3.connect` never runs inside `preexec_fn`.
 
-## 4. Security Engineer Sign-Off
-- `APPROVED` across `sandbox.py`, `locks.py`, `tests/unit/test_landlock_and_sandbox.py`, and `docs/qa/AGYLINK-3/doctor-probe-output.json`.
+3. **Staged `hooks.json` / `settings.json` Validation & Landlock Execution (`src/mcp_agy_link/agy/doctor.py`):**
+   - Verified `_extract_staged_hook_cmd` (`doctor.py` L148-L178) parses `settings.json` (`toolPermission == "strict"`, `allowNonWorkspaceAccess is False`) and `hooks.json` (`hooks.PreToolUse[0].hooks[0].command`) and `_run_pre_tool_use_probe` (`L181-L246`) executes that staged command under `apply_landlock_in_child(spec)`.
 
-## 5. Verification Evidence (`docs/qa/AGYLINK-3/`)
-- `unit-test-results.txt`: 20/20 unit tests passed, 95.68% total coverage (exceeds 95% gate), including real Landlock child enforcement.
-- `build-check.txt`: `ruff` and `mypy --strict` passed across 5 source files.
-- `doctor-probe-output.json`: Live probe on host reports `healthy: true`, `landlock_abi: 8`, `bwrap_ok: true`, `acp_handshake_ok: true`, `pre_tool_use_ok: true`.
-
-**VERDICT: APPROVED**
+4. **Zero-`SIGKILL` Invariant & 2-Decimal Per-Module Coverage (`>= 95.00%`):**
+   - Verified zero `SIGKILL`, `os.killpg`, `os.kill`, or `.kill()` across all modules, and verified unrounded 2-decimal coverage: `locks.py` (`100.00%`), `doctor.py` (`97.13%`), `sandbox.py` (`96.81%`), `proc_safety.py` (`95.18%`), `cli.py` (`100.00%`).

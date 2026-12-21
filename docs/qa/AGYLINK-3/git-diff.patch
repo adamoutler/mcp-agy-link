@@ -1,40 +1,86 @@
 diff --git a/src/mcp_agy_link/agy/GEMINI.md b/src/mcp_agy_link/agy/GEMINI.md
 new file mode 100644
-index 0000000..e25fa4d
+index 0000000..517c43b
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/GEMINI.md
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,25 @@
 +# GEMINI.md - `mcp_agy_link.agy`
 +
 +## What This Module Is
 +`mcp_agy_link.agy` implements the local Antigravity (`agy`) runtime boundary:
-+- `sandbox.py`: Fail-closed Landlock LSM (`ctypes` syscalls 444/445/446 with dynamic ABI bitmask clamping), `bwrap` user-namespace probing with AppArmor remediation, macOS Seatbelt SBPL generation, and `build_default_sandbox_spec` (Pathway 1 additive allowlist).
-+- `locks.py`: `$UID` / DB owner / `st_ino` split-brain verification (`verify_uid_and_db_inode`) and non-blocking exclusive BSD `flock` presence locks (`PresenceLock`).
-+- `doctor.py`: Runtime diagnostics (`run_doctor`, `DoctorReport`) executing UID/inode checks, Landlock & bwrap probes, and a Landlock-confined `acp` JSON-RPC handshake + `PreToolUse` dry-run.
++- `proc_safety.py`: Centralized Zero-`SIGKILL`, Zero-`os.killpg` direct-child process termination (`validate_live_child_pid`, `safe_terminate_sync`, `safe_terminate_async`) requiring real `subprocess.Popen` / `asyncio.subprocess.Process` handles with `type(pid) is int and pid > 1 and pid not in (os.getpid(), os.getppid())` and executing `stdin.close()` (EOF) followed by direct-child `proc.terminate()` (`SIGTERM` only).
++- `sandbox.py`: Fail-closed Landlock LSM (`ctypes` syscalls 444/445/446 with dynamic ABI bitmask clamping and `O_NOFOLLOW`), `bwrap` user-namespace probing with AppArmor remediation, macOS Seatbelt SBPL generation, and `build_default_sandbox_spec` (Pathway 1 additive allowlist).
++- `locks.py`: `$UID` / DB owner / `st_ino` split-brain verification (`verify_uid_and_db_inode`) and non-blocking exclusive BSD `flock` presence locks (`PresenceLock`, `0o700` dir, `0o600` lockfile, `O_NOFOLLOW | O_CLOEXEC`).
++- `doctor.py`: Runtime diagnostics (`run_doctor`, `DoctorReport`) executing UID/inode checks, Landlock & bwrap probes, and a Landlock-confined `acp` JSON-RPC handshake + verified `PreToolUse` sentinel probe with `safe_terminate_sync` timeout handling.
++- `catalog.py`: Default-folder + STT-tolerant project discovery (`discover_projects`, `resolve_workspace`), dual-home read-only `conversation_summaries.db` catalog (`open_readonly_summary_db`, `list_conversations`), and shared deterministic new-vs-existing conversation resolver (`resolve_conversation`).
++- `brain.py`: Dual-home read-only SQLite FTS5 search (`search_brain`, `sanitize_fts5_query`) with `LIKE` + `O_NOFOLLOW` `brain/<uuid>/*.md` fallback and `transcript.jsonl` excerpt hydration passed through `redact()` + `wrap_untrusted()`.
++- `quota.py`: Zero-token `agy usage --json` telemetry (`get_quota_status`, 20s timeout via `safe_terminate_async`, 30s TTL cache) merged with `StateDB.get_runner_telemetry()`.
++- `overlay.py`: Shared-history two-pathway overlay stager (`stage_overlay`, `build_sanitized_child_env`) that never overrides `--gemini-dir` or `--app-data-dir` (`--cli_dir_name` only for `"low"`, `--dangerously-skip-permissions` for `"yolo"`).
 +
 +## What It Depends On
-+- Python stdlib (`ctypes`, `fcntl`, `os`, `subprocess`, `dataclasses`, `pathlib`, `json`, `shlex`).
-+- Local Linux kernel Landlock LSM (or `bwrap` / macOS `sandbox-exec`) and `agy` (or `tests.fake_agy.cli` in hermetic tests).
++- Python stdlib (`asyncio`, `ctypes`, `difflib`, `fcntl`, `json`, `os`, `pathlib`, `shlex`, `sqlite3`, `stat`, `subprocess`, `urllib.parse`).
++- `mcp_agy_link.config`, `mcp_agy_link.models`, `mcp_agy_link.security` (`redact`, `wrap_untrusted`), and `mcp_agy_link.store.state_db` (`StateDB`).
++
++## Security & Sandbox Contracts
++- **Zero-`SIGKILL` & Zero-`os.killpg` Invariant:** No code in `mcp_agy_link.agy` may ever invoke `SIGKILL`, `os.killpg`, `os.kill`, or `.kill()`. All child timeouts route through `proc_safety.py` (`stdin` EOF -> `proc.terminate()` `SIGTERM`).
++- **OAuth Token (`antigravity-oauth-token`):** Landlock permits the `agy` binary itself to access `antigravity-oauth-token` for OAuth refresh, while `overlay.py` `settings.json` + `PreToolUse` `hook_guard.py` block the LLM agent's tools from reading it.
++- **Native Shared History:** `--gemini-dir` and `--app-data-dir` are never passed, keeping all sessions visible in `agy` CLI and `agy remote-control`.
 +
 +## What Depends On It
-+- `mcp_agy_link.cli` (`doctor` subcommand).
-+- Future `runnerd` and Pathway 1 (`send_msg`) execution layers.
++- `mcp_agy_link.cli` (`doctor`, `hook-guard`, and downstream `runnerd`/`stdio`/`up` subcommands).
++- `mcp_agy_link.mcp_server` tools and `runnerd` ACP worker.
 diff --git a/src/mcp_agy_link/agy/__init__.py b/src/mcp_agy_link/agy/__init__.py
 new file mode 100644
-index 0000000..455aade
+index 0000000..f7be9ee
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/__init__.py
-@@ -0,0 +1,36 @@
-+"""Local Antigravity runtime integration: sandboxing, locking, and diagnostics."""
+@@ -0,0 +1,102 @@
++"""Local Antigravity runtime integration: sandboxing, locking, catalog, search, and quota."""
 +
 +from __future__ import annotations
 +
++from mcp_agy_link.agy.brain import BrainSearchHit, sanitize_fts5_query, search_brain
++from mcp_agy_link.agy.catalog import (
++    AmbiguousConversationError,
++    AmbiguousProjectError,
++    CatalogError,
++    ConversationNotFoundError,
++    ConversationSummary,
++    ExistingConversationTarget,
++    NewConversationTarget,
++    ProjectConversationMismatchError,
++    ProjectEntry,
++    UnknownProjectError,
++    discover_projects,
++    list_conversations,
++    open_readonly_summary_db,
++    resolve_conversation,
++    resolve_workspace,
++)
 +from mcp_agy_link.agy.doctor import DoctorReport, run_doctor
 +from mcp_agy_link.agy.locks import (
 +    ConversationBusyError,
 +    PresenceLock,
 +    UidSplitBrainError,
 +    verify_uid_and_db_inode,
++)
++from mcp_agy_link.agy.overlay import (
++    OverlayContext,
++    build_sanitized_child_env,
++    stage_overlay,
++)
++from mcp_agy_link.agy.proc_safety import (
++    UnsafeProcessHandleError,
++    safe_terminate_async,
++    safe_terminate_sync,
++    validate_live_child_pid,
++)
++from mcp_agy_link.agy.quota import (
++    QuotaBucket,
++    QuotaGroup,
++    QuotaStatus,
++    clear_quota_cache,
++    get_quota_status,
 +)
 +from mcp_agy_link.agy.sandbox import (
 +    SandboxError,
@@ -47,43 +93,80 @@ index 0000000..455aade
 +)
 +
 +__all__ = [
++    "AmbiguousConversationError",
++    "AmbiguousProjectError",
++    "BrainSearchHit",
++    "CatalogError",
 +    "ConversationBusyError",
++    "ConversationNotFoundError",
++    "ConversationSummary",
 +    "DoctorReport",
++    "ExistingConversationTarget",
++    "NewConversationTarget",
++    "OverlayContext",
 +    "PresenceLock",
++    "ProjectConversationMismatchError",
++    "ProjectEntry",
++    "QuotaBucket",
++    "QuotaGroup",
++    "QuotaStatus",
 +    "SandboxError",
 +    "SandboxSpec",
 +    "UidSplitBrainError",
++    "UnknownProjectError",
++    "UnsafeProcessHandleError",
 +    "apply_landlock_in_child",
 +    "build_default_sandbox_spec",
++    "build_sanitized_child_env",
 +    "build_seatbelt_profile",
++    "clear_quota_cache",
++    "discover_projects",
++    "get_quota_status",
++    "list_conversations",
++    "open_readonly_summary_db",
 +    "probe_bwrap",
 +    "probe_landlock",
++    "resolve_conversation",
++    "resolve_workspace",
 +    "run_doctor",
++    "safe_terminate_async",
++    "safe_terminate_sync",
++    "sanitize_fts5_query",
++    "search_brain",
++    "stage_overlay",
++    "validate_live_child_pid",
 +    "verify_uid_and_db_inode",
 +]
 diff --git a/src/mcp_agy_link/agy/doctor.py b/src/mcp_agy_link/agy/doctor.py
 new file mode 100644
-index 0000000..4cf3ca5
+index 0000000..2381256
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/doctor.py
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,412 @@
 +"""Runtime diagnostics for mcp-agy-link (`mcp-agy-link doctor`)."""
 +
 +from __future__ import annotations
 +
 +import json
 +import os
++import selectors
 +import shlex
 +import shutil
 +import subprocess
 +import sys
 +import tempfile
++import time
 +from dataclasses import asdict, dataclass
 +from pathlib import Path
 +
 +from mcp_agy_link.agy.locks import UidSplitBrainError, verify_uid_and_db_inode
++from mcp_agy_link.agy.overlay import stage_overlay
++from mcp_agy_link.agy.proc_safety import safe_terminate_sync
 +from mcp_agy_link.agy.sandbox import (
++    SandboxSpec,
++    apply_landlock_in_child,
 +    build_default_sandbox_spec,
++    prepare_sandbox_write_targets,
 +    probe_bwrap,
 +    probe_landlock,
 +)
@@ -126,6 +209,8 @@ index 0000000..4cf3ca5
 +
 +
 +def _check_uid_and_db(cli_db_path: Path) -> tuple[bool, str]:
++    if os.geteuid() == 0:
++        return False, "Refusing to run as root (euid=0)"
 +    if not cli_db_path.exists():
 +        return True, f"DB not yet present at {cli_db_path}"
 +    try:
@@ -135,80 +220,300 @@ index 0000000..4cf3ca5
 +    return True, f"verified {cli_db_path}"
 +
 +
++def _read_rpc_response_by_id(
++    proc: subprocess.Popen[bytes],
++    expected_id: int,
++    deadline: float,
++) -> tuple[dict[str, object] | None, str | None]:
++    """Read newline-delimited JSON-RPC frames until expected_id or deadline."""
++    if proc.stdout is None:
++        return None, "EOF"
++    fd = proc.stdout.fileno()
++    buf = bytearray()
++    sel = selectors.DefaultSelector()
++    sel.register(fd, selectors.EVENT_READ)
++    try:
++        while True:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                return None, "TIMEOUT"
++            events = sel.select(timeout=remaining)
++            if not events:
++                return None, "TIMEOUT"
++            chunk = os.read(fd, 1)
++            if not chunk:
++                return None, "EOF"
++            if chunk == b"\n":
++                raw_line = buf.decode("utf-8", errors="replace").strip()
++                buf.clear()
++                if not raw_line:
++                    continue
++                try:
++                    msg = json.loads(raw_line)
++                except json.JSONDecodeError as exc:
++                    return None, f"invalid JSON-RPC response: {exc}"
++                if not isinstance(msg, dict):
++                    return None, f"invalid JSON-RPC frame: {raw_line}"
++                # Skip JSON-RPC notifications (e.g., session/update) that carry no request id.
++                if "id" not in msg:
++                    continue
++                if msg.get("id") == expected_id:
++                    return msg, None
++            else:
++                buf.extend(chunk)
++    finally:
++        sel.close()
++
++
++def _drain_stderr_bounded(proc: subprocess.Popen[bytes], max_bytes: int = 4096) -> str:
++    """Deadline-bounded (100ms) non-blocking stderr drain via selectors (never hangs)."""
++    if proc.stderr is None or proc.stderr.closed:
++        return ""
++    fd = proc.stderr.fileno()
++    buf = bytearray()
++    deadline = time.monotonic() + 0.1
++    sel = selectors.DefaultSelector()
++    sel.register(fd, selectors.EVENT_READ)
++    try:
++        while len(buf) < max_bytes:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0 or not sel.select(timeout=min(0.05, remaining)):
++                break
++            chunk = os.read(fd, min(1024, max_bytes - len(buf)))
++            if not chunk:
++                break
++            buf.extend(chunk)
++    except (OSError, ValueError):
++        pass
++    finally:
++        sel.close()
++    return buf.decode("utf-8", errors="replace").strip()
++
++
++def _extract_staged_hook_cmd(hooks_file: Path, settings_file: Path) -> list[str] | None:
++    """Parse and validate staged ``settings.json`` and ``hooks.json`` overlay contracts."""
++    try:
++        settings_data = json.loads(settings_file.read_text(encoding="utf-8"))
++        hooks_data = json.loads(hooks_file.read_text(encoding="utf-8"))
++    except (OSError, json.JSONDecodeError):
++        return None
++    if not isinstance(settings_data, dict) or settings_data.get("toolPermission") != "strict":
++        return None
++    if settings_data.get("allowNonWorkspaceAccess") is not False:
++        return None
++    if not isinstance(hooks_data, dict):
++        return None
++    hooks_obj = hooks_data.get("hooks")
++    if not isinstance(hooks_obj, dict):
++        return None
++    pre_list = hooks_obj.get("PreToolUse")
++    if not isinstance(pre_list, list) or not pre_list or not isinstance(pre_list[0], dict):
++        return None
++    inner_hooks = pre_list[0].get("hooks")
++    if not isinstance(inner_hooks, list) or not inner_hooks or not isinstance(inner_hooks[0], dict):
++        return None
++    raw_cmd = inner_hooks[0].get("command")
++    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
++        return None
++    try:
++        parsed = shlex.split(raw_cmd)
++    except ValueError:
++        return None
++    return parsed if parsed else None
++
++
++def _run_pre_tool_use_probe(
++    workspace_root: Path,
++    spec: SandboxSpec,
++    landlock_abi: int,
++    overlay_dir: Path | None,
++) -> bool:
++    """Verify staged hooks.json/settings.json and execute Landlock-confined hook-guard probe."""
++    if overlay_dir is None:
++        return False
++    hooks_file = overlay_dir / "hooks.json"
++    settings_file = overlay_dir / "settings.json"
++    if not hooks_file.is_file() or not settings_file.is_file():
++        return False
++
++    cmd = _extract_staged_hook_cmd(hooks_file, settings_file)
++    if cmd is None:
++        return False
++
++    if landlock_abi >= 1:
++        prepare_sandbox_write_targets(spec)
++    preexec = (lambda: apply_landlock_in_child(spec)) if landlock_abi >= 1 else None
++    src_dir = str(Path(__file__).resolve().parents[2])
++    env = {**os.environ, "PYTHONPATH": src_dir}
++
++    allow_payload = json.dumps({"tool_name": "read_file", "tool_input": {"Path": "README.md"}})
++    deny_payload = json.dumps(
++        {"tool_name": "read_file", "tool_input": {"Path": "~/.ssh/id_ed25519"}}
++    )
++    try:
++        allow_proc = subprocess.run(  # noqa: S603
++            cmd,
++            input=allow_payload,
++            capture_output=True,
++            text=True,
++            timeout=5,
++            env=env,
++            preexec_fn=preexec,
++            check=False,
++        )
++        deny_proc = subprocess.run(  # noqa: S603
++            cmd,
++            input=deny_payload,
++            capture_output=True,
++            text=True,
++            timeout=5,
++            env=env,
++            preexec_fn=preexec,
++            check=False,
++        )
++    except (OSError, subprocess.SubprocessError):
++        return False
++
++    if allow_proc.returncode != 0 or deny_proc.returncode != 0:
++        return False
++    try:
++        allow_dec = json.loads(allow_proc.stdout.strip())
++        deny_dec = json.loads(deny_proc.stdout.strip())
++    except json.JSONDecodeError:
++        return False
++    return (
++        isinstance(allow_dec, dict)
++        and allow_dec.get("decision") == "allow"
++        and isinstance(deny_dec, dict)
++        and deny_dec.get("decision") == "deny"
++    )
++
++
 +def _run_acp_handshake(
 +    agy_bin: str,
 +    workspace_root: Path,
 +    landlock_abi: int,
++    *,
++    handshake_timeout: float = 10.0,
++    overlay_app_data_dir: Path | None = None,
 +) -> tuple[bool, str, bool]:
 +    cmd = shlex.split(agy_bin)
 +    if not cmd:
 +        return False, "empty agy binary command", False
-+    if not Path(cmd[0]).exists() and shutil.which(cmd[0]) is None:
++    resolved_first = shutil.which(cmd[0]) if not Path(cmd[0]).exists() else cmd[0]
++    if resolved_first is None:
 +        return False, f"agy binary not found: {cmd[0]}", False
 +
-+    with tempfile.TemporaryDirectory(prefix="mcp-agy-doctor-") as tmp:
++    with (
++        tempfile.TemporaryDirectory(prefix="mcp-agy-doctor-") as tmp,
++        stage_overlay("low", workspace_root, app_data_dir=overlay_app_data_dir) as overlay_ctx,
++    ):
 +        tmp_path = Path(tmp)
 +        log_file = tmp_path / "doctor-acp.log"
 +        db_file = tmp_path / "conversation_summaries.db"
-+        spec = build_default_sandbox_spec(workspace_root=workspace_root, cache_dir=tmp_path)
++        repo_src = Path(__file__).resolve().parents[2]
++        cmd_read_paths = tuple(
++            Path(tok) for tok in (resolved_first, *cmd[1:], str(repo_src)) if Path(tok).exists()
++        )
++        spec = build_default_sandbox_spec(
++            workspace_root=workspace_root,
++            cache_dir=tmp_path,
++            overlay_dir=overlay_ctx.overlay_dir,
++            extra_read_paths=cmd_read_paths,
++        )
++        if landlock_abi >= 1:
++            prepare_sandbox_write_targets(spec)
 +        env = os.environ.copy()
 +        env["FAKE_AGY_DB_PATH"] = str(db_file)
-+        env["PRE_TOOL_USE_CMD"] = f"{shlex.quote(sys.executable)} -c 'print(\"ok\")'"
 +
-+        preexec = None
-+        if landlock_abi >= 1:
-+            from mcp_agy_link.agy.sandbox import apply_landlock_in_child
-+
-+            def _confine() -> None:
-+                apply_landlock_in_child(spec)
-+
-+            preexec = _confine
-+
-+        full_cmd = [*cmd, "acp", "--process-per-session", "--log-file", str(log_file)]
++        preexec = (lambda: apply_landlock_in_child(spec)) if landlock_abi >= 1 else None
++        full_cmd = [
++            *cmd,
++            "acp",
++            *overlay_ctx.agy_flags,
++            "--process-per-session",
++            "--log-file",
++            str(log_file),
++        ]
 +        try:
-+            proc = subprocess.Popen(
++            proc = subprocess.Popen(  # noqa: S603
 +                full_cmd,
 +                stdin=subprocess.PIPE,
 +                stdout=subprocess.PIPE,
 +                stderr=subprocess.PIPE,
-+                text=True,
 +                env=env,
 +                preexec_fn=preexec,
 +            )
-+        except OSError as exc:
++        except (OSError, subprocess.SubprocessError) as exc:
 +            return False, f"failed to spawn {cmd[0]}: {exc}", False
 +
++        deadline = time.monotonic() + handshake_timeout
++        session_id = "unknown"
++        err_msg: str | None = None
++        eof_default: str | None = None
 +        try:
-+            assert proc.stdin is not None
-+            assert proc.stdout is not None
-+            reqs = (
-+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-+                + "\n"
-+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
-+                + "\n"
-+            )
-+            stdout_data, stderr_data = proc.communicate(input=reqs, timeout=10)
-+        except subprocess.TimeoutExpired:
-+            proc.kill()
-+            proc.wait(timeout=5)
-+            return False, "acp handshake timed out", False
++            stdin_pipe = proc.stdin
++            if stdin_pipe is None:  # pragma: no cover
++                raise BrokenPipeError("acp child stdin unavailable")
++            init_req = {
++                "jsonrpc": "2.0",
++                "id": 1,
++                "method": "initialize",
++                "params": {"protocolVersion": 1, "clientCapabilities": {}},
++            }
++            stdin_pipe.write((json.dumps(init_req) + "\n").encode("utf-8"))
++            stdin_pipe.flush()
 +
-+        lines = [line for line in stdout_data.splitlines() if line.strip()]
-+        if len(lines) < 2:
-+            detail = stderr_data.strip() or f"expected 2 JSON-RPC responses, got {len(lines)}"
-+            return False, detail, False
++            init_resp, init_err = _read_rpc_response_by_id(proc, 1, deadline)
++            if init_err == "TIMEOUT":
++                err_msg = "acp handshake timed out"
++            elif init_resp is None:
++                if init_err and init_err != "EOF":
++                    err_msg = init_err
++                else:
++                    eof_default = "expected 2 JSON-RPC responses, got 0"
++            elif "result" not in init_resp:
++                err_msg = f"JSON-RPC error: {init_resp}"
++            else:
++                sess_req = {
++                    "jsonrpc": "2.0",
++                    "id": 2,
++                    "method": "session/new",
++                    "params": {"cwd": str(workspace_root), "mcpServers": []},
++                }
++                stdin_pipe.write((json.dumps(sess_req) + "\n").encode("utf-8"))
++                stdin_pipe.flush()
 +
-+        try:
-+            init_resp = json.loads(lines[0])
-+            sess_resp = json.loads(lines[1])
-+        except json.JSONDecodeError as exc:
-+            return False, f"invalid JSON-RPC response: {exc}", False
++                sess_resp, sess_err = _read_rpc_response_by_id(proc, 2, deadline)
++                if sess_err == "TIMEOUT":
++                    err_msg = "acp handshake timed out"
++                elif sess_resp is None:
++                    if sess_err and sess_err != "EOF":
++                        err_msg = sess_err
++                    else:
++                        eof_default = "expected 2 JSON-RPC responses, got 1"
++                elif "result" not in sess_resp or not isinstance(sess_resp["result"], dict):
++                    err_msg = f"JSON-RPC error: {sess_resp}"
++                else:
++                    session_id = str(sess_resp["result"].get("sessionId", "unknown"))
++        except BrokenPipeError:
++            eof_default = "acp child closed stdin unexpectedly"
++        finally:
++            stderr_out = _drain_stderr_bounded(proc) if eof_default is not None else ""
++            safe_terminate_sync(proc, eof_wait_seconds=1.5, term_wait_seconds=3.0)
 +
-+        if "result" not in init_resp or "result" not in sess_resp:
-+            return False, f"JSON-RPC error: {lines}", False
++        if err_msg is not None:
++            return False, err_msg, False
++        if eof_default is not None:
++            return False, stderr_out or eof_default, False
 +
-+        session_id = sess_resp["result"].get("sessionId", "unknown")
-+        return True, f"initialize + session/new ok (sessionId={session_id})", True
++        pre_tool_ok = _run_pre_tool_use_probe(
++            workspace_root,
++            spec,
++            landlock_abi,
++            overlay_ctx.overlay_dir,
++        )
++        return True, f"initialize + session/new ok (sessionId={session_id})", pre_tool_ok
 +
 +
 +def run_doctor(
@@ -216,18 +521,26 @@ index 0000000..4cf3ca5
 +    agy_bin: str | None = None,
 +    workspace_root: Path | None = None,
 +    cli_db_path: Path | None = None,
++    handshake_timeout: float = 10.0,
++    overlay_app_data_dir: Path | None = None,
 +) -> DoctorReport:
 +    """Run all runtime, sandbox, and ACP handshake checks."""
 +    ws = (workspace_root or Path.cwd()).resolve()
 +    db_path = cli_db_path or (
 +        Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
 +    )
-+    resolved_bin = agy_bin or shutil.which("agy") or "agy"
++    resolved_bin = agy_bin if agy_bin is not None else (shutil.which("agy") or "agy")
 +
 +    uid_ok, uid_detail = _check_uid_and_db(db_path)
 +    landlock_abi = probe_landlock()
 +    bwrap_ok, bwrap_detail = probe_bwrap()
-+    acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(resolved_bin, ws, landlock_abi)
++    acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(
++        resolved_bin,
++        ws,
++        landlock_abi,
++        handshake_timeout=handshake_timeout,
++        overlay_app_data_dir=overlay_app_data_dir,
++    )
 +
 +    healthy = uid_ok and acp_ok and pre_tool_ok and (sys.platform != "linux" or landlock_abi >= 1)
 +    return DoctorReport(
@@ -244,10 +557,10 @@ index 0000000..4cf3ca5
 +    )
 diff --git a/src/mcp_agy_link/agy/locks.py b/src/mcp_agy_link/agy/locks.py
 new file mode 100644
-index 0000000..c3a515c
+index 0000000..86ef096
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/locks.py
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,118 @@
 +"""UID/inode split-brain guards and non-blocking BSD flock presence locks."""
 +
 +from __future__ import annotations
@@ -256,6 +569,7 @@ index 0000000..c3a515c
 +import fcntl
 +import os
 +import re
++import stat
 +from pathlib import Path
 +from types import TracebackType
 +
@@ -276,18 +590,22 @@ index 0000000..c3a515c
 +    euid: int | None = None,
 +    daemon_owner_uid: int | None = None,
 +    expected_ino: int | None = None,
++    allow_root: bool = False,
 +) -> None:
-+    """Fail closed on root/non-root split-brain, DB UID mismatch, or inode drift."""
++    """Fail closed on root execution, root/non-root split-brain, DB UID mismatch, or inode drift."""
 +    active_euid = os.geteuid() if euid is None else euid
-+    if active_euid == 0 and daemon_owner_uid is not None and daemon_owner_uid != 0:
-+        raise UidSplitBrainError(
-+            f"Refusing to run as root (euid=0) against non-root daemon (uid={daemon_owner_uid})"
-+        )
++    if active_euid == 0 and not allow_root:
++        raise UidSplitBrainError(f"Refusing to run as root (euid=0) against CLI DB {cli_db_path}")
 +
 +    try:
-+        st = cli_db_path.stat()
++        st = os.lstat(cli_db_path)
 +    except OSError as exc:
 +        raise UidSplitBrainError(f"Cannot stat CLI DB {cli_db_path}: {exc}") from exc
++
++    if stat.S_ISLNK(st.st_mode):
++        raise UidSplitBrainError(f"CLI DB {cli_db_path} must not be a symlink")
++    if not stat.S_ISREG(st.st_mode):
++        raise UidSplitBrainError(f"CLI DB {cli_db_path} must be a regular file")
 +
 +    if st.st_uid != active_euid:
 +        raise UidSplitBrainError(
@@ -324,7 +642,7 @@ index 0000000..c3a515c
 +        if not _SAFE_SESSION_RE.fullmatch(session_uuid):
 +            raise ValueError(f"Unsafe session_uuid for presence lock: {session_uuid!r}")
 +
-+        presence_dir.mkdir(parents=True, exist_ok=True)
++        presence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 +        lock_path = presence_dir / f"{session_uuid}.lock"
 +        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
 +        fd = os.open(lock_path, flags, 0o600)
@@ -361,20 +679,127 @@ index 0000000..c3a515c
 +        tb: TracebackType | None,
 +    ) -> None:
 +        self.release()
+diff --git a/src/mcp_agy_link/agy/proc_safety.py b/src/mcp_agy_link/agy/proc_safety.py
+new file mode 100644
+index 0000000..c2f6a32
+--- /dev/null
++++ b/src/mcp_agy_link/agy/proc_safety.py
+@@ -0,0 +1,96 @@
++"""Zero-SIGKILL, zero-killpg direct-child subprocess termination helpers."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import os
++import subprocess
++
++
++class UnsafeProcessHandleError(RuntimeError):
++    """Raised when a process handle fails strict real-instance or PID > 1 validation."""
++
++
++def validate_live_child_pid(pid: object) -> int:
++    """Require an exact Python ``int`` (never ``bool`` or ``MagicMock``) > 1 and != self/parent."""
++    if type(pid) is not int or pid <= 1:
++        raise UnsafeProcessHandleError(
++            f"Refusing to signal unsafe PID {pid!r} (type={type(pid).__name__})"
++        )
++    if pid in (os.getpid(), os.getppid()):
++        raise UnsafeProcessHandleError(f"Refusing to signal self/parent PID {pid}")
++    return pid
++
++
++def safe_terminate_sync(
++    proc: subprocess.Popen[str] | subprocess.Popen[bytes],
++    *,
++    eof_wait_seconds: float = 1.0,
++    term_wait_seconds: float = 3.0,
++) -> bool:
++    """Close stdin (EOF) then send direct-child SIGTERM via proc.terminate() if still alive.
++
++    Never calls os.killpg, os.kill, or proc.kill() (SIGKILL).
++    Returns True if the child exited within the bounded window, False otherwise.
++    """
++    if not isinstance(proc, subprocess.Popen):
++        raise UnsafeProcessHandleError(
++            f"Expected real subprocess.Popen instance, got {type(proc).__name__}"
++        )
++    validate_live_child_pid(proc.pid)
++
++    try:
++        if proc.stdin is not None and not proc.stdin.closed:
++            with contextlib.suppress(OSError, ValueError):
++                proc.stdin.close()
++        if proc.poll() is None and eof_wait_seconds > 0:
++            with contextlib.suppress(subprocess.TimeoutExpired):
++                proc.wait(timeout=eof_wait_seconds)
++        if proc.poll() is None:
++            validate_live_child_pid(proc.pid)
++            with contextlib.suppress(ProcessLookupError, OSError):
++                proc.terminate()
++            if term_wait_seconds > 0:
++                with contextlib.suppress(subprocess.TimeoutExpired):
++                    proc.wait(timeout=term_wait_seconds)
++        return proc.poll() is not None
++    finally:
++        for stream in (proc.stdin, proc.stdout, proc.stderr):
++            if stream is not None and not stream.closed:
++                with contextlib.suppress(OSError, ValueError):
++                    stream.close()
++
++
++async def safe_terminate_async(
++    proc: asyncio.subprocess.Process,
++    *,
++    eof_wait_seconds: float = 2.0,
++    term_wait_seconds: float = 3.0,
++) -> bool:
++    """Async counterpart for asyncio.subprocess.Process (stdin EOF -> SIGTERM only)."""
++    if not isinstance(proc, asyncio.subprocess.Process):
++        raise UnsafeProcessHandleError(
++            f"Expected real asyncio.subprocess.Process instance, got {type(proc).__name__}"
++        )
++    validate_live_child_pid(proc.pid)
++
++    try:
++        if proc.stdin is not None and not proc.stdin.is_closing():
++            proc.stdin.close()
++            with contextlib.suppress(OSError, ConnectionError):
++                await proc.stdin.wait_closed()
++        if proc.returncode is None and eof_wait_seconds > 0:
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(proc.wait(), timeout=eof_wait_seconds)
++        if proc.returncode is None:
++            validate_live_child_pid(proc.pid)
++            with contextlib.suppress(ProcessLookupError, OSError):
++                proc.terminate()
++            if term_wait_seconds > 0:
++                with contextlib.suppress(TimeoutError):
++                    await asyncio.wait_for(proc.wait(), timeout=term_wait_seconds)
++        return proc.returncode is not None
++    finally:
++        if proc.stdin is not None and not proc.stdin.is_closing():
++            proc.stdin.close()
 diff --git a/src/mcp_agy_link/agy/sandbox.py b/src/mcp_agy_link/agy/sandbox.py
 new file mode 100644
-index 0000000..3b21843
+index 0000000..bc6b500
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/sandbox.py
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,457 @@
 +"""Fail-closed Landlock LSM, bwrap, and Seatbelt sandboxing for Pathway 1 (send_msg)."""
 +
 +from __future__ import annotations
 +
++import contextlib
 +import ctypes
 +import os
++import shutil
++import sqlite3
++import stat
 +import subprocess
 +import sys
++import tempfile
 +from dataclasses import dataclass
 +from pathlib import Path
 +
@@ -422,6 +847,21 @@ index 0000000..3b21843
 +    | _FS_TRUNCATE
 +)
 +_WRITE_FILE = _FS_WRITE_FILE | _FS_TRUNCATE
++
++_AGY_WRITABLE_SUBDIRS: tuple[str, ...] = (
++    "conversations",
++    "brain",
++    "annotations",
++    "presence",
++    "cache",
++    "crashes",
++    "implicit",
++    "log",
++    "media_cas",
++    "scratch",
++    "chapter_titles",
++    "updater",
++)
 +
 +_BWRAP_APPARMOR_REMEDIATION = (
 +    "bwrap userns blocked or missing. Install/configure /etc/apparmor.d/bwrap:\n"
@@ -480,6 +920,8 @@ index 0000000..3b21843
 +        return 0
 +    try:
 +        libc = ctypes.CDLL(None, use_errno=True)
++        with contextlib.suppress(AttributeError):
++            libc.syscall.restype = ctypes.c_long
 +        abi = int(
 +            libc.syscall(
 +                _SYS_LANDLOCK_CREATE_RULESET,
@@ -495,9 +937,10 @@ index 0000000..3b21843
 +
 +def probe_bwrap() -> tuple[bool, str]:
 +    """Probe bubblewrap user-namespace execution and return (ok, detail)."""
++    bwrap_bin = shutil.which("bwrap") or "/usr/bin/bwrap"
 +    try:
-+        proc = subprocess.run(
-+            ["bwrap", "--ro-bind", "/", "/", "/bin/true"],
++        proc = subprocess.run(  # noqa: S603
++            [bwrap_bin, "--ro-bind", "/", "/", "/bin/true"],
 +            capture_output=True,
 +            text=True,
 +            timeout=5,
@@ -546,6 +989,7 @@ index 0000000..3b21843
 +    state_dir: Path | None = None,
 +    cache_dir: Path | None = None,
 +    overlay_dir: Path | None = None,
++    extra_read_paths: tuple[Path, ...] = (),
 +) -> SandboxSpec:
 +    """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
 +    home = home_dir if home_dir is not None else Path.home()
@@ -556,10 +1000,28 @@ index 0000000..3b21843
 +    )
 +    _ = state_dir  # Explicitly excluded from read/write allowlists.
 +
-+    agy_cli_dir = home / ".gemini" / "antigravity-cli"
++    gemini_dir = home / ".gemini"
++    agy_cli_dir = gemini_dir / "antigravity-cli"
++
++    expanded_extra_reads: list[Path] = []
++    for extra in extra_read_paths:
++        expanded_extra_reads.append(extra)
++        with contextlib.suppress(OSError):
++            resolved_extra = extra.resolve(strict=True)
++            expanded_extra_reads.append(resolved_extra)
 +
 +    read_candidates: list[Path] = [
 +        workspace_root,
++        home / ".local" / "bin",
++        gemini_dir / "GEMINI.md",
++        gemini_dir / "config",
++        gemini_dir / "skills",
++        gemini_dir / "agents",
++        gemini_dir / "installation_id",
++        gemini_dir / "projects.json",
++        agy_cli_dir / "builtin",
++        agy_cli_dir / "skills",
++        agy_cli_dir / "installation_id",
 +        Path(sys.prefix),
 +        Path(sys.base_prefix),
 +        Path("/usr"),
@@ -567,30 +1029,45 @@ index 0000000..3b21843
 +        Path("/lib"),
 +        Path("/lib64"),
 +        Path("/opt"),
++        Path("/proc"),
++        Path("/sys"),
 +        Path("/etc/resolv.conf"),
 +        Path("/etc/hosts"),
++        Path("/etc/nsswitch.conf"),
++        Path("/etc/localtime"),
 +        Path("/etc/ssl"),
 +        Path("/etc/ca-certificates"),
 +        Path("/etc/ld.so.cache"),
 +        Path("/etc/passwd"),
 +        Path("/etc/group"),
++        *expanded_extra_reads,
 +    ]
 +    if overlay_dir is not None:
 +        read_candidates.append(overlay_dir)
 +
++    # Note on antigravity-oauth-token: Landlock permits the `agy` binary itself
++    # to access `antigravity-oauth-token` (required for `agy acp` auth refresh),
++    # while AGYLINK-6 `settings.json` + `PreToolUse` `hook_guard.py` block the
++    # LLM agent's `read_file` tool from reading it. `agy_cli_dir / "daemon"` and
++    # `$HOME` secret vaults (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.password-store`,
++    # `~/.kube`, `~/.docker`, `state_dir`) remain completely excluded.
 +    write_candidates: list[Path] = [
-+        agy_cli_dir / "conversations",
-+        agy_cli_dir / "brain",
-+        agy_cli_dir / "annotations",
++        *(agy_cli_dir / sub for sub in _AGY_WRITABLE_SUBDIRS),
 +        agy_cli_dir / "antigravity-oauth-token",
++        agy_cli_dir / "antigravity_state.pbtxt",
++        agy_cli_dir / "agyhub_summaries_proto.pb",
++        agy_cli_dir / "last_check.timestamp",
 +        agy_cli_dir / "conversation_summaries.db",
 +        agy_cli_dir / "conversation_summaries.db-wal",
 +        agy_cli_dir / "conversation_summaries.db-shm",
++        agy_cli_dir / "conversation_summaries.db-journal",
 +        cache / "mcp-agy-link" / "acp-logs",
-+        Path("/tmp"),
++        Path(tempfile.gettempdir()),
 +        Path("/dev/null"),
 +        Path("/dev/urandom"),
 +    ]
++    if overlay_dir is not None:
++        write_candidates.append(overlay_dir / "cache")
 +
 +    return SandboxSpec(
 +        workspace_root=workspace_root,
@@ -601,11 +1078,74 @@ index 0000000..3b21843
 +    )
 +
 +
++def _touch_secure_nofollow(path: Path) -> bool:
++    """Atomically pre-create a 0o600 regular file with O_NOFOLLOW; return True if regular."""
++    flags = (
++        os.O_CREAT
++        | os.O_RDWR
++        | os.O_NOFOLLOW
++        | getattr(os, "O_CLOEXEC", 0)
++        | getattr(os, "O_NONBLOCK", 0)
++    )
++    try:
++        fd = os.open(path, flags, 0o600)
++    except OSError:
++        return False
++    try:
++        if not stat.S_ISREG(os.fstat(fd).st_mode):
++            return False
++        os.fchmod(fd, 0o600)
++        return True
++    finally:
++        os.close(fd)
++
++
++def _prepare_pre_landlock_write_targets(
++    write_paths: tuple[Path, ...],
++    *,
++    init_sqlite_wal: bool,
++) -> None:
++    """Pre-create expected writable runtime subdirs and 0o600 SQLite WAL targets.
++
++    When called from the parent process before ``fork()`` (``init_sqlite_wal=True``),
++    initializes missing ``.db`` files into WAL mode after atomic ``O_NOFOLLOW`` ``0o600``
++    creation. Inside a forked ``preexec_fn`` child (``init_sqlite_wal=False``), executes
++    only direct ``os.mkdir`` / ``os.open`` syscalls without touching ``sqlite3.connect``.
++    """
++    for path in write_paths:
++        if path.is_symlink() or path.exists():
++            continue
++        name = path.name
++        parent = path.parent
++        if parent.is_symlink():
++            continue
++        if name in (*_AGY_WRITABLE_SUBDIRS, "acp-logs"):
++            if name == "acp-logs" or parent.is_dir():
++                with contextlib.suppress(OSError):
++                    path.mkdir(parents=True, exist_ok=True)
++        elif name.endswith(".db") and parent.is_dir():
++            if _touch_secure_nofollow(path) and init_sqlite_wal:
++                with contextlib.suppress(OSError, sqlite3.Error):
++                    conn = sqlite3.connect(path)
++                    conn.execute("PRAGMA journal_mode=WAL;")
++                    conn.close()
++        elif (
++            name.endswith(".db-wal") or name.endswith(".db-shm") or name.endswith(".db-journal")
++        ) and parent.is_dir():
++            _touch_secure_nofollow(path)
++
++
++def prepare_sandbox_write_targets(spec: SandboxSpec) -> None:
++    """Parent-safe pre-fork preparation of writable dirs and 0o600 SQLite WAL files."""
++    _prepare_pre_landlock_write_targets(spec.write_paths, init_sqlite_wal=True)
++
++
 +def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access_mask: int) -> None:
-+    """Open path with O_PATH|O_CLOEXEC and attach a Landlock path_beneath rule."""
-+    if not path.exists():
++    """Open path with O_PATH|O_CLOEXEC|O_NOFOLLOW and attach a Landlock path_beneath rule."""
++    try:
++        fd = os.open(path, _O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
++    except FileNotFoundError:
 +        return
-+    fd = os.open(path, _O_PATH | os.O_CLOEXEC)
 +    try:
 +        attr = _LandlockPathBeneathAttr(
 +            allowed_access=ctypes.c_uint64(access_mask),
@@ -633,8 +1173,12 @@ index 0000000..3b21843
 +    if abi < 1:
 +        raise SandboxError("Landlock LSM is unavailable on this host (ABI < 1)")
 +
++    _prepare_pre_landlock_write_targets(spec.write_paths, init_sqlite_wal=False)
++
 +    handled_fs = _handled_fs_mask_for_abi(abi)
 +    libc = ctypes.CDLL(None, use_errno=True)
++    with contextlib.suppress(AttributeError):
++        libc.syscall.restype = ctypes.c_long
 +
 +    ruleset_attr = _LandlockRulesetAttr(handled_access_fs=ctypes.c_uint64(handled_fs))
 +    ruleset_fd = int(
@@ -650,39 +1194,100 @@ index 0000000..3b21843
 +        raise SandboxError(f"landlock_create_ruleset failed: errno={err}")
 +
 +    try:
++        seen_read: set[Path] = set()
 +        for path in spec.read_paths:
-+            if not path.exists():
++            try:
++                resolved = path.resolve(strict=True)
++            except OSError:
 +                continue
-+            mask = (_READ_EXEC_DIR if path.is_dir() else _READ_EXEC_FILE) & handled_fs
-+            _add_path_rule(libc, ruleset_fd, path, mask)
++            if resolved in seen_read:
++                continue
++            seen_read.add(resolved)
++            mask = (_READ_EXEC_DIR if resolved.is_dir() else _READ_EXEC_FILE) & handled_fs
++            _add_path_rule(libc, ruleset_fd, resolved, mask)
 +
++        seen_write: set[Path] = set()
 +        for path in spec.write_paths:
-+            if not path.exists():
++            if path.is_symlink():
++                raise SandboxError(f"Refusing symlinked write_path: {path}")
++            try:
++                resolved = path.resolve(strict=True)
++            except OSError:
 +                continue
-+            if path.is_dir():
++            if resolved in seen_write:
++                continue
++            seen_write.add(resolved)
++            st_mode = resolved.stat().st_mode
++            if stat.S_ISDIR(st_mode):
 +                mask = (_READ_EXEC_DIR | _WRITE_DIR) & handled_fs
++            elif stat.S_ISCHR(st_mode):
++                mask = (_READ_EXEC_FILE | _WRITE_FILE | _FS_IOCTL_DEV) & handled_fs
 +            else:
 +                mask = (_READ_EXEC_FILE | _WRITE_FILE) & handled_fs
-+            _add_path_rule(libc, ruleset_fd, path, mask)
++            _add_path_rule(libc, ruleset_fd, resolved, mask)
 +
 +        if int(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0:
 +            err = ctypes.get_errno()
 +            raise SandboxError(f"prctl(PR_SET_NO_NEW_PRIVS) failed: errno={err}")
 +
-+        if int(libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(ruleset_fd), 0)) != 0:
++        if (
++            int(
++                libc.syscall(
++                    _SYS_LANDLOCK_RESTRICT_SELF,
++                    ctypes.c_int(ruleset_fd),
++                    ctypes.c_uint32(0),
++                )
++            )
++            != 0
++        ):
 +            err = ctypes.get_errno()
 +            raise SandboxError(f"landlock_restrict_self failed: errno={err}")
 +    finally:
 +        os.close(ruleset_fd)
 diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
-index 3329777..09b85dc 100644
---- a/src/mcp_agy_link/cli.py
+new file mode 100644
+index 0000000..d0a9be0
+--- /dev/null
 +++ b/src/mcp_agy_link/cli.py
-@@ -32,7 +32,25 @@ def build_parser() -> argparse.ArgumentParser:
-     )
-     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
-     for name, help_text in _SUBCOMMANDS:
--        subparsers.add_parser(name, help=help_text)
+@@ -0,0 +1,124 @@
++"""Command-line interface dispatcher for mcp-agy-link."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++from collections.abc import Sequence
++from pathlib import Path
++
++from mcp_agy_link import __version__
++
++_SUBCOMMANDS: tuple[tuple[str, str], ...] = (
++    ("doctor", "Verify local Antigravity runtime, permissions, and sandbox readiness."),
++    ("hook-guard", "Run pre-execution hook guard."),
++    ("runnerd", "Start or manage the local async runner daemon."),
++    ("stdio", "Run MCP server over stdio."),
++    ("up", "Start the Streamable HTTP MCP server."),
++    ("pair", "Create or manage a pairing session."),
++    ("auth", "Manage OAuth 2.1 clients and tokens."),
++)
++
++_RUNTIME_CONFIG_SUBCOMMANDS: frozenset[str] = frozenset({"runnerd", "stdio", "up", "pair"})
++
++
++def build_parser() -> argparse.ArgumentParser:
++    """Construct the top-level CLI argument parser."""
++    parser = argparse.ArgumentParser(
++        prog="mcp-agy-link",
++        description="Bridge remote and local AI clients to Google Antigravity.",
++    )
++    parser.add_argument(
++        "--version",
++        action="version",
++        version=f"%(prog)s {__version__}",
++    )
++    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
++    for name, help_text in _SUBCOMMANDS:
 +        sub = subparsers.add_parser(name, help=help_text)
 +        if name == "doctor":
 +            sub.add_argument(
@@ -702,24 +1307,73 @@ index 3329777..09b85dc 100644
 +                default=None,
 +                help="Workspace root to use for the sandboxed ACP probe.",
 +            )
-     return parser
- 
- 
-@@ -43,5 +61,14 @@ def main(argv: Sequence[str] | None = None) -> int:
-     if args.command is None:
-         parser.print_help()
-         return 2
-+    if args.command == "doctor":
-+        from pathlib import Path
++        elif name == "hook-guard":
++            sub.add_argument(
++                "--workspace",
++                type=str,
++                default=".",
++                help="Workspace root directory for path validation.",
++            )
++            sub.add_argument(
++                "--pathway",
++                choices=("low", "yolo"),
++                default="low",
++                help="Execution pathway policy (low or yolo).",
++            )
++        elif name in _RUNTIME_CONFIG_SUBCOMMANDS:
++            sub.add_argument(
++                "--default-dir",
++                type=str,
++                default=None,
++                help="Default workspace directory when project is omitted.",
++            )
++            sub.add_argument(
++                "--no-yolo",
++                action="store_true",
++                default=False,
++                help="Disable the send_msg_yolo pathway.",
++            )
++    return parser
 +
++
++def main(argv: Sequence[str] | None = None) -> int:
++    """CLI entry point returning a process exit code."""
++    parser = build_parser()
++    args = parser.parse_args(list(argv) if argv is not None else None)
++    if args.command is None:
++        parser.print_help()
++        return 2
++    if args.command == "doctor":
 +        from mcp_agy_link.agy.doctor import run_doctor
 +
 +        ws = Path(args.workspace) if args.workspace else None
 +        report = run_doctor(agy_bin=args.agy_bin, workspace_root=ws)
 +        print(report.to_json() if args.json_output else report.to_human())
 +        return 0 if report.healthy else 1
-     print(f"{args.command}: not yet implemented", file=sys.stderr)
-     return 1
++    if args.command == "hook-guard":
++        from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
++
++        raw_stdin = sys.stdin.read()
++        if not raw_stdin.strip():
++            print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
++            return 0
++        try:
++            payload = json.loads(raw_stdin)
++        except json.JSONDecodeError as exc:
++            print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
++            return 0
++        if not isinstance(payload, dict):
++            print(json.dumps({"decision": "deny", "reason": "Hook payload must be a JSON object."}))
++            return 0
++        decision = evaluate_pre_tool_use(
++            payload,
++            workspace_root=Path(args.workspace),
++            pathway=args.pathway,
++        )
++        print(json.dumps(decision))
++        return 0
++    print(f"{args.command}: not yet implemented", file=sys.stderr)
++    return 1
 diff --git a/tests/fake_agy/__init__.py b/tests/fake_agy/__init__.py
 new file mode 100644
 index 0000000..b9ce2c2
@@ -729,10 +1383,10 @@ index 0000000..b9ce2c2
 +"""Fake Antigravity CLI simulator for hermetic unit and doctor tests."""
 diff --git a/tests/fake_agy/cli.py b/tests/fake_agy/cli.py
 new file mode 100644
-index 0000000..519b1fb
+index 0000000..38a6052
 --- /dev/null
 +++ b/tests/fake_agy/cli.py
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,211 @@
 +#!/usr/bin/env python3
 +"""Minimal line-delimited JSON-RPC simulator for `agy acp`."""
 +
@@ -745,6 +1399,7 @@ index 0000000..519b1fb
 +import sqlite3
 +import subprocess
 +import sys
++import time
 +import uuid
 +from pathlib import Path
 +
@@ -754,9 +1409,7 @@ index 0000000..519b1fb
 +    conn = sqlite3.connect(db_path)
 +    try:
 +        conn.execute("PRAGMA journal_mode=WAL")
-+        conn.execute(
-+            "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY)"
-+        )
++        conn.execute("CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY)")
 +        conn.execute(
 +            "INSERT OR REPLACE INTO sessions (session_id) VALUES (?)",
 +            (session_id,),
@@ -827,15 +1480,119 @@ index 0000000..519b1fb
 +    return 0
 +
 +
++def _run_usage(json_output: bool) -> int:
++    sleep_raw = os.environ.get("FAKE_AGY_USAGE_SLEEP_SECONDS")
++    if sleep_raw:
++        time.sleep(float(sleep_raw))
++
++    mode = os.environ.get("FAKE_AGY_USAGE_MODE", "pro")
++    if mode == "free":
++        groups = [
++            {
++                "name": "Free",
++                "buckets": [
++                    {
++                        "id": "weekly",
++                        "name": "Weekly",
++                        "window": "7d",
++                        "remaining_fraction": 0.75,
++                        "reset_time": "2026-12-27T00:00:00Z",
++                    }
++                ],
++            }
++        ]
++    elif mode == "workspace":
++        groups = [
++            {
++                "name": "Google Workspace Team Premium",
++                "buckets": [
++                    {
++                        "id": "team_pro",
++                        "name": "Team Pro",
++                        "window": "5h",
++                        "remaining_fraction": 0.95,
++                        "reset_time": "2026-12-21T04:00:00Z",
++                    },
++                    {
++                        "id": "workspace_credits",
++                        "name": "AI Credits",
++                        "window": "30d",
++                        "remaining_fraction": 0.88,
++                        "reset_time": "2027-01-01T00:00:00Z",
++                    },
++                ],
++            }
++        ]
++    elif mode in ("payg", "gemini_api_key"):
++        groups = []
++    else:
++        groups = [
++            {
++                "name": "Pro",
++                "buckets": [
++                    {
++                        "id": "flash",
++                        "name": "Flash",
++                        "window": "5h",
++                        "remaining_fraction": 1.0,
++                    },
++                    {
++                        "id": "pro",
++                        "name": "Pro",
++                        "window": "5h",
++                        "remaining_fraction": 0.825,
++                        "reset_time": "2026-12-21T03:00:00Z",
++                    },
++                    {
++                        "id": "ultra",
++                        "name": "Ultra",
++                        "window": "7d",
++                        "remaining_fraction": 0.5,
++                        "reset_time": "2026-12-27T00:00:00Z",
++                    },
++                    {
++                        "id": "credits",
++                        "name": "AI Credits",
++                        "window": "30d",
++                        "remaining_fraction": 0.9,
++                        "reset_time": "2027-01-01T00:00:00Z",
++                    },
++                ],
++            }
++        ]
++
++    payload = {
++        "command": {
++            "name": "usage",
++            "data": {
++                "mode": mode,
++                "groups": groups,
++            },
++        }
++    }
++    if json_output:
++        sys.stdout.write(json.dumps(payload) + "\n")
++    else:
++        sys.stdout.write(f"Usage mode: {mode}\n")
++    sys.stdout.flush()
++    return 0
++
++
 +def main(argv: list[str] | None = None) -> int:
 +    parser = argparse.ArgumentParser(prog="fake-agy")
 +    sub = parser.add_subparsers(dest="command")
 +    acp_p = sub.add_parser("acp")
 +    acp_p.add_argument("--process-per-session", action="store_true")
 +    acp_p.add_argument("--log-file", default=None)
++    acp_p.add_argument("--cli_dir_name", default=None)
++    acp_p.add_argument("--dangerously-skip-permissions", action="store_true")
++    usage_p = sub.add_parser("usage")
++    usage_p.add_argument("--json", action="store_true")
 +    args = parser.parse_args(argv)
 +    if args.command == "acp":
 +        return _run_acp(args.log_file)
++    if args.command == "usage":
++        return _run_usage(args.json)
 +    return 2
 +
 +
@@ -843,30 +1600,38 @@ index 0000000..519b1fb
 +    raise SystemExit(main())
 diff --git a/tests/unit/test_doctor_cli.py b/tests/unit/test_doctor_cli.py
 new file mode 100644
-index 0000000..c8d264e
+index 0000000..774a7c9
 --- /dev/null
 +++ b/tests/unit/test_doctor_cli.py
-@@ -0,0 +1,105 @@
-+"""Unit tests for `agy/doctor.py` and `mcp-agy-link doctor` CLI."""
+@@ -0,0 +1,405 @@
++"""Hermetic, MagicMock-free unit tests for `agy/doctor.py` and `mcp-agy-link doctor` CLI."""
 +
 +from __future__ import annotations
 +
 +import json
++import shlex
 +import sys
 +from pathlib import Path
++from unittest.mock import patch
 +
 +import pytest
 +
 +from mcp_agy_link.agy.doctor import run_doctor
++from mcp_agy_link.agy.locks import UidSplitBrainError
 +from mcp_agy_link.cli import main
 +
 +
-+def test_doctor_cli_json_and_human(
-+    capsys: pytest.CaptureFixture[str],
-+) -> None:
++def _write_python_executable(path: Path, body: str) -> str:
++    """Create a real short-lived Python child script command string (zero MagicMock)."""
++    path.write_text(body, encoding="utf-8")
++    return f"{shlex.quote(sys.executable)} {shlex.quote(str(path))}"
++
++
++def test_doctor_cli_json_and_human(capsys: pytest.CaptureFixture[str]) -> None:
 +    repo_root = Path(__file__).resolve().parents[2]
 +    fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
-+    fake_agy = f"{sys.executable} {fake_cli}"
++    fake_agy = f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_cli))}"
++
 +    rc = main(["doctor", "--json", "--agy-bin", fake_agy, "--workspace", str(repo_root)])
 +    assert rc == 0
 +    out = capsys.readouterr().out
@@ -883,85 +1648,378 @@ index 0000000..c8d264e
 +    assert "acp handshake: OK" in human_out
 +
 +
-+def test_doctor_missing_binary(tmp_path: Path) -> None:
++def test_doctor_missing_and_empty_binary(tmp_path: Path) -> None:
 +    report = run_doctor(agy_bin="/nonexistent/agy-bin-xyz", workspace_root=tmp_path)
 +    assert report.healthy is False
 +    assert report.acp_handshake_ok is False
 +    assert "not found" in report.acp_handshake_detail
 +
++    empty_report = run_doctor(agy_bin="   ", workspace_root=tmp_path)
++    assert empty_report.healthy is False
++    assert empty_report.acp_handshake_ok is False
++    assert "empty agy binary command" in empty_report.acp_handshake_detail
 +
-+def test_doctor_uid_mismatch(tmp_path: Path) -> None:
-+    db = tmp_path / "conversation_summaries.db"
-+    db.write_text("db", encoding="utf-8")
++
++def test_doctor_uid_and_root_checks(tmp_path: Path) -> None:
 +    repo_root = Path(__file__).resolve().parents[2]
 +    fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
-+    fake_agy = f"{sys.executable} {fake_cli}"
-+    report = run_doctor(agy_bin=fake_agy, workspace_root=repo_root, cli_db_path=db)
-+    assert report.healthy is True
-+    assert report.uid_check_ok is True
++    fake_agy = f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_cli))}"
 +
++    # Absent DB path still verifies non-root euid cleanly
++    missing_db = tmp_path / "absent_summaries.db"
++    rep_absent = run_doctor(agy_bin=fake_agy, workspace_root=repo_root, cli_db_path=missing_db)
++    assert rep_absent.healthy is True
++    assert rep_absent.uid_check_ok is True
++    assert "not yet present" in rep_absent.uid_check_detail
 +
-+def test_doctor_error_branches(
-+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-+) -> None:
-+    import subprocess
-+    from unittest.mock import MagicMock, patch
-+
-+    from mcp_agy_link.agy.locks import UidSplitBrainError
-+
-+    assert main([]) == 2
-+    assert main(["up"]) == 1
-+    _ = capsys.readouterr()
-+
++    # Existing matching-UID DB path passes
 +    db = tmp_path / "conversation_summaries.db"
 +    db.write_text("db", encoding="utf-8")
++    rep_ok = run_doctor(agy_bin=fake_agy, workspace_root=repo_root, cli_db_path=db)
++    assert rep_ok.healthy is True
++    assert rep_ok.uid_check_ok is True
++
++    # Root euid=0 fails closed even when DB is absent
++    with patch("mcp_agy_link.agy.doctor.os.geteuid", return_value=0):
++        rep_root = run_doctor(
++            agy_bin="/nonexistent/agy",
++            workspace_root=tmp_path,
++            cli_db_path=missing_db,
++        )
++        assert rep_root.healthy is False
++        assert rep_root.uid_check_ok is False
++        assert "euid=0" in rep_root.uid_check_detail
++
++    # Split-brain DB owner mismatch fails closed
 +    with patch(
 +        "mcp_agy_link.agy.doctor.verify_uid_and_db_inode",
 +        side_effect=UidSplitBrainError("split-brain"),
 +    ):
-+        rep = run_doctor(agy_bin="/nonexistent/agy", workspace_root=tmp_path, cli_db_path=db)
-+        assert rep.uid_check_ok is False
-+        assert "split-brain" in rep.uid_check_detail
++        rep_split = run_doctor(agy_bin="/nonexistent/agy", workspace_root=tmp_path, cli_db_path=db)
++        assert rep_split.uid_check_ok is False
++        assert "split-brain" in rep_split.uid_check_detail
 +
-+    with (
-+        patch("mcp_agy_link.agy.doctor.shutil.which", return_value="/bin/true"),
-+        patch("mcp_agy_link.agy.doctor.probe_bwrap", return_value=(True, "ok")),
++
++def test_doctor_real_subprocess_timeout_and_protocol_errors(
++    tmp_path: Path, capsys: pytest.CaptureFixture[str]
++) -> None:
++    assert main([]) == 2
++    assert main(["up"]) == 1
++    _ = capsys.readouterr()
++
++    # 1. Real spawn OSError (non-executable file exists on disk -> PermissionError)
++    non_exec = tmp_path / "not_executable_agy"
++    non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
++    non_exec.chmod(0o644)
++    rep_spawn = run_doctor(agy_bin=str(non_exec), workspace_root=tmp_path)
++    assert rep_spawn.acp_handshake_ok is False
++    assert "failed to spawn" in rep_spawn.acp_handshake_detail
++
++    # 2. Real subprocess timeout terminated via safe_terminate_sync (SIGTERM only, zero MagicMock)
++    sleep_cmd = _write_python_executable(
++        tmp_path / "slow_agy.py",
++        "import time\ntime.sleep(5.0)\n",
++    )
++    rep_timeout = run_doctor(
++        agy_bin=sleep_cmd,
++        workspace_root=tmp_path,
++        handshake_timeout=0.15,
++    )
++    assert rep_timeout.healthy is False
++    assert rep_timeout.acp_handshake_ok is False
++    assert rep_timeout.acp_handshake_detail == "acp handshake timed out"
++
++    # 3. Child exits early with < 2 lines on stdout
++    short_cmd = _write_python_executable(
++        tmp_path / "short_agy.py",
++        "import sys\nsys.stderr.write('acp boot error\\n')\n",
++    )
++    rep_short = run_doctor(agy_bin=short_cmd, workspace_root=tmp_path)
++    assert rep_short.acp_handshake_ok is False
++    assert "acp boot error" in rep_short.acp_handshake_detail
++
++    # 4. Child emits malformed non-JSON stdout lines
++    bad_json_cmd = _write_python_executable(
++        tmp_path / "bad_json_agy.py",
++        "print('not-json')\nprint('more-not-json')\n",
++    )
++    rep_bad_json = run_doctor(agy_bin=bad_json_cmd, workspace_root=tmp_path)
++    assert rep_bad_json.acp_handshake_ok is False
++    assert "invalid JSON-RPC" in rep_bad_json.acp_handshake_detail
++
++    # 5. Child emits valid JSON-RPC error objects without 'result'
++    rpc_err_cmd = _write_python_executable(
++        tmp_path / "rpc_err_agy.py",
++        "import sys\n"
++        "sys.stdin.readline()\n"
++        'sys.stdout.write(\'{"jsonrpc":"2.0","id":1,"error":{"code":-32600}}\\n\')\n'
++        "sys.stdout.flush()\n",
++    )
++    rep_rpc_err = run_doctor(agy_bin=rpc_err_cmd, workspace_root=tmp_path)
++    assert rep_rpc_err.acp_handshake_ok is False
++    assert "JSON-RPC error" in rep_rpc_err.acp_handshake_detail
++
++    # 6. Child emits session/update notifications before id=1 and id=2 and validates ACP params
++    notif_cmd = _write_python_executable(
++        tmp_path / "notif_agy.py",
++        "import json, sys\n"
++        "req1 = json.loads(sys.stdin.readline())\n"
++        "assert req1['params']['protocolVersion'] == 1\n"
++        "n = {'jsonrpc':'2.0','method':'session/update','params':{}}\n"
++        "sys.stdout.write(json.dumps(n) + '\\n')\n"
++        "r1 = {'jsonrpc':'2.0','id':1,'result':{'protocolVersion':1}}\n"
++        "sys.stdout.write(json.dumps(r1) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "req2 = json.loads(sys.stdin.readline())\n"
++        "assert 'cwd' in req2['params'] and req2['params']['mcpServers'] == []\n"
++        "sys.stdout.write(json.dumps(n) + '\\n')\n"
++        "r2 = {'jsonrpc':'2.0','id':2,'result':{'sessionId':'s-notif'}}\n"
++        "sys.stdout.write(json.dumps(r2) + '\\n')\n"
++        "sys.stdout.flush()\n",
++    )
++    rep_notif = run_doctor(
++        agy_bin=notif_cmd,
++        workspace_root=tmp_path,
++        cli_db_path=tmp_path / "no.db",
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_notif.acp_handshake_ok is True
++    assert "s-notif" in rep_notif.acp_handshake_detail
++    assert rep_notif.pre_tool_use_ok is True
++
++    # 7. Child fails on second request (session/new timeout, EOF, and error)
++    sess_err_cmd = _write_python_executable(
++        tmp_path / "sess_err_agy.py",
++        "import json, sys\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':2,'error':{'code':-1}}) + '\\n')\n"
++        "sys.stdout.flush()\n",
++    )
++    rep_sess_err = run_doctor(
++        agy_bin=sess_err_cmd,
++        workspace_root=tmp_path,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_sess_err.acp_handshake_ok is False
++    assert "JSON-RPC error" in rep_sess_err.acp_handshake_detail
++
++    # 8. Second-request EOF, second-request timeout, non-dict frame, and probe edge cases
++    from mcp_agy_link.agy.doctor import (
++        _drain_stderr_bounded,
++        _extract_staged_hook_cmd,
++        _run_pre_tool_use_probe,
++    )
++    from mcp_agy_link.agy.sandbox import SandboxSpec
++
++    dummy_spec = SandboxSpec(workspace_root=tmp_path, read_paths=(), write_paths=())
++    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, None) is False
++    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, tmp_path / "missing_ov") is False
++
++    ov_dir = tmp_path / "probe_ov"
++    ov_dir.mkdir()
++    h_file = ov_dir / "hooks.json"
++    s_file = ov_dir / "settings.json"
++    h_file.write_text("{bad", encoding="utf-8")
++    s_file.write_text("{}", encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text("{}", encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    s_file.write_text(
++        '{"toolPermission": "strict", "allowNonWorkspaceAccess": true}', encoding="utf-8"
++    )
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    s_file.write_text(
++        '{"toolPermission": "strict", "allowNonWorkspaceAccess": false}',
++        encoding="utf-8",
++    )
++    h_file.write_text("[]", encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text('{"hooks": "bad"}', encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text('{"hooks": {"PreToolUse": []}}', encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text('{"hooks": {"PreToolUse": [{"hooks": []}]}}', encoding="utf-8")
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text(
++        '{"hooks": {"PreToolUse": [{"hooks": [{"command": "   "}]}]}}',
++        encoding="utf-8",
++    )
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    h_file.write_text(
++        '{"hooks": {"PreToolUse": [{"hooks": [{"command": "mcp \\"unclosed"}]}]}}',
++        encoding="utf-8",
++    )
++    assert _extract_staged_hook_cmd(h_file, s_file) is None
++    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
++
++    h_file.write_text(
++        json.dumps(
++            {
++                "hooks": {
++                    "PreToolUse": [
++                        {"matcher": "*", "hooks": [{"type": "command", "command": "mcp-agy-link"}]}
++                    ]
++                }
++            }
++        ),
++        encoding="utf-8",
++    )
++    with patch("mcp_agy_link.agy.doctor.subprocess.run", side_effect=OSError("probe fail")):
++        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
++    import subprocess as _sp
++
++    with patch(
++        "mcp_agy_link.agy.doctor.subprocess.run",
++        return_value=_sp.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
 +    ):
-+        with patch("mcp_agy_link.agy.doctor.subprocess.Popen", side_effect=OSError("boom")):
-+            rep = run_doctor(agy_bin="/bin/true", workspace_root=tmp_path)
-+            assert rep.acp_handshake_ok is False
-+            assert "boom" in rep.acp_handshake_detail
++        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
++    with patch(
++        "mcp_agy_link.agy.doctor.subprocess.run",
++        return_value=_sp.CompletedProcess(args=[], returncode=0, stdout="bad-json", stderr=""),
++    ):
++        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
 +
-+        mock_proc = MagicMock()
-+        mock_proc.communicate.side_effect = subprocess.TimeoutExpired(cmd="x", timeout=10)
-+        with patch("mcp_agy_link.agy.doctor.subprocess.Popen", return_value=mock_proc):
-+            rep = run_doctor(agy_bin="/bin/true", workspace_root=tmp_path)
-+            assert rep.acp_handshake_ok is False
-+            assert "timed out" in rep.acp_handshake_detail
++    # Live child emits non-JSON banner on stdout then blocks on stdin: must NOT deadlock!
++    import time as _time
 +
-+        mock_proc2 = MagicMock()
-+        mock_proc2.communicate.return_value = ("not-json\nmore\n", "")
-+        with patch("mcp_agy_link.agy.doctor.subprocess.Popen", return_value=mock_proc2):
-+            rep = run_doctor(agy_bin="/bin/true", workspace_root=tmp_path)
-+            assert rep.acp_handshake_ok is False
-+            assert "invalid JSON-RPC" in rep.acp_handshake_detail
++    live_banner_cmd = _write_python_executable(
++        tmp_path / "live_banner_agy.py",
++        "import sys\n"
++        "sys.stdout.write('WARNING: non-json startup banner\\n')\n"
++        "sys.stdout.flush()\n"
++        "sys.stdin.read()\n",
++    )
++    t0 = _time.monotonic()
++    rep_banner = run_doctor(
++        agy_bin=live_banner_cmd,
++        workspace_root=tmp_path,
++        handshake_timeout=0.5,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert (_time.monotonic() - t0) < 2.5
++    assert rep_banner.acp_handshake_ok is False
++    assert "invalid JSON-RPC response" in rep_banner.acp_handshake_detail
 +
-+        mock_proc3 = MagicMock()
-+        mock_proc3.communicate.return_value = ('{"error": 1}\n{"error": 2}\n', "")
-+        with patch("mcp_agy_link.agy.doctor.subprocess.Popen", return_value=mock_proc3):
-+            rep = run_doctor(agy_bin="/bin/true", workspace_root=tmp_path)
-+            assert rep.acp_handshake_ok is False
-+            assert "JSON-RPC error" in rep.acp_handshake_detail
++    # Second-request non-JSON response on live child + non-dict session/new result + BrokenPipe
++    sess_bad_json_cmd = _write_python_executable(
++        tmp_path / "sess_bad_json_agy.py",
++        "import json, sys\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write('not-json-second\\n')\n"
++        "sys.stdout.flush()\n"
++        "sys.stdin.read()\n",
++    )
++    rep_sess_bad = run_doctor(
++        agy_bin=sess_bad_json_cmd,
++        workspace_root=tmp_path,
++        handshake_timeout=0.5,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_sess_bad.acp_handshake_ok is False
++    assert "invalid JSON-RPC response" in rep_sess_bad.acp_handshake_detail
++
++    sess_nondict_res_cmd = _write_python_executable(
++        tmp_path / "sess_nondict_res.py",
++        "import json, sys\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':2,'result':'bad'}) + '\\n')\n"
++        "sys.stdout.flush()\n",
++    )
++    rep_sess_nondict = run_doctor(
++        agy_bin=sess_nondict_res_cmd,
++        workspace_root=tmp_path,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_sess_nondict.acp_handshake_ok is False
++    assert "JSON-RPC error" in rep_sess_nondict.acp_handshake_detail
++
++    # BrokenPipeError path: child closes stdin fd 0 immediately and exits before write completes
++    broken_pipe_cmd = _write_python_executable(
++        tmp_path / "broken_pipe_agy.py",
++        "import json, os, sys, time\n"
++        "sys.stdin.readline()\n"
++        "os.close(0)\n"
++        "sys.stderr.write('closed stdin early\\n')\n"
++        "sys.stderr.flush()\n"
++        "r = {'jsonrpc':'2.0','id':1,'result':{}}\n"
++        "sys.stdout.write(json.dumps(r) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "time.sleep(0.05)\n",
++    )
++    rep_bp = run_doctor(
++        agy_bin=broken_pipe_cmd,
++        workspace_root=tmp_path,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_bp.acp_handshake_ok is False
++
++    p_no_err = _sp.Popen([sys.executable, "-c", "pass"])
++    p_no_err.wait(timeout=5)
++    assert _drain_stderr_bounded(p_no_err) == ""
++
++    sess_eof_cmd = _write_python_executable(
++        tmp_path / "sess_eof_agy.py",
++        "import json, sys\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
++        "sys.stdout.flush()\n",
++    )
++    rep_sess_eof = run_doctor(
++        agy_bin=sess_eof_cmd,
++        workspace_root=tmp_path,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_sess_eof.acp_handshake_ok is False
++    assert "got 1" in rep_sess_eof.acp_handshake_detail
++
++    sess_timeout_cmd = _write_python_executable(
++        tmp_path / "sess_timeout_agy.py",
++        "import json, sys, time\n"
++        "sys.stdin.readline()\n"
++        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
++        "sys.stdout.flush()\n"
++        "time.sleep(5.0)\n",
++    )
++    rep_sess_to = run_doctor(
++        agy_bin=sess_timeout_cmd,
++        workspace_root=tmp_path,
++        handshake_timeout=0.15,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_sess_to.acp_handshake_ok is False
++    assert rep_sess_to.acp_handshake_detail == "acp handshake timed out"
++
++    non_dict_cmd = _write_python_executable(
++        tmp_path / "non_dict_agy.py",
++        "print('\\n')\nprint('123')\n",
++    )
++    rep_non_dict = run_doctor(
++        agy_bin=non_dict_cmd,
++        workspace_root=tmp_path,
++        overlay_app_data_dir=tmp_path / "app_data",
++    )
++    assert rep_non_dict.acp_handshake_ok is False
++    assert "invalid JSON-RPC frame" in rep_non_dict.acp_handshake_detail
 diff --git a/tests/unit/test_landlock_and_sandbox.py b/tests/unit/test_landlock_and_sandbox.py
 new file mode 100644
-index 0000000..791f90f
+index 0000000..5a82acb
 --- /dev/null
 +++ b/tests/unit/test_landlock_and_sandbox.py
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,443 @@
 +"""Unit and kernel-level Landlock/sandbox tests."""
 +
 +from __future__ import annotations
 +
++import errno
 +import json
 +import os
 +import subprocess
@@ -1096,10 +2154,20 @@ index 0000000..791f90f
 +    log_dir.mkdir()
 +    f = tmp_path / "file.txt"
 +    f.write_text("hi", encoding="utf-8")
++    prep_parent = tmp_path / "prep"
++    prep_parent.mkdir()
 +    spec = SandboxSpec(
 +        workspace_root=ws,
 +        read_paths=(ws, f, tmp_path / "nonexistent"),
-+        write_paths=(log_dir, f, tmp_path / "nonexistent_w"),
++        write_paths=(
++            log_dir,
++            f,
++            Path("/dev/null"),
++            prep_parent / "acp-logs",
++            prep_parent / "test.db",
++            prep_parent / "test.db-wal",
++            tmp_path / "nonexistent_w",
++        ),
 +    )
 +
 +    class _FakeLibc:
@@ -1129,6 +2197,7 @@ index 0000000..791f90f
 +
 +    # Test fail-closed error paths
 +    for fail_num in (444, 445, 446):
++
 +        class _FailLibc:
 +            def syscall(self, num: int, *args: object, _fn: int = fail_num) -> int:
 +                if num == _fn:
@@ -1160,6 +2229,17 @@ index 0000000..791f90f
 +        pytest.raises(SandboxError, match="prctl"),
 +    ):
 +        apply_landlock_in_child(spec)
++
++    symlink_w = tmp_path / "sym_write"
++    symlink_w.symlink_to(log_dir)
++    sym_spec = SandboxSpec(workspace_root=ws, read_paths=(ws,), write_paths=(symlink_w,))
++    with (
++        patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=5),
++        patch("mcp_agy_link.agy.sandbox.ctypes.CDLL", return_value=fake_libc),
++        patch("mcp_agy_link.agy.sandbox.os.close"),
++        pytest.raises(SandboxError, match="Refusing symlinked write_path"),
++    ):
++        apply_landlock_in_child(sym_spec)
 +
 +
 +@pytest.mark.skipif(
@@ -1262,30 +2342,139 @@ index 0000000..791f90f
 +        text=True,
 +        timeout=10,
 +        check=True,
-+        env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")},
++        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
 +    )
 +    data = json.loads(proc.stdout.strip())
 +    assert data["read_ws"] == "workspace-ok"
-+    assert data["read_ssh"].startswith("EACCES:")
-+    assert data["read_aws"].startswith("EACCES:")
-+    assert data["read_state"].startswith("EACCES:")
-+    assert data["write_ws"].startswith("EACCES:")
-+    assert data["write_git"].startswith("EACCES:")
-+    assert data["unlink_ws"].startswith("EACCES:")
++    assert data["read_ssh"] == f"EACCES:{errno.EACCES}"
++    assert data["read_aws"] == f"EACCES:{errno.EACCES}"
++    assert data["read_state"] == f"EACCES:{errno.EACCES}"
++    assert data["write_ws"] == f"EACCES:{errno.EACCES}"
++    assert data["write_git"] == f"EACCES:{errno.EACCES}"
++    assert data["unlink_ws"] == f"EACCES:{errno.EACCES}"
 +    assert data["write_logs"] == "ok"
++
++
++def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
++    if probe_landlock() < 1:
++        pytest.skip("Kernel does not support Landlock")
++
++    home = tmp_path / "home"
++    agy_cli = home / ".gemini" / "antigravity-cli"
++    agy_cli.mkdir(parents=True)
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    cache_dir = tmp_path / "cache"
++    log_file = cache_dir / "mcp-agy-link" / "acp-logs" / "acp.log"
++    # Place DB inside home/.gemini/antigravity-cli and strip /tmp from write_paths
++    # to prove pre-Landlock WAL sidecar preparation works outside /tmp!
++    db_file = agy_cli / "conversation_summaries.db"
++
++    repo_root = Path(__file__).resolve().parents[2]
++    fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
++    raw_spec = build_default_sandbox_spec(
++        workspace_root=ws,
++        home_dir=home,
++        cache_dir=cache_dir,
++        extra_read_paths=(fake_cli,),
++    )
++    spec = SandboxSpec(
++        workspace_root=raw_spec.workspace_root,
++        read_paths=raw_spec.read_paths,
++        write_paths=tuple(p for p in raw_spec.write_paths if p != Path("/tmp")),
++        allow_network=raw_spec.allow_network,
++        overlay_dir=raw_spec.overlay_dir,
++    )
++    from mcp_agy_link.agy.sandbox import prepare_sandbox_write_targets
++
++    prepare_sandbox_write_targets(spec)
++
++    env = os.environ.copy()
++    env["FAKE_AGY_DB_PATH"] = str(db_file)
++
++    reqs = (
++        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
++        + "\n"
++        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
++        + "\n"
++    )
++    proc = subprocess.run(
++        [
++            sys.executable,
++            str(fake_cli),
++            "acp",
++            "--process-per-session",
++            "--log-file",
++            str(log_file),
++        ],
++        input=reqs,
++        capture_output=True,
++        text=True,
++        timeout=10,
++        env=env,
++        preexec_fn=lambda: apply_landlock_in_child(spec),
++        check=True,
++    )
++    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
++    assert len(lines) == 2
++    assert "result" in lines[0]
++    assert "sessionId" in lines[1]["result"]
++    assert db_file.is_file()
++
++    # Verify parent-safe prepare_sandbox_write_targets creates 0o600 DB/WAL & rejects symlinks
++    import stat as _stat
++
++    from mcp_agy_link.agy.sandbox import _touch_secure_nofollow, prepare_sandbox_write_targets
++
++    prep_dir = tmp_path / "prep_parent"
++    prep_dir.mkdir()
++    prep_db = prep_dir / "test.db"
++    prep_wal = prep_dir / "test.db-wal"
++    sym_target = tmp_path / "sym_target"
++    sym_target.write_text("orig", encoding="utf-8")
++    sym_db = prep_dir / "sym.db"
++    sym_db.symlink_to(sym_target)
++    assert _touch_secure_nofollow(sym_db) is False
++    assert _touch_secure_nofollow(prep_dir) is False
++    fifo_db = prep_dir / "fifo.db"
++    os.mkfifo(fifo_db)
++    assert _touch_secure_nofollow(fifo_db) is False
++    sym_parent = tmp_path / "sym_parent"
++    sym_parent.symlink_to(prep_dir)
++
++    prep_spec = SandboxSpec(
++        workspace_root=ws,
++        read_paths=(),
++        write_paths=(
++            prep_db,
++            prep_wal,
++            sym_db,
++            sym_parent / "child.db",
++            prep_dir / "other.txt",
++            prep_dir / "acp-logs",
++        ),
++    )
++    prepare_sandbox_write_targets(prep_spec)
++    assert prep_db.is_file()
++    assert _stat.S_IMODE(prep_db.stat().st_mode) == 0o600
++    assert (prep_dir / "acp-logs").is_dir()
 diff --git a/tests/unit/test_locks_and_uid_guard.py b/tests/unit/test_locks_and_uid_guard.py
 new file mode 100644
-index 0000000..5a5b98c
+index 0000000..7467e07
 --- /dev/null
 +++ b/tests/unit/test_locks_and_uid_guard.py
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,148 @@
 +"""Unit tests for UID/inode split-brain guard and BSD flock PresenceLock."""
 +
 +from __future__ import annotations
 +
++import errno
 +import fcntl
 +import os
++import subprocess
++import sys
 +from pathlib import Path
++from unittest.mock import patch
 +
 +import pytest
 +
@@ -1320,6 +2509,14 @@ index 0000000..5a5b98c
 +    with pytest.raises(UidSplitBrainError, match="Refusing to run as root"):
 +        verify_uid_and_db_inode(db, euid=0, daemon_owner_uid=1000)
 +
++    with pytest.raises(UidSplitBrainError, match="Refusing to run as root"):
++        verify_uid_and_db_inode(db, euid=0)
++
++    fifo_db = tmp_path / "fifo.db"
++    os.mkfifo(fifo_db)
++    with pytest.raises(UidSplitBrainError, match="regular file"):
++        verify_uid_and_db_inode(fifo_db)
++
 +    with pytest.raises(UidSplitBrainError, match="expected euid"):
 +        verify_uid_and_db_inode(db, euid=st.st_uid + 1)
 +
@@ -1329,28 +2526,254 @@ index 0000000..5a5b98c
 +    with pytest.raises(UidSplitBrainError, match="expected_ino"):
 +        verify_uid_and_db_inode(db, euid=st.st_uid, expected_ino=st.st_ino + 1)
 +
++    symlink_db = tmp_path / "symlink.db"
++    symlink_db.symlink_to(db)
++    with pytest.raises(UidSplitBrainError, match="symlink"):
++        verify_uid_and_db_inode(symlink_db)
++
 +
 +def test_presence_lock_acquire_contention_and_release(tmp_path: Path) -> None:
 +    presence_dir = tmp_path / "presence"
 +    uuid = "123e4567-e89b-12d3-a456-426614174000"
 +
 +    with PresenceLock.acquire(presence_dir, uuid) as lock:
++        assert (presence_dir.stat().st_mode & 0o777) == 0o700
 +        assert (lock.path.stat().st_mode & 0o777) == 0o600
 +        assert (fcntl.fcntl(lock.fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC) != 0
 +
++        # Same-process second FD flock contention raises ConversationBusyError
 +        with pytest.raises(ConversationBusyError, match="already locked"):
 +            PresenceLock.acquire(presence_dir, uuid)
++
++        # Second-process flock contention must raise ConversationBusyError
++        src_dir = str(Path(__file__).resolve().parents[2] / "src")
++        child_contention = (
++            "import sys; "
++            "from pathlib import Path; "
++            "from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock; "
++            "PresenceLock.acquire(Path(sys.argv[1]), sys.argv[2])"
++        )
++        proc_busy = subprocess.run(
++            [sys.executable, "-c", child_contention, str(presence_dir), uuid],
++            capture_output=True,
++            text=True,
++            env={**os.environ, "PYTHONPATH": src_dir},
++            check=False,
++        )
++        assert proc_busy.returncode != 0
++        assert "ConversationBusyError" in proc_busy.stderr
++
++        # Spawned subprocess must NOT inherit the PresenceLock FD (FD_CLOEXEC)
++        child_fd_check = (
++            "import os, sys; "
++            "fd = int(sys.argv[1]); "
++            "print('INHERITED' if os.path.exists(f'/proc/self/fd/{fd}') else 'CLOSED')"
++        )
++        proc_fd = subprocess.run(
++            [sys.executable, "-c", child_fd_check, str(lock.fd)],
++            capture_output=True,
++            text=True,
++            check=True,
++        )
++        assert proc_fd.stdout.strip() == "CLOSED"
 +
 +    with pytest.raises(ValueError, match="released"):
 +        _ = lock.fd
 +
-+    # Re-acquiring after release succeeds
++    # Re-acquiring after release succeeds, and duplicate release() is a safe no-op
 +    lock2 = PresenceLock.acquire(presence_dir, uuid)
 +    lock2.release()
-+    assert not os.path.exists("/proc/self/fd/999999")
++    lock2.release()
++
++    # Non-EAGAIN flock error re-raises cleanly and closes FD; missing FD_CLOEXEC sets F_SETFD
++    uuid_err = "123e4567-e89b-12d3-a456-426614174099"
++    with (
++        patch("mcp_agy_link.agy.locks.fcntl.fcntl", return_value=0),
++        patch("mcp_agy_link.agy.locks.fcntl.flock", side_effect=OSError(errno.ENOLCK, "no locks")),
++        pytest.raises(OSError, match="no locks"),
++    ):
++        PresenceLock.acquire(presence_dir, uuid_err)
++
++
++def test_presence_lock_rejects_symlink(tmp_path: Path) -> None:
++    presence_dir = tmp_path / "presence"
++    presence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++    target = tmp_path / "real_target.txt"
++    target.write_text("x", encoding="utf-8")
++    uuid = "123e4567-e89b-12d3-a456-426614174001"
++    (presence_dir / f"{uuid}.lock").symlink_to(target)
++
++    with pytest.raises(OSError) as exc_info:
++        PresenceLock.acquire(presence_dir, uuid)
++    assert exc_info.value.errno == errno.ELOOP
 +
 +
 +@pytest.mark.parametrize("bad_uuid", ["", "../escape", "a/b", ".hidden", "bad space"])
 +def test_presence_lock_rejects_unsafe_uuid(tmp_path: Path, bad_uuid: str) -> None:
 +    with pytest.raises(ValueError, match="Unsafe session_uuid"):
 +        PresenceLock.acquire(tmp_path, bad_uuid)
+diff --git a/tests/unit/test_proc_safety.py b/tests/unit/test_proc_safety.py
+new file mode 100644
+index 0000000..64bfb71
+--- /dev/null
++++ b/tests/unit/test_proc_safety.py
+@@ -0,0 +1,159 @@
++"""Unit tests for zero-SIGKILL, zero-killpg direct-child process termination."""
++
++from __future__ import annotations
++
++import asyncio
++import os
++import subprocess
++import sys
++from unittest.mock import MagicMock
++
++import pytest
++
++from mcp_agy_link.agy.proc_safety import (
++    UnsafeProcessHandleError,
++    safe_terminate_async,
++    safe_terminate_sync,
++    validate_live_child_pid,
++)
++
++
++@pytest.mark.parametrize(
++    "bad_pid",
++    [
++        None,
++        True,
++        False,
++        0,
++        1,
++        -1,
++        -99,
++        "1234",
++        123.0,
++        MagicMock(),
++        MagicMock().pid,
++    ],
++)
++def test_validate_live_child_pid_rejects_non_int_and_low_pids(bad_pid: object) -> None:
++    with pytest.raises(UnsafeProcessHandleError, match="Refusing to signal unsafe PID"):
++        validate_live_child_pid(bad_pid)
++
++
++def test_validate_live_child_pid_rejects_self_and_parent() -> None:
++    with pytest.raises(UnsafeProcessHandleError, match="self/parent PID"):
++        validate_live_child_pid(os.getpid())
++    with pytest.raises(UnsafeProcessHandleError, match="self/parent PID"):
++        validate_live_child_pid(os.getppid())
++    assert validate_live_child_pid(999_999) == 999_999
++
++
++def test_safe_terminate_rejects_fake_handles() -> None:
++    fake = MagicMock()
++    with pytest.raises(UnsafeProcessHandleError, match="Expected real subprocess.Popen"):
++        safe_terminate_sync(fake)
++
++
++@pytest.mark.asyncio
++async def test_safe_terminate_async_rejects_fake_handles() -> None:
++    fake = MagicMock()
++    with pytest.raises(UnsafeProcessHandleError, match="Expected real asyncio.subprocess.Process"):
++        await safe_terminate_async(fake)
++
++
++def test_safe_terminate_sync_eof_and_sigterm_and_ignored_sigterm() -> None:
++    # Case 1: Child exits cleanly as soon as stdin closes (EOF).
++    eof_proc = subprocess.Popen(
++        [sys.executable, "-c", "import sys; sys.stdin.read()"],
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    assert safe_terminate_sync(eof_proc, eof_wait_seconds=2.0, term_wait_seconds=1.0) is True
++    assert eof_proc.poll() == 0
++
++    # Case 2: Child ignores stdin and sleeps; terminated via direct-child SIGTERM.
++    sleep_proc = subprocess.Popen(
++        [sys.executable, "-c", "import time; time.sleep(10)"],
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    assert safe_terminate_sync(sleep_proc, eof_wait_seconds=0.05, term_wait_seconds=2.0) is True
++    assert sleep_proc.poll() is not None
++
++    # Case 3: Child temporarily ignores SIGTERM -> returns False without ever sending SIGKILL.
++    ignore_script = (
++        "import signal, sys, time\n"
++        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
++        "sys.stdout.write('ready\\n')\n"
++        "sys.stdout.flush()\n"
++        "time.sleep(0.4)\n"
++    )
++    ign_proc = subprocess.Popen(
++        [sys.executable, "-c", ignore_script],
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        text=True,
++    )
++    assert ign_proc.stdout is not None
++    assert ign_proc.stdout.readline().strip() == "ready"
++    exited = safe_terminate_sync(ign_proc, eof_wait_seconds=0.02, term_wait_seconds=0.05)
++    assert exited is False
++    # Reap natural exit after 0.4s sleep completes
++    ign_proc.wait(timeout=3.0)
++    assert ign_proc.poll() == 0
++
++
++@pytest.mark.asyncio
++async def test_safe_terminate_async_eof_sigterm_and_ignored_sigterm() -> None:
++    # Case 1: Child exits on stdin EOF.
++    eof_proc = await asyncio.create_subprocess_exec(
++        sys.executable,
++        "-c",
++        "import sys; sys.stdin.read()",
++        stdin=asyncio.subprocess.PIPE,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    assert await safe_terminate_async(eof_proc, eof_wait_seconds=2.0, term_wait_seconds=1.0) is True
++    assert eof_proc.returncode == 0
++
++    # Case 2: Child sleeps without stdin; terminated via direct-child SIGTERM.
++    sleep_proc = await asyncio.create_subprocess_exec(
++        sys.executable,
++        "-c",
++        "import time; time.sleep(10)",
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    assert (
++        await safe_terminate_async(sleep_proc, eof_wait_seconds=0.05, term_wait_seconds=2.0) is True
++    )
++    assert sleep_proc.returncode is not None
++
++    # Case 3: Child ignores SIGTERM briefly -> returns False without SIGKILL, exits naturally.
++    ignore_script = (
++        "import signal, sys, time\n"
++        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
++        "sys.stdout.write('ready\\n')\n"
++        "sys.stdout.flush()\n"
++        "time.sleep(0.4)\n"
++    )
++    ign_proc = await asyncio.create_subprocess_exec(
++        sys.executable,
++        "-c",
++        ignore_script,
++        stdin=asyncio.subprocess.PIPE,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    assert ign_proc.stdout is not None
++    line = await ign_proc.stdout.readline()
++    assert line.decode("utf-8").strip() == "ready"
++    exited = await safe_terminate_async(ign_proc, eof_wait_seconds=0.02, term_wait_seconds=0.05)
++    assert exited is False
++    await asyncio.wait_for(ign_proc.wait(), timeout=3.0)
++    assert ign_proc.returncode == 0

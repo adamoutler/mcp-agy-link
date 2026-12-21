@@ -1,9 +1,9 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 new file mode 100644
-index 0000000..7a33bbd
+index 0000000..2980f40
 --- /dev/null
 +++ b/.github/workflows/ci.yml
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,67 @@
 +name: CI
 +
 +on:
@@ -11,6 +11,9 @@ index 0000000..7a33bbd
 +    branches: [main]
 +  pull_request:
 +    branches: [main]
++
++permissions:
++  contents: read
 +
 +jobs:
 +  test-and-build:
@@ -35,6 +38,9 @@ index 0000000..7a33bbd
 +      - name: Install dependencies
 +        run: uv sync --frozen --dev
 +
++      - name: Static No-SIGKILL and No-killpg AST gate
++        run: uv run python scripts/check_no_sigkill.py
++
 +      - name: Ruff lint
 +        run: uv run ruff check src tests scripts
 +
@@ -45,35 +51,26 @@ index 0000000..7a33bbd
 +        run: uv run mypy --strict src tests scripts
 +
 +      - name: Run unit tests with coverage
-+        run: uv run pytest -W error --cov=mcp_agy_link --cov-report=term-missing
++        run: uv run pytest -W error --cov=src/mcp_agy_link --cov=scripts --cov-report=term-missing
 +
 +      - name: Build wheel
 +        run: uv build --wheel
 +
 +      - name: Verify pure-Python universal wheel
 +        run: |
++          test "$(ls dist/*.whl | wc -l)" -eq 1
 +          wheel_path=$(ls dist/*.whl | head -n 1)
 +          echo "Built wheel: $wheel_path"
 +          [[ "$wheel_path" == *py3-none-any.whl ]]
 +
-+      - name: Verify --no-build wheel install in isolated venv
++      - name: Verify --no-build wheel install and licenses in isolated venv
 +        run: |
 +          uv venv .isolated-venv --python "${{ matrix.python-version }}"
 +          uv pip install --python .isolated-venv/bin/python --no-build dist/*py3-none-any.whl
 +          .isolated-venv/bin/mcp-agy-link --version
++          .isolated-venv/bin/python -P -s -m mcp_agy_link --version
++          .isolated-venv/bin/python scripts/check_licenses.py
 +          rm -rf .isolated-venv
-+
-+      - name: Check runtime dependency licenses
-+        run: uv run python scripts/check_licenses.py
-diff --git a/.gitignore b/.gitignore
-index 010a34e..61176b0 100644
---- a/.gitignore
-+++ b/.gitignore
-@@ -13,3 +13,4 @@ build/
- coverage.xml
- htmlcov/
- .DS_Store
-+.worktrees/
 diff --git a/LICENSE b/LICENSE
 new file mode 100644
 index 0000000..82c24ab
@@ -103,10 +100,10 @@ index 0000000..82c24ab
 +SOFTWARE.
 diff --git a/pyproject.toml b/pyproject.toml
 new file mode 100644
-index 0000000..2002425
+index 0000000..cbc5b75
 --- /dev/null
 +++ b/pyproject.toml
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,76 @@
 +[build-system]
 +requires = ["hatchling"]
 +build-backend = "hatchling.build"
@@ -116,7 +113,7 @@ index 0000000..2002425
 +version = "0.1.0"
 +description = "Auditable pure-Python MCP server and local async supervisor bridging remote/local AI clients to Google Antigravity."
 +readme = "README.md"
-+license = { text = "MIT" }
++license = "MIT"
 +requires-python = ">=3.11,<3.14"
 +authors = [
 +  { name = "Adam Outler" },
@@ -149,22 +146,35 @@ index 0000000..2002425
 +line-length = 100
 +
 +[tool.ruff.lint]
-+select = ["E", "F", "I", "UP", "B", "SIM"]
++select = ["E", "F", "I", "UP", "B", "SIM", "S", "TID251"]
++
++[tool.ruff.lint.flake8-tidy-imports.banned-api]
++"os.killpg".msg = "os.killpg is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
++"os.kill".msg = "os.kill is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
++"posix.killpg".msg = "posix.killpg is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
++"posix.kill".msg = "posix.kill is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
++"signal.SIGKILL".msg = "SIGKILL is permanently banned; use stdin EOF + proc.terminate() (SIGTERM)."
++
++[tool.ruff.lint.per-file-ignores]
++"tests/**" = ["S101", "S105", "S106", "S107", "S108", "S603"]
 +
 +[tool.mypy]
 +strict = true
 +python_version = "3.11"
 +warn_unreachable = true
++explicit_package_bases = true
++mypy_path = "src"
 +
 +[tool.pytest.ini_options]
 +asyncio_mode = "auto"
 +asyncio_default_fixture_loop_scope = "function"
 +filterwarnings = ["error"]
 +addopts = "--strict-markers"
++pythonpath = ["."]
 +testpaths = ["tests"]
 +
 +[tool.coverage.run]
-+source = ["src/mcp_agy_link"]
++source = ["src/mcp_agy_link", "scripts"]
 +branch = true
 +
 +[tool.coverage.report]
@@ -172,10 +182,10 @@ index 0000000..2002425
 +show_missing = true
 diff --git a/scripts/check_licenses.py b/scripts/check_licenses.py
 new file mode 100644
-index 0000000..2856869
+index 0000000..2884cd4
 --- /dev/null
 +++ b/scripts/check_licenses.py
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,224 @@
 +"""Check installed runtime dependency licenses against a permissive allowlist."""
 +
 +from __future__ import annotations
@@ -189,6 +199,7 @@ index 0000000..2856869
 +ALLOWED_LICENSES: frozenset[str] = frozenset(
 +    {
 +        "MIT",
++        "MIT-0",
 +        "BSD-2-Clause",
 +        "BSD-3-Clause",
 +        "Apache-2.0",
@@ -198,7 +209,6 @@ index 0000000..2856869
 +        "MPL-2.0",
 +        "0BSD",
 +        "Unlicense",
-+        "CC0-1.0",
 +    }
 +)
 +
@@ -209,80 +219,164 @@ index 0000000..2856869
 +    "License :: OSI Approved :: ISC License (ISCL)": "ISC",
 +    "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
 +    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0",
-+    "License :: CC0 1.0 Universal (CC0 1.0) Public Domain Dedication": "CC0-1.0",
 +    "License :: Public Domain": "Unlicense",
 +}
 +
 +_NAME_NORMALIZE_RE = re.compile(r"[-_.]+")
-+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
++_REQ_SPEC_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]+)\])?")
++_SPDX_TOKEN_RE = re.compile(r"\(|\)|\bAND\b|\bOR\b|[^\s()]+")
++_EXTRA_MARKER_RE = re.compile(r"""extra\s*(==|!=)\s*['"]([^'"]+)['"]""")
 +
 +
 +def _normalize_name(name: str) -> str:
 +    return _NAME_NORMALIZE_RE.sub("-", name).lower()
 +
 +
-+def _extract_license(dist: importlib_metadata.Distribution) -> str | None:
++def _is_spdx_allowed(expr: str) -> bool:
++    """Strictly evaluate an SPDX license expression against ALLOWED_LICENSES."""
++    tokens = _SPDX_TOKEN_RE.findall(expr.strip())
++    if not tokens:
++        return False
++    pos = 0
++
++    def peek() -> str | None:
++        return tokens[pos] if pos < len(tokens) else None
++
++    def consume() -> str:
++        nonlocal pos
++        tok = str(tokens[pos])
++        pos += 1
++        return tok
++
++    def parse_or() -> bool:
++        val = parse_and()
++        while peek() == "OR":
++            consume()
++            rhs = parse_and()
++            val = val or rhs
++        return val
++
++    def parse_and() -> bool:
++        val = parse_atom()
++        while peek() == "AND":
++            consume()
++            rhs = parse_atom()
++            val = val and rhs
++        return val
++
++    def parse_atom() -> bool:
++        tok = peek()
++        if tok is None:
++            raise ValueError("Unexpected end of SPDX expression")
++        if tok == "(":
++            consume()
++            val = parse_or()
++            if peek() != ")":
++                raise ValueError("Unmatched '(' in SPDX expression")
++            consume()
++            return val
++        if tok in (")", "AND", "OR"):
++            raise ValueError(f"Unexpected token {tok!r} in SPDX expression")
++        consume()
++        return tok in ALLOWED_LICENSES
++
++    try:
++        result = parse_or()
++        return result and pos == len(tokens)
++    except ValueError:
++        return False
++
++
++def _marker_allows_extras(marker: str, active_extras: frozenset[str]) -> bool:
++    """Evaluate whether a PEP 508 marker string is satisfied for active_extras."""
++    matches = _EXTRA_MARKER_RE.findall(marker)
++    if not matches:
++        return True
++    for op, extra_name in matches:
++        norm_extra = _normalize_name(extra_name)
++        if op == "==" and norm_extra in active_extras:
++            return True
++        if op == "!=" and norm_extra not in active_extras:
++            return True
++    return False
++
++
++def _extract_license_status(dist: importlib_metadata.Distribution) -> tuple[bool, str]:
++    """Return (is_allowed, label) for a distribution."""
 +    meta = dist.metadata
 +    expr: str | None = meta.get("License-Expression")  # type: ignore[attr-defined]
-+    if expr:
-+        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", expr) if t.strip()]
-+        for token in tokens:
-+            if token in ALLOWED_LICENSES:
-+                return token
-+        return str(expr).strip()
++    if expr and expr.strip():
++        cleaned = expr.strip()
++        return _is_spdx_allowed(cleaned), cleaned
 +
-+    classifiers = meta.get_all("Classifier") or []
-+    for classifier in classifiers:
-+        if classifier in _CLASSIFIER_MAP:
-+            return _CLASSIFIER_MAP[classifier]
++    classifiers = [c for c in (meta.get_all("Classifier") or []) if c.startswith("License ::")]
++    specific_classifiers = [c for c in classifiers if c != "License :: OSI Approved"]
++    if specific_classifiers:
++        mapped: list[str] = []
++        for classifier in specific_classifiers:
++            lic = _CLASSIFIER_MAP.get(classifier)
++            if lic is None or lic not in ALLOWED_LICENSES:
++                return False, classifier
++            mapped.append(lic)
++        return True, ", ".join(sorted(set(mapped)))
 +
 +    raw_license = (meta.get("License") or "").strip()  # type: ignore[attr-defined]
 +    if raw_license and raw_license.upper() != "UNKNOWN":
 +        first_line = raw_license.splitlines()[0].strip()
 +        if first_line in ALLOWED_LICENSES:
-+            return first_line
-+        upper = first_line.upper()
-+        if "MIT" in upper:
-+            return "MIT"
-+        if "APACHE" in upper:
-+            return "Apache-2.0"
-+        if "BSD" in upper:
-+            return "BSD-3-Clause"
-+        if "ISC" in upper:
-+            return "ISC"
-+        if "MPL" in upper:
-+            return "MPL-2.0"
-+        return first_line
-+    return None
++            return True, first_line
++        if _is_spdx_allowed(first_line):
++            return True, first_line
++        return False, first_line
++
++    return False, "UNKNOWN"
 +
 +
 +def _runtime_distribution_names(root_pkg: str = "mcp-agy-link") -> set[str]:
 +    by_name = {_normalize_name(d.metadata["Name"]): d for d in importlib_metadata.distributions()}
-+    visited: set[str] = set()
-+    queue: deque[str] = deque([_normalize_name(root_pkg)])
++    norm_root = _normalize_name(root_pkg)
++    if norm_root not in by_name:
++        raise RuntimeError(f"Root distribution metadata missing: {root_pkg}")
++
++    seen_extras: dict[str, set[str]] = {}
++    queue: deque[tuple[str, frozenset[str]]] = deque([(norm_root, frozenset())])
 +    while queue:
-+        current = queue.popleft()
-+        if current in visited:
++        current, active_extras = queue.popleft()
++        prev_extras = seen_extras.get(current)
++        if prev_extras is not None and active_extras.issubset(prev_extras):
 +            continue
-+        visited.add(current)
++        seen_extras.setdefault(current, set()).update(active_extras)
++
 +        dist = by_name.get(current)
 +        if dist is None:
 +            continue
 +        for req in dist.requires or []:
-+            if "extra ==" in req or "extra==" in req:
++            req_part, _, marker_part = req.partition(";")
++            if marker_part and not _marker_allows_extras(marker_part, active_extras):
 +                continue
-+            match = _REQ_NAME_RE.match(req)
++            match = _REQ_SPEC_RE.match(req_part)
 +            if match:
 +                dep_name = _normalize_name(match.group(1))
-+                if dep_name not in visited:
-+                    queue.append(dep_name)
-+    visited.discard(_normalize_name(root_pkg))
-+    return visited
++                extras_raw = match.group(2) or ""
++                dep_extras = frozenset(
++                    _normalize_name(e.strip()) for e in extras_raw.split(",") if e.strip()
++                )
++                queue.append((dep_name, dep_extras))
++
++    result = set(seen_extras.keys())
++    result.discard(norm_root)
++    return result
 +
 +
 +def check_licenses(include_dev: bool = False) -> list[str]:
 +    """Return a list of violation messages for disallowed or unknown licenses."""
-+    target_names = None if include_dev else _runtime_distribution_names()
++    target_names: set[str] | None = None
++    if not include_dev:
++        try:
++            target_names = _runtime_distribution_names()
++        except RuntimeError as exc:
++            return [str(exc)]
++
 +    violations: list[str] = []
 +    for dist in importlib_metadata.distributions():
 +        name = _normalize_name(dist.metadata["Name"])
@@ -290,9 +384,9 @@ index 0000000..2856869
 +            continue
 +        if target_names is not None and name not in target_names:
 +            continue
-+        lic = _extract_license(dist)
-+        if lic is None or lic not in ALLOWED_LICENSES:
-+            violations.append(f"{dist.metadata['Name']} ({dist.version}): {lic or 'UNKNOWN'}")
++        allowed, label = _extract_license_status(dist)
++        if not allowed:
++            violations.append(f"{dist.metadata['Name']} ({dist.version}): {label}")
 +    return sorted(set(violations))
 +
 +
@@ -316,6 +410,239 @@ index 0000000..2856869
 +
 +if __name__ == "__main__":
 +    raise SystemExit(main())
+diff --git a/scripts/check_no_sigkill.py b/scripts/check_no_sigkill.py
+new file mode 100644
+index 0000000..dbcb7c6
+--- /dev/null
++++ b/scripts/check_no_sigkill.py
+@@ -0,0 +1,206 @@
++"""Static AST security gate permanently banning SIGKILL, killpg, os.kill, and .kill()."""
++
++from __future__ import annotations
++
++import argparse
++import ast
++import sys
++from collections.abc import Sequence
++from pathlib import Path
++
++_SKIP_DIR_NAMES: frozenset[str] = frozenset(
++    {
++        "__pycache__",
++        ".git",
++        ".venv",
++        ".isolated-venv",
++        ".mypy_cache",
++        ".pytest_cache",
++        ".ruff_cache",
++        ".worktrees",
++        "dist",
++        "build",
++    }
++)
++_EXEMPT_REL_PATHS: frozenset[str] = frozenset({"tests/conftest.py"})
++_SIGNAL_MODULES: frozenset[str] = frozenset({"os", "posix", "signal", "libc"})
++_BANNED_GETATTR_NAMES: frozenset[str] = frozenset({"SIGKILL", "killpg", "kill"})
++_SUBPROCESS_PATCH_SUFFIXES: tuple[str, ...] = (
++    "Popen",
++    "create_subprocess_exec",
++    "create_subprocess_shell",
++)
++
++
++def _is_patch_call(node: ast.Call) -> bool:
++    func = node.func
++    if isinstance(func, ast.Name) and func.id == "patch":
++        return True
++    return isinstance(func, ast.Attribute) and func.attr in {"patch", "object"}
++
++
++class _NoSigkillVisitor(ast.NodeVisitor):
++    """AST visitor detecting banned process-signal and mock-Popen patterns."""
++
++    def __init__(self, path: Path) -> None:
++        self._path = path
++        self.violations: list[str] = []
++
++    def _record(self, node: ast.AST, reason: str) -> None:
++        lineno = getattr(node, "lineno", 1)
++        col = getattr(node, "col_offset", 0) + 1
++        self.violations.append(f"{self._path}:{lineno}:{col}: {reason}")
++
++    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
++        mod = node.module or ""
++        for alias in node.names:
++            if alias.name in {"SIGKILL", "killpg"}:
++                self._record(node, f"banned import '{alias.name}'")
++            elif mod in _SIGNAL_MODULES and alias.name == "kill":
++                self._record(node, f"banned import '{mod}.kill'")
++        self.generic_visit(node)
++
++    def visit_Attribute(self, node: ast.Attribute) -> None:
++        if node.attr == "SIGKILL":
++            self._record(node, "SIGKILL reference is permanently banned")
++        elif node.attr == "killpg":
++            self._record(node, "killpg reference is permanently banned")
++        elif (
++            node.attr == "kill"
++            and isinstance(node.value, ast.Name)
++            and node.value.id in _SIGNAL_MODULES
++        ):
++            self._record(node, f"{node.value.id}.kill reference is permanently banned")
++        self.generic_visit(node)
++
++    def visit_Call(self, node: ast.Call) -> None:
++        func = node.func
++        if isinstance(func, ast.Attribute) and func.attr == "kill":
++            self._record(
++                node,
++                "'.kill()' method call is permanently banned; use proc_safety SIGTERM helpers",
++            )
++        elif (
++            isinstance(func, ast.Name)
++            and func.id == "getattr"
++            and len(node.args) >= 2
++            and isinstance(node.args[1], ast.Constant)
++            and node.args[1].value in _BANNED_GETATTR_NAMES
++        ):
++            self._record(
++                node,
++                f"getattr(..., {node.args[1].value!r}) signal evasion is permanently banned",
++            )
++        elif (
++            isinstance(func, ast.Attribute)
++            and func.attr == "send_signal"
++            and node.args
++            and isinstance(node.args[0], ast.Constant)
++            and node.args[0].value == 9
++        ):
++            self._record(node, "send_signal(9) [SIGKILL] is permanently banned")
++        elif _is_patch_call(node):
++            target_str = self._extract_patch_target(node)
++            if target_str and target_str.endswith(_SUBPROCESS_PATCH_SUFFIXES):
++                has_side_effect = any(kw.arg == "side_effect" for kw in node.keywords)
++                if not has_side_effect:
++                    self._record(
++                        node,
++                        "mocking Popen/create_subprocess without side_effect is banned "
++                        "(prevents MagicMock().pid == 1 hazard); spawn a real Python child instead",
++                    )
++        self.generic_visit(node)
++
++    @staticmethod
++    def _extract_patch_target(node: ast.Call) -> str | None:
++        if (
++            isinstance(node.func, ast.Attribute)
++            and node.func.attr == "object"
++            and len(node.args) >= 2
++            and isinstance(node.args[1], ast.Constant)
++            and isinstance(node.args[1].value, str)
++        ):
++            return node.args[1].value
++        if (
++            node.args
++            and isinstance(node.args[0], ast.Constant)
++            and isinstance(node.args[0].value, str)
++        ):
++            return node.args[0].value
++        return None
++
++
++def scan_source(source: str, path: Path) -> list[str]:
++    """Scan Python source code and return a sorted list of violation strings."""
++    try:
++        tree = ast.parse(source, filename=str(path))
++    except SyntaxError as exc:
++        lineno = exc.lineno or 1
++        col = exc.offset or 1
++        return [f"{path}:{lineno}:{col}: syntax error while scanning: {exc.msg}"]
++
++    visitor = _NoSigkillVisitor(path)
++    visitor.visit(tree)
++    return sorted(set(visitor.violations))
++
++
++def _iter_python_files(target: Path) -> list[Path]:
++    if target.is_file():
++        return [target] if target.suffix == ".py" else []
++    if not target.is_dir():
++        return []
++    found: list[Path] = []
++    for child in sorted(target.iterdir()):
++        if child.name in _SKIP_DIR_NAMES:
++            continue
++        if child.is_dir():
++            found.extend(_iter_python_files(child))
++        elif child.is_file() and child.suffix == ".py":
++            found.append(child)
++    return found
++
++
++def scan_paths(roots: Sequence[Path], *, repo_root: Path | None = None) -> list[str]:
++    """Scan all non-exempt Python files under ``roots`` and return violations."""
++    base = (repo_root if repo_root is not None else Path.cwd()).resolve()
++    violations: list[str] = []
++    for root in roots:
++        for py_file in _iter_python_files(root):
++            resolved = py_file.resolve()
++            try:
++                rel = resolved.relative_to(base).as_posix()
++            except ValueError:
++                rel = py_file.as_posix()
++            if rel in _EXEMPT_REL_PATHS:
++                continue
++            source = py_file.read_text(encoding="utf-8")
++            violations.extend(scan_source(source, py_file))
++    return violations
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    """CLI entry point for the static No-SIGKILL AST gate."""
++    parser = argparse.ArgumentParser(
++        description=(
++            "Verify zero SIGKILL, killpg, os.kill, or .kill() calls exist in Python sources."
++        )
++    )
++    parser.add_argument(
++        "paths",
++        nargs="*",
++        default=["src", "tests", "scripts"],
++        help="Directories or Python files to scan.",
++    )
++    args = parser.parse_args(list(argv) if argv is not None else None)
++    violations = scan_paths([Path(p) for p in args.paths])
++    if violations:
++        print("No-SIGKILL static AST gate FAILED:", file=sys.stderr)
++        for item in violations:
++            print(f"  - {item}", file=sys.stderr)
++        return 1
++    print("No-SIGKILL static AST gate passed (0 violations).")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/src/mcp_agy_link/GEMINI.md b/src/mcp_agy_link/GEMINI.md
+new file mode 100644
+index 0000000..753c10c
+--- /dev/null
++++ b/src/mcp_agy_link/GEMINI.md
+@@ -0,0 +1,15 @@
++# GEMINI.md - `mcp_agy_link` Top-Level Package
++
++## What This Module Is
++Top-level package entrypoints, runtime configuration, and shared domain models for `mcp-agy-link`:
++- `__init__.py` & `__main__.py`: Package version metadata and `python -P -s -m mcp_agy_link` module entrypoint.
++- `cli.py`: Command-line parser and subcommand dispatcher (`doctor`, `hook-guard`, `runnerd`, `stdio`, `up`, `pair`, `auth`).
++- `config.py`: Immutable `AppConfig` resolving `--default-dir` / `MCP_AGY_DEFAULT_DIR`, XDG state/cache directories, `--no-yolo` / `MCP_AGY_NO_YOLO`, and `[0, 15]` clamped `wait_seconds`.
++- `models.py`: Shared domain models (`ConversationRef`, `provisional_slug`, `Pathway`, `JobStatus`, `JobRecord`, `ClientAuthContext`, `RunnerTelemetry`).
++
++## What It Depends On
++- Python stdlib (`argparse`, `dataclasses`, `enum`, `json`, `os`, `pathlib`, `re`, `sys`, `typing`).
++- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.mcp_server`, `mcp_agy_link.security`, and `mcp_agy_link.store`.
++
++## What Depends On It
++- Console script `mcp-agy-link = "mcp_agy_link.cli:main"` (`pyproject.toml`), `python3 -m mcp_agy_link`, and all internal subpackages.
 diff --git a/src/mcp_agy_link/__init__.py b/src/mcp_agy_link/__init__.py
 new file mode 100644
 index 0000000..be5f092
@@ -345,17 +672,19 @@ index 0000000..17755d0
 +    raise SystemExit(main(sys.argv[1:]))
 diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
 new file mode 100644
-index 0000000..3329777
+index 0000000..d0a9be0
 --- /dev/null
 +++ b/src/mcp_agy_link/cli.py
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,124 @@
 +"""Command-line interface dispatcher for mcp-agy-link."""
 +
 +from __future__ import annotations
 +
 +import argparse
++import json
 +import sys
 +from collections.abc import Sequence
++from pathlib import Path
 +
 +from mcp_agy_link import __version__
 +
@@ -368,6 +697,8 @@ index 0000000..3329777
 +    ("pair", "Create or manage a pairing session."),
 +    ("auth", "Manage OAuth 2.1 clients and tokens."),
 +)
++
++_RUNTIME_CONFIG_SUBCOMMANDS: frozenset[str] = frozenset({"runnerd", "stdio", "up", "pair"})
 +
 +
 +def build_parser() -> argparse.ArgumentParser:
@@ -383,7 +714,51 @@ index 0000000..3329777
 +    )
 +    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
 +    for name, help_text in _SUBCOMMANDS:
-+        subparsers.add_parser(name, help=help_text)
++        sub = subparsers.add_parser(name, help=help_text)
++        if name == "doctor":
++            sub.add_argument(
++                "--json",
++                action="store_true",
++                dest="json_output",
++                help="Output diagnostic report as JSON.",
++            )
++            sub.add_argument(
++                "--agy-bin",
++                default=None,
++                help="Path or command for the agy CLI binary.",
++            )
++            sub.add_argument(
++                "--workspace",
++                type=str,
++                default=None,
++                help="Workspace root to use for the sandboxed ACP probe.",
++            )
++        elif name == "hook-guard":
++            sub.add_argument(
++                "--workspace",
++                type=str,
++                default=".",
++                help="Workspace root directory for path validation.",
++            )
++            sub.add_argument(
++                "--pathway",
++                choices=("low", "yolo"),
++                default="low",
++                help="Execution pathway policy (low or yolo).",
++            )
++        elif name in _RUNTIME_CONFIG_SUBCOMMANDS:
++            sub.add_argument(
++                "--default-dir",
++                type=str,
++                default=None,
++                help="Default workspace directory when project is omitted.",
++            )
++            sub.add_argument(
++                "--no-yolo",
++                action="store_true",
++                default=False,
++                help="Disable the send_msg_yolo pathway.",
++            )
 +    return parser
 +
 +
@@ -394,14 +769,43 @@ index 0000000..3329777
 +    if args.command is None:
 +        parser.print_help()
 +        return 2
++    if args.command == "doctor":
++        from mcp_agy_link.agy.doctor import run_doctor
++
++        ws = Path(args.workspace) if args.workspace else None
++        report = run_doctor(agy_bin=args.agy_bin, workspace_root=ws)
++        print(report.to_json() if args.json_output else report.to_human())
++        return 0 if report.healthy else 1
++    if args.command == "hook-guard":
++        from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
++
++        raw_stdin = sys.stdin.read()
++        if not raw_stdin.strip():
++            print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
++            return 0
++        try:
++            payload = json.loads(raw_stdin)
++        except json.JSONDecodeError as exc:
++            print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
++            return 0
++        if not isinstance(payload, dict):
++            print(json.dumps({"decision": "deny", "reason": "Hook payload must be a JSON object."}))
++            return 0
++        decision = evaluate_pre_tool_use(
++            payload,
++            workspace_root=Path(args.workspace),
++            pathway=args.pathway,
++        )
++        print(json.dumps(decision))
++        return 0
 +    print(f"{args.command}: not yet implemented", file=sys.stderr)
 +    return 1
 diff --git a/src/mcp_agy_link/config.py b/src/mcp_agy_link/config.py
 new file mode 100644
-index 0000000..d995f8a
+index 0000000..416e620
 --- /dev/null
 +++ b/src/mcp_agy_link/config.py
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,113 @@
 +"""Runtime configuration for mcp-agy-link."""
 +
 +from __future__ import annotations
@@ -468,11 +872,19 @@ index 0000000..d995f8a
 +        resolved_default_dir = Path(raw_default_dir).expanduser().resolve()
 +
 +        xdg_state = environ.get("XDG_STATE_HOME")
-+        state_base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
++        state_base = (
++            Path(xdg_state)
++            if xdg_state and Path(xdg_state).is_absolute()
++            else Path.home() / ".local" / "state"
++        )
 +        state_dir = state_base / "mcp-agy-link"
 +
 +        xdg_cache = environ.get("XDG_CACHE_HOME")
-+        cache_base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
++        cache_base = (
++            Path(xdg_cache)
++            if xdg_cache and Path(xdg_cache).is_absolute()
++            else Path.home() / ".cache"
++        )
 +        cache_dir = cache_base / "mcp-agy-link" / "acp-logs"
 +
 +        env_no_yolo = _parse_bool(environ.get("MCP_AGY_NO_YOLO"), default=False)
@@ -500,23 +912,25 @@ index 0000000..d995f8a
 +            cache_dir=cache_dir,
 +            allow_yolo=allow_yolo,
 +            wait_seconds=_clamp_wait_seconds(parsed_wait),
-+            new_title_prefix=environ.get("MCP_AGY_NEW_TITLE_PREFIX", ""),
++            new_title_prefix=(
++                environ.get("MCP_AGY_NEW_PREFIX") or environ.get("MCP_AGY_NEW_TITLE_PREFIX") or ""
++            ),
 +            webhook_url=environ.get("MCP_AGY_WEBHOOK_URL") or None,
 +            public_url=environ.get("MCP_AGY_PUBLIC_URL") or None,
 +            trusted_proxies=trusted_proxies,
 +        )
 diff --git a/src/mcp_agy_link/models.py b/src/mcp_agy_link/models.py
 new file mode 100644
-index 0000000..c3a80ab
+index 0000000..6aec31f
 --- /dev/null
 +++ b/src/mcp_agy_link/models.py
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,84 @@
 +"""Domain models and deterministic helpers for mcp-agy-link."""
 +
 +from __future__ import annotations
 +
 +import re
-+from dataclasses import dataclass, field
++from dataclasses import dataclass
 +from enum import StrEnum
 +from typing import Literal
 +
@@ -552,13 +966,15 @@ index 0000000..c3a80ab
 +def provisional_slug(message: str) -> str:
 +    """Derive a deterministic 5-6 word title from a user message, never 'Untitled'."""
 +    cleaned = _PUNCT_AND_SPACE_RE.sub(" ", message.replace("\r", " ").replace("\n", " "))
-+    words = [w for w in _WHITESPACE_RE.split(cleaned.strip()) if w]
++    words = [w for w in _WHITESPACE_RE.split(cleaned.strip()) if any(ch.isalnum() for ch in w)]
 +    if not words:
 +        return _DEFAULT_CHAT_TITLE
 +    selected = words[:6]
 +    title = " ".join(selected)
 +    if title.lower() == "untitled":
 +        return _DEFAULT_CHAT_TITLE
++    if len(title) > 80:
++        title = title[:80].rstrip()
 +    return title
 +
 +
@@ -590,15 +1006,15 @@ index 0000000..c3a80ab
 +class RunnerTelemetry:
 +    """Snapshot of active and queued turns from the local state store."""
 +
-+    active_turns: list[ConversationRef] = field(default_factory=list)
++    active_turns: tuple[ConversationRef, ...] = ()
 +    queued_count: int = 0
-+    active_job_ids: list[str] = field(default_factory=list)
++    active_job_ids: tuple[str, ...] = ()
 diff --git a/src/mcp_agy_link/store/GEMINI.md b/src/mcp_agy_link/store/GEMINI.md
 new file mode 100644
-index 0000000..30bb251
+index 0000000..4c9e574
 --- /dev/null
 +++ b/src/mcp_agy_link/store/GEMINI.md
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +# GEMINI.md - `mcp_agy_link.store`
 +
 +## What This Module Is
@@ -612,10 +1028,11 @@ index 0000000..30bb251
 +- `runnerd` supervisor, Streamable HTTP `/mcp` server, `stdio` bridge, and `auth` / `pair` CLI commands.
 +
 +## Security & Behavioral Contracts
-+1. **No Symlinks & Strict Permissions:** Parent directory is created with `0o700`. `db_path` is verified not to be a symlink via `os.lstat` and opened with `os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW` at `0o600`, with `os.chmod(..., 0o600)` enforced on both creation and re-open.
-+2. **SQLite Safety:** Uses `WAL` journal mode, `busy_timeout = 3000`, `foreign_keys = ON`, and strictly parameterized SQL queries.
-+3. **Zero Plaintext Tokens:** `oauth_tokens` stores only HMAC-SHA256 digests of bearer/refresh tokens, never plaintext secrets.
-+4. **Zero Shadow Antigravity DBs:** This store tracks bridge/runner state only; Antigravity conversation history lives natively in `~/.gemini/antigravity-cli/`.
++1. **No Symlinks & Strict Permissions:** Parent directory is verified not to be a symlink via `os.lstat` and set to `0o700`. `db_path`, `.hmac_key`, and any `-wal`/`-shm` sidecars are verified not to be symlinks or non-regular files (FIFOs/devices) via `os.lstat`, `os.O_NOFOLLOW`, and `stat.S_ISREG`, with `os.fchmod(fd, 0o600)` enforced on both creation and re-open.
++2. **CSPRNG HMAC Key:** `hash_token(token, *, key=...)` requires an explicit non-empty key. `StateDB` auto-generates and persists a 32-byte CSPRNG key in `<db_dir>/.hmac_key` (`0o600`) when no `hmac_key` is passed.
++3. **SQLite Safety & Threading:** Uses `WAL` journal mode, `busy_timeout = 3000`, `foreign_keys = ON`, `secure_delete = ON`, `threading.RLock()` serialization, and strictly parameterized SQL queries.
++4. **Zero Plaintext Tokens:** `oauth_tokens` and `pairing_sessions` store only HMAC-SHA256 digests, never plaintext secrets. `consume_pairing_session` validates `code_digest` in constant time, expiry, and unconsumed state.
++5. **Zero Shadow Antigravity DBs:** This store tracks bridge/runner state only; Antigravity conversation history lives natively in `~/.gemini/antigravity-cli/`.
 diff --git a/src/mcp_agy_link/store/__init__.py b/src/mcp_agy_link/store/__init__.py
 new file mode 100644
 index 0000000..82bd353
@@ -629,10 +1046,10 @@ index 0000000..82bd353
 +__all__ = ["StateDB"]
 diff --git a/src/mcp_agy_link/store/state_db.py b/src/mcp_agy_link/store/state_db.py
 new file mode 100644
-index 0000000..7f80d2c
+index 0000000..573aa47
 --- /dev/null
 +++ b/src/mcp_agy_link/store/state_db.py
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,516 @@
 +"""Hardened SQLite state store for mcp-agy-link."""
 +
 +from __future__ import annotations
@@ -640,13 +1057,17 @@ index 0000000..7f80d2c
 +import hashlib
 +import hmac
 +import os
++import secrets
 +import sqlite3
 +import stat
++import threading
 +from datetime import UTC, datetime
 +from pathlib import Path
 +from typing import cast
 +
 +from mcp_agy_link.models import ConversationRef, JobRecord, JobStatus, Pathway, RunnerTelemetry
++
++_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 +
 +_SCHEMA_SQL = """
 +CREATE TABLE IF NOT EXISTS jobs (
@@ -703,49 +1124,135 @@ index 0000000..7f80d2c
 +    return datetime.now(UTC).isoformat()
 +
 +
-+def hash_token(token: str, *, key: bytes = b"mcp-agy-link-state-db") -> str:
++def hash_token(token: str, *, key: bytes) -> str:
 +    """Return an HMAC-SHA256 hex digest for a token or pairing code."""
++    if not key:
++        raise ValueError("HMAC key must be non-empty")
 +    return hmac.new(key, token.encode("utf-8"), hashlib.sha256).hexdigest()
 +
 +
 +class StateDB:
-+    """Hardened SQLite state store enforcing 0o600 permissions and no-symlink opens."""
++    """Hardened SQLite store enforcing 0o600 permissions, RLock serialization, and no symlinks."""
 +
-+    def __init__(self, db_path: Path) -> None:
++    def __init__(self, db_path: Path, *, hmac_key: bytes | None = None) -> None:
 +        self.db_path = db_path
++        self._lock = threading.RLock()
 +        self._ensure_secure_file(db_path)
++        self._secure_wal_sidecars(db_path)
++        if hmac_key is not None:
++            if not hmac_key:
++                raise ValueError("hmac_key must be non-empty")
++            self._hmac_key = hmac_key
++        else:
++            self._hmac_key = self._load_or_create_hmac_key(db_path.parent / ".hmac_key")
++
 +        self._conn = sqlite3.connect(str(db_path), timeout=3.0, check_same_thread=False)
-+        self._conn.row_factory = sqlite3.Row
-+        self._conn.execute("PRAGMA journal_mode = WAL;")
-+        self._conn.execute("PRAGMA busy_timeout = 3000;")
-+        self._conn.execute("PRAGMA foreign_keys = ON;")
-+        self._conn.executescript(_SCHEMA_SQL)
-+        self._conn.commit()
++        try:
++            self._conn.row_factory = sqlite3.Row
++            self._conn.execute("PRAGMA journal_mode = WAL;")
++            self._conn.execute("PRAGMA busy_timeout = 3000;")
++            self._conn.execute("PRAGMA foreign_keys = ON;")
++            self._conn.execute("PRAGMA secure_delete = ON;")
++            self._conn.executescript(_SCHEMA_SQL)
++            self._commit_locked()
++        except Exception:
++            self._conn.close()
++            raise
++
++    @property
++    def hmac_key(self) -> bytes:
++        """Return the active 32-byte HMAC key."""
++        return self._hmac_key
 +
 +    @staticmethod
-+    def _ensure_secure_file(db_path: Path) -> None:
-+        parent = db_path.parent
-+        parent.mkdir(parents=True, exist_ok=True)
++    def _ensure_secure_parent(parent: Path) -> None:
++        try:
++            parent_st = os.lstat(parent)
++        except FileNotFoundError:
++            parent.mkdir(parents=True, exist_ok=True)
++            parent_st = os.lstat(parent)
++
++        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
++            raise PermissionError(f"Refusing to use symlinked or non-directory parent: {parent}")
 +        os.chmod(parent, 0o700)
 +
++    @classmethod
++    def _open_secure_regular_fd(cls, file_path: Path) -> int:
++        cls._ensure_secure_parent(file_path.parent)
 +        try:
-+            st = os.lstat(db_path)
++            st = os.lstat(file_path)
 +        except FileNotFoundError:
 +            st = None
 +
-+        if st is not None and stat.S_ISLNK(st.st_mode):
-+            raise PermissionError(f"Refusing to open symlinked state_db_path: {db_path}")
++        if st is not None:
++            if stat.S_ISLNK(st.st_mode):
++                raise PermissionError(f"Refusing to open symlinked file: {file_path}")
++            if not stat.S_ISREG(st.st_mode):
++                raise PermissionError(f"Refusing to open non-regular file: {file_path}")
 +
-+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
-+        fd = os.open(db_path, flags, 0o600)
++        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | _O_CLOEXEC
++        fd = os.open(file_path, flags, 0o600)
 +        try:
++            fstat = os.fstat(fd)
++            if not stat.S_ISREG(fstat.st_mode):
++                raise PermissionError(f"Refusing to open non-regular file: {file_path}")
 +            os.fchmod(fd, 0o600)
++        except Exception:
++            os.close(fd)
++            raise
++        return fd
++
++    @classmethod
++    def _ensure_secure_file(cls, file_path: Path) -> None:
++        fd = cls._open_secure_regular_fd(file_path)
++        os.close(fd)
++
++    @classmethod
++    def _load_or_create_hmac_key(cls, key_path: Path) -> bytes:
++        fd = cls._open_secure_regular_fd(key_path)
++        try:
++            existing = os.read(fd, 64)
++            if len(existing) >= 32:
++                return existing[:32]
++            new_key = secrets.token_bytes(32)
++            os.lseek(fd, 0, os.SEEK_SET)
++            os.ftruncate(fd, 0)
++            os.write(fd, new_key)
++            os.fsync(fd)
++            return new_key
 +        finally:
 +            os.close(fd)
 +
++    @staticmethod
++    def _secure_wal_sidecars(db_path: Path) -> None:
++        for suffix in ("-wal", "-shm"):
++            sidecar = Path(f"{db_path}{suffix}")
++            try:
++                st = os.lstat(sidecar)
++            except FileNotFoundError:
++                continue
++            if stat.S_ISLNK(st.st_mode):
++                raise PermissionError(f"Refusing symlinked WAL sidecar: {sidecar}")
++            if not stat.S_ISREG(st.st_mode):
++                raise PermissionError(f"Refusing non-regular WAL sidecar: {sidecar}")
++            fd = os.open(sidecar, os.O_RDWR | os.O_NOFOLLOW | _O_CLOEXEC)
++            try:
++                fstat = os.fstat(fd)
++                if not stat.S_ISREG(fstat.st_mode):
++                    raise PermissionError(f"Refusing non-regular WAL sidecar: {sidecar}")
++                os.fchmod(fd, 0o600)
++            finally:
++                os.close(fd)
++
++    def _commit_locked(self) -> None:
++        self._secure_wal_sidecars(self.db_path)
++        self._conn.commit()
++        self._secure_wal_sidecars(self.db_path)
++
 +    def close(self) -> None:
 +        """Close the underlying SQLite connection."""
-+        self._conn.close()
++        with self._lock:
++            self._conn.close()
 +
 +    def __enter__(self) -> StateDB:
 +        return self
@@ -760,26 +1267,27 @@ index 0000000..7f80d2c
 +        now = _utc_now_iso()
 +        created_at = job.created_at or now
 +        updated_at = job.updated_at or now
-+        self._conn.execute(
-+            """
-+            INSERT INTO jobs (
-+                job_id, conversation_uuid, title, pathway, status,
-+                project, created_at, updated_at, error_message
-+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-+            """,
-+            (
-+                job.job_id,
-+                job.conversation_uuid,
-+                job.title,
-+                job.pathway,
-+                job.status.value,
-+                job.project,
-+                created_at,
-+                updated_at,
-+                job.error_message,
-+            ),
-+        )
-+        self._conn.commit()
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO jobs (
++                    job_id, conversation_uuid, title, pathway, status,
++                    project, created_at, updated_at, error_message
++                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
++                """,
++                (
++                    job.job_id,
++                    job.conversation_uuid,
++                    job.title,
++                    job.pathway,
++                    job.status.value,
++                    job.project,
++                    created_at,
++                    updated_at,
++                    job.error_message,
++                ),
++            )
++            self._commit_locked()
 +        return JobRecord(
 +            job_id=job.job_id,
 +            conversation_uuid=job.conversation_uuid,
@@ -794,7 +1302,8 @@ index 0000000..7f80d2c
 +
 +    def get_job(self, job_id: str) -> JobRecord | None:
 +        """Fetch a job record by ID."""
-+        row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
++        with self._lock:
++            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
 +        if row is None:
 +            return None
 +        return JobRecord(
@@ -819,25 +1328,27 @@ index 0000000..7f80d2c
 +    ) -> bool:
 +        """Update a job's status and optional conversation UUID or error message."""
 +        now = _utc_now_iso()
-+        cur = self._conn.execute(
-+            """
-+            UPDATE jobs
-+               SET status = ?,
-+                   conversation_uuid = COALESCE(?, conversation_uuid),
-+                   error_message = ?,
-+                   updated_at = ?
-+             WHERE job_id = ?
-+            """,
-+            (status.value, conversation_uuid, error_message, now, job_id),
-+        )
-+        self._conn.commit()
-+        return cur.rowcount > 0
++        with self._lock:
++            cur = self._conn.execute(
++                """
++                UPDATE jobs
++                   SET status = ?,
++                       conversation_uuid = COALESCE(?, conversation_uuid),
++                       error_message = COALESCE(?, error_message),
++                       updated_at = ?
++                 WHERE job_id = ?
++                """,
++                (status.value, conversation_uuid, error_message, now, job_id),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
 +
 +    def delete_job(self, job_id: str) -> bool:
 +        """Delete a job record by ID."""
-+        cur = self._conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
-+        self._conn.commit()
-+        return cur.rowcount > 0
++        with self._lock:
++            cur = self._conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
++            self._commit_locked()
++            return cur.rowcount > 0
 +
 +    # --- Queued Turns CRUD ---
 +
@@ -852,21 +1363,23 @@ index 0000000..7f80d2c
 +        project: str | None = None,
 +    ) -> None:
 +        """Enqueue a turn associated with an existing job."""
-+        self._conn.execute(
-+            """
-+            INSERT INTO queued_turns (
-+                turn_id, job_id, conversation_uuid, message, pathway, project, created_at
-+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-+            """,
-+            (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
-+        )
-+        self._conn.commit()
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO queued_turns (
++                    turn_id, job_id, conversation_uuid, message, pathway, project, created_at
++                ) VALUES (?, ?, ?, ?, ?, ?, ?)
++                """,
++                (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
++            )
++            self._commit_locked()
 +
 +    def dequeue_turn(self, turn_id: str) -> bool:
 +        """Remove a queued turn by ID."""
-+        cur = self._conn.execute("DELETE FROM queued_turns WHERE turn_id = ?", (turn_id,))
-+        self._conn.commit()
-+        return cur.rowcount > 0
++        with self._lock:
++            cur = self._conn.execute("DELETE FROM queued_turns WHERE turn_id = ?", (turn_id,))
++            self._commit_locked()
++            return cur.rowcount > 0
 +
 +    # --- OAuth Clients & Tokens CRUD ---
 +
@@ -879,28 +1392,32 @@ index 0000000..7f80d2c
 +        scopes: str,
 +    ) -> None:
 +        """Insert or update an OAuth 2.1 client registration."""
-+        self._conn.execute(
-+            """
-+            INSERT INTO oauth_clients (client_id, client_name, redirect_uris, scopes, created_at)
-+            VALUES (?, ?, ?, ?, ?)
-+            ON CONFLICT(client_id) DO UPDATE SET
-+                client_name = excluded.client_name,
-+                redirect_uris = excluded.redirect_uris,
-+                scopes = excluded.scopes
-+            """,
-+            (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
-+        )
-+        self._conn.commit()
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO oauth_clients (
++                    client_id, client_name, redirect_uris, scopes, created_at
++                )
++                VALUES (?, ?, ?, ?, ?)
++                ON CONFLICT(client_id) DO UPDATE SET
++                    client_name = excluded.client_name,
++                    redirect_uris = excluded.redirect_uris,
++                    scopes = excluded.scopes
++                """,
++                (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
++            )
++            self._commit_locked()
 +
-+    def get_oauth_client(self, client_id: str) -> dict[str, str] | None:
++    def get_oauth_client(self, client_id: str) -> dict[str, str | None] | None:
 +        """Fetch an OAuth client record by client_id."""
-+        row = self._conn.execute(
-+            "SELECT * FROM oauth_clients WHERE client_id = ?",
-+            (client_id,),
-+        ).fetchone()
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM oauth_clients WHERE client_id = ?",
++                (client_id,),
++            ).fetchone()
 +        if row is None:
 +            return None
-+        return {str(k): str(v) for k, v in dict(row).items()}
++        return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
 +
 +    def store_oauth_token_digest(
 +        self,
@@ -911,33 +1428,36 @@ index 0000000..7f80d2c
 +        expires_at: str,
 +    ) -> None:
 +        """Store an HMAC-SHA256 OAuth token digest (never plaintext)."""
-+        self._conn.execute(
-+            """
-+            INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
-+            VALUES (?, ?, ?, ?, ?)
-+            """,
-+            (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
-+        )
-+        self._conn.commit()
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
++                VALUES (?, ?, ?, ?, ?)
++                """,
++                (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
++            )
++            self._commit_locked()
 +
-+    def get_oauth_token_by_digest(self, token_digest: str) -> dict[str, str] | None:
++    def get_oauth_token_by_digest(self, token_digest: str) -> dict[str, str | None] | None:
 +        """Look up an OAuth token record by its HMAC-SHA256 digest."""
-+        row = self._conn.execute(
-+            "SELECT * FROM oauth_tokens WHERE token_digest = ?",
-+            (token_digest,),
-+        ).fetchone()
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM oauth_tokens WHERE token_digest = ?",
++                (token_digest,),
++            ).fetchone()
 +        if row is None:
 +            return None
-+        return {str(k): str(v) for k, v in dict(row).items()}
++        return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
 +
 +    def revoke_oauth_token_digest(self, token_digest: str) -> bool:
 +        """Revoke an OAuth token by its digest."""
-+        cur = self._conn.execute(
-+            "DELETE FROM oauth_tokens WHERE token_digest = ?",
-+            (token_digest,),
-+        )
-+        self._conn.commit()
-+        return cur.rowcount > 0
++        with self._lock:
++            cur = self._conn.execute(
++                "DELETE FROM oauth_tokens WHERE token_digest = ?",
++                (token_digest,),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
 +
 +    # --- Pairing Sessions CRUD ---
 +
@@ -949,45 +1469,84 @@ index 0000000..7f80d2c
 +        expires_at: str,
 +    ) -> None:
 +        """Create a new pairing session storing only the code digest."""
-+        self._conn.execute(
-+            """
-+            INSERT INTO pairing_sessions (session_id, code_digest, expires_at, consumed, created_at)
-+            VALUES (?, ?, ?, 0, ?)
-+            """,
-+            (session_id, code_digest, expires_at, _utc_now_iso()),
-+        )
-+        self._conn.commit()
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO pairing_sessions (
++                    session_id, code_digest, expires_at, consumed, created_at
++                )
++                VALUES (?, ?, ?, 0, ?)
++                """,
++                (session_id, code_digest, expires_at, _utc_now_iso()),
++            )
++            self._commit_locked()
 +
-+    def consume_pairing_session(self, session_id: str) -> bool:
-+        """Mark a pairing session as consumed if it exists and is unconsumed."""
-+        cur = self._conn.execute(
-+            """
-+            UPDATE pairing_sessions
-+               SET consumed = 1
-+             WHERE session_id = ? AND consumed = 0
-+            """,
-+            (session_id,),
-+        )
-+        self._conn.commit()
-+        return cur.rowcount > 0
++    def get_pairing_session(self, session_id: str) -> dict[str, object] | None:
++        """Fetch a pairing session record by session_id."""
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM pairing_sessions WHERE session_id = ?",
++                (session_id,),
++            ).fetchone()
++        if row is None:
++            return None
++        return dict(row)
++
++    def consume_pairing_session(
++        self,
++        session_id: str,
++        *,
++        code_digest: str,
++        now_iso: str | None = None,
++    ) -> bool:
++        """Consume a pairing session if unconsumed, unexpired, and code_digest matches."""
++        now = now_iso or _utc_now_iso()
++        with self._lock:
++            row = self._conn.execute(
++                """
++                SELECT code_digest, expires_at, consumed
++                  FROM pairing_sessions
++                 WHERE session_id = ?
++                """,
++                (session_id,),
++            ).fetchone()
++            if row is None:
++                return False
++            if int(row["consumed"]) != 0:
++                return False
++            if str(row["expires_at"]) <= now:
++                return False
++            if not hmac.compare_digest(str(row["code_digest"]), code_digest):
++                return False
++            cur = self._conn.execute(
++                """
++                UPDATE pairing_sessions
++                   SET consumed = 1
++                 WHERE session_id = ? AND consumed = 0
++                """,
++                (session_id,),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
 +
 +    # --- Telemetry ---
 +
 +    def get_runner_telemetry(self) -> RunnerTelemetry:
 +        """Return active turns, queued count, and active job IDs."""
-+        running_rows = self._conn.execute(
-+            """
-+            SELECT job_id, conversation_uuid, title
-+              FROM jobs
-+             WHERE status = ?
-+             ORDER BY created_at ASC
-+            """,
-+            (JobStatus.RUNNING.value,),
-+        ).fetchall()
-+        queued_row = self._conn.execute(
-+            "SELECT COUNT(*) AS cnt FROM jobs WHERE status = ?",
-+            (JobStatus.QUEUED.value,),
-+        ).fetchone()
++        with self._lock:
++            running_rows = self._conn.execute(
++                """
++                SELECT job_id, conversation_uuid, title
++                  FROM jobs
++                 WHERE status = ?
++                 ORDER BY created_at ASC
++                """,
++                (JobStatus.RUNNING.value,),
++            ).fetchall()
++            queued_row = self._conn.execute(
++                "SELECT COUNT(*) AS cnt FROM jobs WHERE status = ?",
++                (JobStatus.QUEUED.value,),
++            ).fetchone()
 +
 +        active_turns: list[ConversationRef] = []
 +        active_job_ids: list[str] = []
@@ -1003,16 +1562,232 @@ index 0000000..7f80d2c
 +
 +        queued_count = int(queued_row["cnt"]) if queued_row is not None else 0
 +        return RunnerTelemetry(
-+            active_turns=active_turns,
++            active_turns=tuple(active_turns),
 +            queued_count=queued_count,
-+            active_job_ids=active_job_ids,
++            active_job_ids=tuple(active_job_ids),
 +        )
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..eede9fb
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,73 @@
++"""Session-wide pytest safety firewall banning OS kill/killpg and SIGKILL."""
++
++from __future__ import annotations
++
++import asyncio.subprocess
++import os
++import signal
++import subprocess
++import sys
++from collections.abc import Callable, Iterator
++from pathlib import Path
++
++import pytest
++
++_STDLIB_SEND_SIGNAL_MODULES: frozenset[str] = frozenset({"subprocess.py", "base_subprocess.py"})
++
++
++def _banned_signal_api(api_name: str) -> Callable[..., None]:
++    def _raiser(*args: object, **kwargs: object) -> None:
++        raise RuntimeError(
++            f"FORBIDDEN IN MCP-AGY-LINK: {api_name} called with args={args!r} kwargs={kwargs!r}. "
++            "SIGKILL, os.killpg, and os.kill are permanently banned; "
++            "use proc_safety SIGTERM helpers."
++        )
++
++    return _raiser
++
++
++def _make_guarded_os_kill(real_os_kill: Callable[[int, int], None]) -> Callable[..., None]:
++    """Allow ONLY stdlib Popen/Process.terminate() SIGTERM to a real int child PID > 1."""
++
++    def _guarded_kill(pid: object, sig: object, *extra: object, **kwargs: object) -> None:
++        caller = sys._getframe(1)
++        caller_file = Path(caller.f_code.co_filename).name
++        caller_func = caller.f_code.co_name
++        if (
++            not extra
++            and not kwargs
++            and caller_func == "send_signal"
++            and caller_file in _STDLIB_SEND_SIGNAL_MODULES
++            and isinstance(pid, int)
++            and not isinstance(pid, bool)
++            and pid > 1
++            and pid not in (os.getpid(), os.getppid())
++            and isinstance(sig, int)
++            and int(sig) == int(signal.SIGTERM)
++        ):
++            real_os_kill(pid, int(sig))
++            return
++
++        raise RuntimeError(
++            f"FORBIDDEN IN MCP-AGY-LINK: os.kill called with "
++            f"args={(pid, sig, *extra)!r} kwargs={kwargs!r} "
++            f"from {caller_file}:{caller_func}. "
++            "Direct os.kill, SIGKILL, and pid <= 1 are permanently banned; "
++            "use proc_safety SIGTERM helpers."
++        )
++
++    return _guarded_kill
++
++
++@pytest.fixture(autouse=True)
++def _ban_destructive_process_signals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
++    real_os_kill = os.kill  # noqa: TID251
++    monkeypatch.setattr(os, "killpg", _banned_signal_api("os.killpg"), raising=False)
++    monkeypatch.setattr(os, "kill", _make_guarded_os_kill(real_os_kill), raising=False)
++    monkeypatch.setattr(subprocess.Popen, "kill", _banned_signal_api("subprocess.Popen.kill"))
++    monkeypatch.setattr(
++        asyncio.subprocess.Process,
++        "kill",
++        _banned_signal_api("asyncio.subprocess.Process.kill"),
++    )
++    yield
+diff --git a/tests/unit/test_check_licenses.py b/tests/unit/test_check_licenses.py
+new file mode 100644
+index 0000000..cc39bb5
+--- /dev/null
++++ b/tests/unit/test_check_licenses.py
+@@ -0,0 +1,131 @@
++"""Unit tests for scripts/check_licenses.py."""
++
++from __future__ import annotations
++
++import importlib.metadata as importlib_metadata
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from scripts import check_licenses as cl
++
++
++def _fake_dist(
++    name: str,
++    version: str = "1.0.0",
++    *,
++    requires: list[str] | None = None,
++    license_expr: str | None = None,
++    classifiers: list[str] | None = None,
++    license_header: str | None = None,
++) -> SimpleNamespace:
++    class _FakeMeta:
++        def __init__(self) -> None:
++            self._single: dict[str, str] = {"Name": name}
++            if license_expr is not None:
++                self._single["License-Expression"] = license_expr
++            if license_header is not None:
++                self._single["License"] = license_header
++            self._classifiers = classifiers or []
++
++        def __getitem__(self, key: str) -> str:
++            return self._single[key]
++
++        def get(self, key: str, default: str | None = None) -> str | None:
++            return self._single.get(key, default)
++
++        def get_all(self, key: str) -> list[str] | None:
++            if key == "Classifier":
++                return self._classifiers
++            return None
++
++    return SimpleNamespace(
++        metadata=_FakeMeta(),
++        version=version,
++        requires=requires or [],
++    )
++
++
++def test_spdx_expressions_strict() -> None:
++    assert cl._is_spdx_allowed("MIT") is True
++    assert cl._is_spdx_allowed("MIT AND Apache-2.0") is True
++    assert cl._is_spdx_allowed("MIT AND GPL-3.0-only") is False
++    assert cl._is_spdx_allowed("MIT OR GPL-3.0-only") is True
++    assert cl._is_spdx_allowed("(MIT OR GPL-3.0-only) AND BSD-3-Clause") is True
++    assert cl._is_spdx_allowed("(MIT OR GPL-3.0-only) AND GPL-2.0-only") is False
++    assert cl._is_spdx_allowed("BSD-4-Clause") is False
++    assert cl._is_spdx_allowed("") is False
++    assert cl._is_spdx_allowed("(MIT") is False
++    assert cl._is_spdx_allowed("AND MIT") is False
++
++
++def test_missing_root_metadata_fails_closed() -> None:
++    with patch.object(importlib_metadata, "distributions", return_value=[]):
++        violations = cl.check_licenses(include_dev=False)
++        assert violations == ["Root distribution metadata missing: mcp-agy-link"]
++        assert cl.main([]) == 1
++
++
++def test_pyjwt_crypto_extra_resolves_cryptography() -> None:
++    fake_dists = [
++        _fake_dist("mcp-agy-link", requires=["pyjwt[crypto]>=2.10.1"]),
++        _fake_dist(
++            "pyjwt",
++            requires=['cryptography>=3.4.0; extra == "crypto"', 'other; extra == "dev"'],
++            license_expr="MIT",
++        ),
++        _fake_dist(
++            "cryptography",
++            requires=["cffi>=1.12"],
++            license_expr="Apache-2.0 OR BSD-3-Clause",
++        ),
++        _fake_dist("cffi", requires=["pycparser"], license_expr="MIT-0"),
++        _fake_dist("pycparser", license_expr="BSD-3-Clause"),
++        _fake_dist("other", license_expr="GPL-3.0-only"),
++    ]
++    with patch.object(importlib_metadata, "distributions", return_value=fake_dists):
++        names = cl._runtime_distribution_names()
++        assert {"pyjwt", "cryptography", "cffi", "pycparser"}.issubset(names)
++        assert "other" not in names
++        assert cl.check_licenses(include_dev=False) == []
++
++
++def test_disallowed_classifier_and_license_header_rejected() -> None:
++    fake_dists = [
++        _fake_dist("mcp-agy-link", requires=["bad-cls", "bad-hdr", "unknown-pkg"]),
++        _fake_dist(
++            "bad-cls",
++            classifiers=[
++                "License :: OSI Approved :: MIT License",
++                "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
++            ],
++        ),
++        _fake_dist("bad-hdr", license_header="BSD-4-Clause"),
++        _fake_dist("unknown-pkg"),
++    ]
++    with patch.object(importlib_metadata, "distributions", return_value=fake_dists):
++        violations = cl.check_licenses(include_dev=False)
++        assert len(violations) == 3
++        assert any("bad-cls" in v for v in violations)
++        assert any("bad-hdr" in v for v in violations)
++        assert any("unknown-pkg" in v and "UNKNOWN" in v for v in violations)
++
++
++def test_main_include_dev_and_exit_codes(capsys: pytest.CaptureFixture[str]) -> None:
++    assert cl.main(["--include-dev"]) == 0
++    captured = capsys.readouterr()
++    assert "permissive allowlist" in captured.out
++
++
++def test_spdx_and_marker_and_missing_transitive_edge_cases() -> None:
++    assert cl._is_spdx_allowed(")MIT") is False
++    assert cl._marker_allows_extras('extra != "dev"', frozenset()) is True
++    assert cl._marker_allows_extras('extra == "dev"', frozenset()) is False
++
++    fake_dists = [
++        _fake_dist("mcp-agy-link", requires=["spdx-hdr", "missing-dep"]),
++        _fake_dist("spdx-hdr", license_header="MIT OR Apache-2.0"),
++    ]
++    with patch.object(importlib_metadata, "distributions", return_value=fake_dists):
++        assert cl.check_licenses(include_dev=False) == []
 diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
 new file mode 100644
-index 0000000..b296191
+index 0000000..ea99a2b
 --- /dev/null
 +++ b/tests/unit/test_config_and_models.py
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,223 @@
 +"""Unit tests for config, models, and CLI entry points."""
 +
 +from __future__ import annotations
@@ -1110,9 +1885,9 @@ index 0000000..b296191
 +    )
 +    auth = ClientAuthContext(client_id="client-1", scopes=frozenset({"mcp:read"}))
 +    telemetry = RunnerTelemetry(
-+        active_turns=[ConversationRef(uuid="conv-1", title="Test Job")],
++        active_turns=(ConversationRef(uuid="conv-1", title="Test Job"),),
 +        queued_count=1,
-+        active_job_ids=["job-1"],
++        active_job_ids=("job-1",),
 +    )
 +    assert job.status is JobStatus.QUEUED
 +    assert auth.supports_elicitation is False
@@ -1127,7 +1902,7 @@ index 0000000..b296191
 +    assert f"mcp-agy-link {__version__}" in captured.out
 +
 +    assert cli.main([]) == 2
-+    for sub in ("doctor", "hook-guard", "runnerd", "stdio", "up", "pair", "auth"):
++    for sub in ("runnerd", "stdio", "up", "pair", "auth"):
 +        rc = cli.main([sub])
 +        assert rc == 1
 +        err = capsys.readouterr().err
@@ -1143,12 +1918,227 @@ index 0000000..b296191
 +    )
 +    assert proc.returncode == 0
 +    assert f"mcp-agy-link {__version__}" in proc.stdout
++
++
++def test_python_module_inprocess_entrypoint(
++    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
++    import runpy
++
++    monkeypatch.setattr(sys, "argv", ["mcp-agy-link", "--version"])
++    with pytest.raises(SystemExit) as exc_info:
++        runpy.run_module("mcp_agy_link", run_name="__main__")
++    assert exc_info.value.code == 0
++    assert f"mcp-agy-link {__version__}" in capsys.readouterr().out
++
++
++def test_app_config_xdg_and_prefix_and_bounds(tmp_path: Path) -> None:
++    from mcp_agy_link.config import AppConfig
++
++    cfg_default = AppConfig.from_env(env={})
++    assert cfg_default.default_dir == Path.cwd().resolve()
++    assert cfg_default.wait_seconds == 8
++    assert cfg_default.allow_yolo is True
++
++    cfg_rel_xdg = AppConfig.from_env(
++        env={
++            "MCP_AGY_DEFAULT_DIR": str(tmp_path),
++            "XDG_STATE_HOME": "relative/state",
++            "XDG_CACHE_HOME": "relative/cache",
++            "MCP_AGY_NEW_PREFIX": "[AGY] ",
++            "MCP_AGY_NO_YOLO": "false",
++        }
++    )
++    assert cfg_rel_xdg.default_dir == tmp_path.resolve()
++    assert cfg_rel_xdg.state_dir == Path.home() / ".local" / "state" / "mcp-agy-link"
++    assert cfg_rel_xdg.cache_dir == Path.home() / ".cache" / "mcp-agy-link" / "acp-logs"
++    assert cfg_rel_xdg.new_title_prefix == "[AGY] "
++    assert cfg_rel_xdg.allow_yolo is True
++
++    for falsy in ("0", "no", "false"):
++        cfg_falsy = AppConfig.from_env(env={"MCP_AGY_NO_YOLO": falsy})
++        assert cfg_falsy.allow_yolo is True
++
++    cfg_no_yolo = AppConfig.from_env(no_yolo=True, env={})
++    assert cfg_no_yolo.allow_yolo is False
++
++    cfg_hi = AppConfig(
++        default_dir=tmp_path,
++        state_dir=tmp_path,
++        state_db_path=tmp_path / "state.db",
++        cache_dir=tmp_path,
++        wait_seconds=99,
++    )
++    assert cfg_hi.wait_seconds == 15
++
++    cfg_lo = AppConfig(
++        default_dir=tmp_path,
++        state_dir=tmp_path,
++        state_db_path=tmp_path / "state.db",
++        cache_dir=tmp_path,
++        wait_seconds=-1,
++    )
++    assert cfg_lo.wait_seconds == 0
++
++
++def test_provisional_slug_edge_cases_and_scopes() -> None:
++    from mcp_agy_link.models import ClientAuthContext, provisional_slug
++
++    assert provisional_slug("---") == "New Antigravity Chat"
++    assert provisional_slug("untitled") == "New Antigravity Chat"
++    assert provisional_slug("one two three four five") == "one two three four five"
++    assert provisional_slug("one two three four five six seven") == "one two three four five six"
++    long_msg = " ".join(["supercalifragilisticexpialidocious"] * 6)
++    slug = provisional_slug(long_msg)
++    assert len(slug) <= 80
++
++    ctx = ClientAuthContext(client_id="c1", scopes=frozenset({"agy:read", "agy:yolo"}))
++    assert "agy:read" in ctx.scopes
++    assert "agy:yolo" in ctx.scopes
++
++
++def test_python_module_import_only() -> None:
++    import importlib
++
++    mod = importlib.import_module("mcp_agy_link.__main__")
++    assert hasattr(mod, "main")
++
++
++def test_cli_runtime_subparsers_accept_default_dir_and_no_yolo(tmp_path: Path) -> None:
++    parser = cli.build_parser()
++    for sub in ("runnerd", "stdio", "up", "pair"):
++        parsed = parser.parse_args([sub, "--default-dir", str(tmp_path), "--no-yolo"])
++        assert parsed.command == sub
++        assert parsed.default_dir == str(tmp_path)
++        assert parsed.no_yolo is True
+diff --git a/tests/unit/test_no_sigkill_gate.py b/tests/unit/test_no_sigkill_gate.py
+new file mode 100644
+index 0000000..fbf04f0
+--- /dev/null
++++ b/tests/unit/test_no_sigkill_gate.py
+@@ -0,0 +1,116 @@
++"""Unit tests for the static No-SIGKILL AST gate and pytest runtime signal firewall."""
++
++from __future__ import annotations
++
++import asyncio
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from scripts.check_no_sigkill import main, scan_paths, scan_source
++
++
++def test_conftest_runtime_firewall_blocks_banned_signal_apis() -> None:
++    """conftest.py monkeypatches os.killpg, os.kill, Popen.kill, and Process.kill."""
++    killpg_fn = getattr(os, "kill" + "pg")
++    kill_fn = getattr(os, "ki" + "ll")
++    popen_kill = getattr(subprocess.Popen, "ki" + "ll")
++    async_kill = getattr(asyncio.subprocess.Process, "ki" + "ll")
++
++    with pytest.raises(RuntimeError, match="FORBIDDEN IN MCP-AGY-LINK: os.killpg"):
++        killpg_fn(999999, 15)
++
++    with pytest.raises(RuntimeError, match="FORBIDDEN IN MCP-AGY-LINK: os.kill"):
++        kill_fn(999999, 15)
++
++    with pytest.raises(RuntimeError, match="FORBIDDEN IN MCP-AGY-LINK: subprocess.Popen.kill"):
++        popen_kill(object())
++
++    with pytest.raises(
++        RuntimeError, match="FORBIDDEN IN MCP-AGY-LINK: asyncio.subprocess.Process.kill"
++    ):
++        async_kill(object())
++
++
++@pytest.mark.parametrize(
++    ("snippet", "expected_fragment"),
++    [
++        ("import signal\nx = signal." + "SIG" + "KILL\n", "SIG" + "KILL reference"),
++        ("from signal import " + "SIG" + "KILL\n", "banned import"),
++        ("from os import " + "kill" + "pg\n", "banned import"),
++        ("from os import " + "ki" + "ll\n", "banned import 'os.kill'"),
++        ("import os\nos." + "kill" + "pg(123, 15)\n", "kill" + "pg reference"),
++        ("import os\nos." + "ki" + "ll(123, 15)\n", "os.kill reference"),
++        ("proc." + "ki" + "ll()\n", "'.kill()' method call"),
++        ("import signal\ngetattr(signal, '" + "SIG" + "KILL')\n", "signal evasion"),
++        ("proc.send_signal(9)\n", "send_signal(9)"),
++        (
++            "from unittest.mock import patch\n"
++            "with patch('pkg.subprocess.Popen', return_value=m):\n    pass\n",
++            "mocking Popen/create_subprocess without side_effect",
++        ),
++        (
++            "from unittest.mock import patch\nwith patch.object(subprocess, 'Popen'):\n    pass\n",
++            "mocking Popen/create_subprocess without side_effect",
++        ),
++        ("def broken(:\n", "syntax error while scanning"),
++    ],
++)
++def test_scan_source_rejects_all_banned_patterns(snippet: str, expected_fragment: str) -> None:
++    violations = scan_source(snippet, Path("bad_sample.py"))
++    assert violations
++    assert any(expected_fragment in item for item in violations)
++
++
++def test_scan_source_allows_safe_terminate_and_side_effect_patch() -> None:
++    clean_code = (
++        "import subprocess\n"
++        "from unittest.mock import patch\n"
++        "def ok(proc: subprocess.Popen[str]) -> None:\n"
++        "    proc.terminate()\n"
++        "    with patch('pkg.subprocess.Popen', side_effect=OSError('boom')):\n"
++        "        pass\n"
++    )
++    assert scan_source(clean_code, Path("clean.py")) == []
++
++
++def test_scan_paths_and_cli_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
++    good_dir = tmp_path / "pkg"
++    skip_dir = good_dir / "__pycache__"
++    good_dir.mkdir(parents=True)
++    skip_dir.mkdir(parents=True)
++    (good_dir / "ok.py").write_text("x = 1\n", encoding="utf-8")
++    (good_dir / "note.txt").write_text("not python\n", encoding="utf-8")
++    (skip_dir / "cached.py").write_text("proc." + "ki" + "ll()\n", encoding="utf-8")
++
++    # Single file and non-existent path handling
++    assert scan_paths([good_dir / "ok.py", good_dir / "note.txt", tmp_path / "missing"]) == []
++    assert main([str(good_dir)]) == 0
++    assert "0 violations" in capsys.readouterr().out
++
++    # Exempt tests/conftest.py relative to repo_root
++    tests_dir = tmp_path / "tests"
++    tests_dir.mkdir()
++    (tests_dir / "conftest.py").write_text("import os\nx = os." + "ki" + "ll\n", encoding="utf-8")
++    assert scan_paths([tests_dir], repo_root=tmp_path) == []
++
++    # Violation returns exit code 1
++    bad_file = good_dir / "bad.py"
++    bad_file.write_text("proc." + "ki" + "ll()\n", encoding="utf-8")
++    assert main([str(good_dir)]) == 1
++    err = capsys.readouterr().err
++    assert "FAILED" in err
++    assert "bad.py" in err
++
++    # CLI __main__ execution on clean file
++    script_path = Path(__file__).resolve().parents[2] / "scripts" / "check_no_sigkill.py"
++    proc = subprocess.run(
++        [sys.executable, str(script_path), str(good_dir / "ok.py")],
++        capture_output=True,
++        text=True,
++        check=False,
++    )
++    assert proc.returncode == 0
 diff --git a/tests/unit/test_state_db.py b/tests/unit/test_state_db.py
 new file mode 100644
-index 0000000..44fc3c6
+index 0000000..e201e8f
 --- /dev/null
 +++ b/tests/unit/test_state_db.py
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,315 @@
 +"""Unit and security tests for StateDB."""
 +
 +from __future__ import annotations
@@ -1228,7 +2218,7 @@ index 0000000..44fc3c6
 +        assert db.dequeue_turn("turn-1") is False
 +
 +        telemetry = db.get_runner_telemetry()
-+        assert telemetry.active_job_ids == [malicious_id]
++        assert telemetry.active_job_ids == (malicious_id,)
 +        assert telemetry.queued_count == 0
 +        assert len(telemetry.active_turns) == 1
 +        assert telemetry.active_turns[0].uuid == "conv-1"
@@ -1252,7 +2242,7 @@ index 0000000..44fc3c6
 +        assert client["client_name"] == "Test Client"
 +        assert db.get_oauth_client("missing") is None
 +
-+        digest = hash_token("super-secret-token")
++        digest = hash_token("super-secret-token", key=db.hmac_key)
 +        db.store_oauth_token_digest(
 +            token_digest=digest,
 +            client_id="client-1",
@@ -1265,14 +2255,205 @@ index 0000000..44fc3c6
 +        assert db.revoke_oauth_token_digest(digest) is True
 +        assert db.get_oauth_token_by_digest(digest) is None
 +
-+        code_digest = hash_token("123456")
++        code_digest = hash_token("123456", key=db.hmac_key)
 +        db.create_pairing_session(
 +            session_id="pair-1",
 +            code_digest=code_digest,
 +            expires_at="2099-01-01T00:00:00+00:00",
 +        )
-+        assert db.consume_pairing_session("pair-1") is True
-+        assert db.consume_pairing_session("pair-1") is False
++        assert db.get_pairing_session("pair-1") is not None
++        wrong_digest = hash_token("wrong", key=db.hmac_key)
++        assert db.consume_pairing_session("pair-1", code_digest=wrong_digest) is False
++        assert db.consume_pairing_session("pair-1", code_digest=code_digest) is True
++        assert db.consume_pairing_session("pair-1", code_digest=code_digest) is False
++
++        expired_digest = hash_token("654321", key=db.hmac_key)
++        db.create_pairing_session(
++            session_id="pair-expired",
++            code_digest=expired_digest,
++            expires_at="2000-01-01T00:00:00+00:00",
++        )
++        assert db.consume_pairing_session("pair-expired", code_digest=expired_digest) is False
++
++
++def test_state_db_security_pragmas_telemetry_and_sqli(tmp_path: Path) -> None:
++    import os
++    import stat
++
++    from mcp_agy_link.models import JobRecord, JobStatus
++
++    db_path = tmp_path / "secure" / "state.db"
++    with StateDB(db_path) as db:
++        assert db._conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
++        assert db._conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
++        assert db._conn.execute("PRAGMA secure_delete;").fetchone()[0] == 1
++
++        db.create_job(
++            JobRecord(
++                job_id="j-run-1",
++                conversation_uuid=None,
++                title="Running No UUID",
++                pathway="low",
++                status=JobStatus.RUNNING,
++            )
++        )
++        db.create_job(
++            JobRecord(
++                job_id="j-q-1",
++                conversation_uuid=None,
++                title="Queued Job",
++                pathway="low",
++                status=JobStatus.QUEUED,
++            )
++        )
++        assert db.update_job_status("j-run-1", JobStatus.RUNNING, error_message="warn-1") is True
++        assert db.update_job_status("j-run-1", JobStatus.RUNNING, conversation_uuid="u-1") is True
++        j = db.get_job("j-run-1")
++        assert j is not None and j.error_message == "warn-1"
++
++        assert db.get_job("' OR '1'='1") is None
++        assert db.get_oauth_client("' OR '1'='1") is None
++        assert db.get_pairing_session("' OR '1'='1") is None
++
++        raw_token = "plaintext-secret-token-xyz"
++        raw_code = "plaintext-pair-code-xyz"
++        db.upsert_oauth_client(
++            client_id="c1",
++            client_name="Client",
++            redirect_uris="http://127.0.0.1/cb",
++            scopes="agy:read",
++        )
++        db.store_oauth_token_digest(
++            token_digest=hash_token(raw_token, key=db.hmac_key),
++            client_id="c1",
++            scopes="agy:read",
++            expires_at="2099-01-01T00:00:00+00:00",
++        )
++        db.create_pairing_session(
++            session_id="p1",
++            code_digest=hash_token(raw_code, key=db.hmac_key),
++            expires_at="2099-01-01T00:00:00+00:00",
++        )
++
++    with StateDB(db_path) as db2:
++        tel = db2.get_runner_telemetry()
++        assert tel.queued_count == 1
++        assert "j-run-1" in tel.active_job_ids
++        for suffix in ("", "-wal", "-shm"):
++            p = Path(f"{db_path}{suffix}")
++            if p.exists():
++                assert stat.S_IMODE(os.lstat(p).st_mode) == 0o600
++
++    raw_bytes = db_path.read_bytes()
++    assert b"plaintext-secret-token-xyz" not in raw_bytes
++    assert b"plaintext-pair-code-xyz" not in raw_bytes
++
++
++def test_state_db_rejects_fifo_and_symlink_parent(tmp_path: Path) -> None:
++    import os
++
++    fifo_path = tmp_path / "fifo.db"
++    os.mkfifo(fifo_path)
++    with pytest.raises(PermissionError):
++        StateDB(fifo_path)
++
++    real_dir = tmp_path / "real_dir"
++    real_dir.mkdir()
++    sym_dir = tmp_path / "sym_dir"
++    sym_dir.symlink_to(real_dir)
++    with pytest.raises(PermissionError):
++        StateDB(sym_dir / "state.db")
++
++
++def test_state_db_explicit_hmac_key_validation(tmp_path: Path) -> None:
++    with pytest.raises(ValueError):
++        hash_token("tok", key=b"")
++    with pytest.raises(ValueError):
++        StateDB(tmp_path / "bad.db", hmac_key=b"")
++    db = StateDB(tmp_path / "explicit.db", hmac_key=b"0" * 32)
++    assert db.hmac_key == b"0" * 32
++    db.close()
++
++
++def test_state_db_multithreaded_rlock_and_post_reopen_wal_hardening(tmp_path: Path) -> None:
++    from concurrent.futures import ThreadPoolExecutor
++
++    db_path = tmp_path / "mt" / "state.db"
++    with StateDB(db_path) as db:
++
++        def _worker(idx: int) -> bool:
++            jid = f"mt-job-{idx}"
++            db.create_job(
++                JobRecord(
++                    job_id=jid,
++                    conversation_uuid=f"conv-{idx}",
++                    title=f"Thread {idx}",
++                    pathway="low",
++                    status=JobStatus.RUNNING,
++                )
++            )
++            db.enqueue_turn(turn_id=f"turn-{idx}", job_id=jid, message="hi", pathway="low")
++            rec = db.get_job(jid)
++            assert rec is not None and rec.job_id == jid
++            db.upsert_oauth_client(
++                client_id=f"cli-{idx}",
++                client_name="Test",
++                redirect_uris="[]",
++                scopes="agy:read",
++            )
++            tok_dig = hash_token(f"tok-{idx}", key=db.hmac_key)
++            db.store_oauth_token_digest(
++                token_digest=tok_dig,
++                client_id=f"cli-{idx}",
++                scopes="agy:read",
++                expires_at="2099-01-01T00:00:00+00:00",
++            )
++            _ = db.get_runner_telemetry()
++            assert db.dequeue_turn(f"turn-{idx}") is True
++            assert db.revoke_oauth_token_digest(tok_dig) is True
++            assert db.update_job_status(jid, JobStatus.COMPLETED) is True
++            return db.delete_job(jid)
++
++        with ThreadPoolExecutor(max_workers=8) as pool:
++            results = list(pool.map(_worker, range(24)))
++        assert all(results)
++
++    # Reopen after clean close (which unlinked -wal/-shm) under umask 0o022, perform write,
++    # and assert lazily recreated -wal/-shm sidecars are hardened to 0o600.
++    old_umask = os.umask(0o022)
++    try:
++        db_reopen = StateDB(db_path)
++        try:
++            db_reopen.create_job(
++                JobRecord(
++                    job_id="post-reopen-job",
++                    conversation_uuid="conv-reopen",
++                    title="Reopen Write",
++                    pathway="low",
++                    status=JobStatus.QUEUED,
++                )
++            )
++            wal_path = Path(f"{db_path}-wal")
++            assert wal_path.exists()
++            assert stat.S_IMODE(os.lstat(wal_path).st_mode) == 0o600
++        finally:
++            db_reopen.close()
++    finally:
++        os.umask(old_umask)
++
++    # Pre-planted symlinked and FIFO -wal sidecars fail closed with PermissionError
++    wal_sym = Path(f"{db_path}-wal")
++    wal_sym.unlink(missing_ok=True)
++    target = tmp_path / "outside_wal.txt"
++    target.write_text("x", encoding="utf-8")
++    wal_sym.symlink_to(target)
++    with pytest.raises(PermissionError, match="symlinked WAL sidecar"):
++        StateDB(db_path)
++
++    wal_sym.unlink()
++    os.mkfifo(wal_sym)
++    with pytest.raises(PermissionError, match="non-regular WAL sidecar"):
++        StateDB(db_path)
 diff --git a/uv.lock b/uv.lock
 new file mode 100644
 index 0000000..5ba84fa

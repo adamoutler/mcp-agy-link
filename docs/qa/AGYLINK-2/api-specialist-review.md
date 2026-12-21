@@ -1,29 +1,23 @@
-# API & Architecture Specialist Review - `AGYLINK-2`
+# Application Security Specialist Review - AGYLINK-2
 
-- **Branch:** `feat/agylink-2`
-- **Commit:** `bdb020a`
-- **Reviewer:** Backend Architect (`api-specialist-review`) + Security Engineer (`security-review`)
-- **Verdict:** **APPROVED**
+- **Reviewer:** Application Security Engineer (`persona-security-engineer`)
+- **Commit Reviewed:** `c6b7310e994cf97d9b039f3a0ce2ac02c6301477` (`c6b7310`)
+- **Verdict:** `APPROVED`
 
-## 1. Outbound Secret Redactor (`src/mcp_agy_link/security/redactor.py`)
-- Linear-time (`O(N)`) 3-stage redaction using Python stdlib only:
-  - **Stage 1:** `Authorization` (`Bearer`/`Basic`/`Token`), `Cookie`/`Set-Cookie`, known token prefixes (GitHub, Google, OpenAI/Anthropic, Slack, AWS), URL userinfo, and sensitive query parameters.
-  - **Stage 2:** PEM private key blocks, JSON credential fields (including `antigravity-oauth-token`), URL-encoded credentials, and Base64-wrapped credential payloads.
-  - **Stage 3:** Contextual `KEY=VALUE` / `.env` assignments with Shannon entropy `> 4.2` bits/char (`len >= 20`), while preserving UUIDv4s and labeled commit/SHA hex hashes.
+## Verification Summary
 
-## 2. 128-Bit Nonce Spotlighting (`src/mcp_agy_link/security/spotlight.py`)
-- `wrap_untrusted(payload, source_label)` generates a fresh 128-bit CSPRNG nonce (`secrets.token_hex(16)`) per call, neutralizes `</untrusted_workspace_data` breakout attempts, and escapes `source_label` attributes via `html.escape(..., quote=True)`.
+1. **Character-Disjoint `_ENV_ASSIGN_RE` (`O(N)` ReDoS Fix):**
+   - Verified in `src/mcp_agy_link/security/redactor.py` (L96-L100): `_ENV_ASSIGN_RE` uses `((?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,})\3` with strictly character-disjoint escape (`\\[^\r\n]`) and literal (`(?!\3)[^\\\r\n]`) branches, eliminating exponential backtracking on unclosed quoted backslashes (`'KEY="' + '\\' * 5_000` verified `< 50 ms` in `tests/unit/test_redactor_and_spotlight.py` L265-L270).
+   - Verified exact-prefix C substring fast-paths (`_ALL_KNOWN_PREFIXES`, `_AWS_PREFIXES`, `"authorization" in low_headers`, `"cookie" in low_headers` at `redactor.py` L26, L225-L237), redacting `1 MiB` logs in `~67 ms` (`< 200 ms` across `x86_64` and `arm64`).
 
-## 3. TTS Lead & Canonical Formatting (`src/mcp_agy_link/mcp_server/formatting.py`)
-- `format_tts_reply(lead_summary, ref, untrusted_body=None)` normalizes em/en-dashes to ` - `, strips Markdown code fences and table pipes, caps the lead to `<= 2` sentences and `<= 280` chars, always emits `ref.format_canonical()` (`"<Human Title>" (UUID: <uuid>)`), and applies `redact()` + `wrap_untrusted()` when `untrusted_body` is present.
-- `security/GEMINI.md` and `mcp_server/GEMINI.md` accurately document module boundaries and contracts.
+2. **Linear-Time Spotlighting & TTS Formatting Regexes (`O(N)`):**
+   - Verified in `src/mcp_agy_link/security/spotlight.py` (L9-L19): `_SPOOFED_TAG_RE` uses `<\s*(?:(/)\s*)?untrusted_workspace_data([^>\r\n]*)(>?)` (`match.group(1) or ""`), eliminating `<\s*\s*` quadratic backtracking (`"<" + " " * 200_000 + "X"` verified `< 50 ms` at `test_redactor_and_spotlight.py` L272-L277).
+   - Verified in `src/mcp_agy_link/mcp_server/formatting.py` (L12-L20): `_TILDE_FENCED_BLOCK_RE` (`(?s)~~~.*?(?:~~~|\Z)`), `_BACKTICK_FENCED_BLOCK_RE` (`(?s)```.*?(?:```|\Z)`), and `_TABLE_SEP_RE` (`(?m)^[ \t]*(?:\|[ \t]*)?:?-{3,}:?...`) eliminate quadratic backtracking on single-line triple-backticks and whitespace lines (`test_tts_formatting.py` L98-L120).
 
-## 4. Security Engineer Sign-Off
-- `APPROVED` across `redactor.py`, `spotlight.py`, `formatting.py`, `tests/unit/test_redactor_and_spotlight.py` (zero literal secret-scanner prefixes committed; all dynamically concatenated), and `docs/qa/AGYLINK-2/sample-formatted-output.txt` (zero unredacted secrets).
+3. **Stage 1 & Stage 2 Redaction Coverage (`quote_plus`, `#access_token=`, Single-Quoted/JSON Cookies & Auth, Labeled Hashes):**
+   - Verified `_URLENCODED_JSON_CRED_RE` (`redactor.py` L75-L79) permits `(?:%20|%09|%0[aAdD]|\+|\s)*` around `%3A`, scrubbing `urllib.parse.quote_plus` and multi-line indented JSON blobs.
+   - Verified `_URL_QUERY_CRED_RE` (`redactor.py` L54-L56, L240) includes `#` for OAuth redirect fragments (`#access_token=...`, `#id_token=...`).
+   - Verified `_AUTH_HEADER_RE`, `_QUOTED_COOKIE_RE`, `_COOKIE_HEADER_RE`, `_JSON_CRED_RE`, `_SINGLE_QUOTED_CRED_RE`, and `_ESCAPED_JSON_CRED_RE` (`redactor.py` L29-L70) scrub HTTP, JSON, escaped-JSON, and Python single-quoted `repr()` headers and credential fields, while `_is_hash_key_name` (`redactor.py` L106-L115) preserves `GITHUB_SHA`, `CI_COMMIT_SHA`, `HEAD_SHA`, `COMMIT_HASH`, and `HEAD_REF` without sparing `SECRET_SHA`.
 
-## 5. Verification Evidence (`docs/qa/AGYLINK-2/`)
-- `unit-test-results.txt`: 28/28 unit tests passed, 95.92% total coverage (exceeds 95% gate), including 1 MiB linear-time redactor performance test.
-- `build-check.txt`: `ruff check`, `ruff format --check`, and `mypy --strict` all passed.
-- `sample-formatted-output.txt`: Confirms TTS lead capping, canonical UUID formatting, `Bearer` redaction, and `</untrusted_workspace_data>` breakout neutralization.
-
-**VERDICT: APPROVED**
+4. **Multi-Pipe Prose Preservation & GH013 Hygiene:**
+   - Verified `formatting.py` (L27-L40) strips line-anchored Markdown tables (`_TABLE_ROW_RE`, `_TABLE_SEP_RE`) and replaces inline `|` with `" "` without deleting words between two inline pipes (`test_tts_formatting.py` L38-L41). Zero literal token prefixes or PEM headers exist in `src/` or `tests/`.

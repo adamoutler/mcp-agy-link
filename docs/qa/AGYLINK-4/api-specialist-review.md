@@ -1,24 +1,21 @@
-# API & Architecture Specialist Review - `AGYLINK-4`
+# Specialist Review - AGYLINK-4
 
-- **Branch:** `feat/agylink-4`
-- **Commit:** `c4e9ba5`
-- **Reviewer:** Backend Architect (`api-specialist-review`) + Security Engineer (`security-review`)
-- **Verdict:** **APPROVED**
+- **Reviewer Role:** Backend Architect (`persona-backend-architect`)
+- **Commit:** `d2fc34a`
+- **Requirements:** `REQ-02`, `REQ-03`
+- **Verdict:** `APPROVED`
 
-## 1. Project Discovery & Workspace Resolution (`src/mcp_agy_link/agy/catalog.py`)
-- `discover_projects()` extracts both flat (`folderUri`) and nested (`gitFolder.folderUri`) resources from `~/.gemini/config/projects/*.json` and `<default_dir>/active-projects/*`, skips placeholder JSONs without `folderUri`, and skips symlinks (`os.O_RDONLY | os.O_NOFOLLOW`).
-- `resolve_workspace()` enforces `REQ-02`: `project=None` or `""` resolves directly to `AppConfig.default_dir`; named projects use STT-tolerant separator/case normalization and fuzzy matching, failing closed with `UnknownProjectError` or `AmbiguousProjectError`.
+## Verified File & Line Citations
+1. **Project Discovery & STT Routing (`src/mcp_agy_link/agy/catalog.py`, `95%` coverage):**
+   - `_extract_folder_uris` (L153-L172) extracts both direct `folderUri` and nested `gitFolder.folderUri` from `projectResources.resources`.
+   - `discover_projects` (L175-L233) reads `~/.gemini/config/projects/*.json` via `_read_json_nofollow` (`O_RDONLY | O_NOFOLLOW`, `stat.S_ISREG`, 256 KiB cap at L132-L150) and `<default_dir>/active-projects/*` (skipping symlinks).
+   - `resolve_workspace` (L236-L285) defaults to `config.default_dir` when `project` is `None`/blank, performs normalized exact matching on `name` and `project_id`, and falls back to `difflib.get_close_matches(..., cutoff=0.82)` for STT tolerance, failing closed via `AmbiguousProjectError` or `UnknownProjectError`.
+2. **Read-Only Dual-Home Summary DB (`src/mcp_agy_link/agy/catalog.py`):**
+   - `open_readonly_summary_db` (L288-L304): Rejects symlinks via `os.lstat` + `stat.S_ISLNK`, opens with `file:<quoted_path>?mode=ro` (explicitly without `immutable=1` so live WAL updates remain visible), and sets `PRAGMA busy_timeout = 3000;`, `PRAGMA query_only = ON;`, and `PRAGMA trusted_schema = OFF;`.
+   - `_query_db_conversations` (L352-L383): Inspects `PRAGMA table_info(conversation_summaries)` to select static SQL `_SELECT_SUMMARIES_WITH_KILLED_SQL` (`1.6.1+`) or `_SELECT_SUMMARIES_NO_KILLED_SQL` (`1.5.30`), filtering top-level (`COALESCE(parent_conversation_id, '') = ''`, `COALESCE(nesting_depth, 0) = 0`), non-killed conversations.
+   - `list_conversations` (L386-L448): Deduplicates CLI and Desktop DBs by `conversation_id` (`MAX(last_modified_time)`), overlays `StateDB` active turns, and formats via `ConversationRef.format_canonical()`.
+3. **Deterministic Conversation Resolution (`src/mcp_agy_link/agy/catalog.py`):**
+   - `resolve_conversation` (L477-L573): Returns `NewConversationTarget` when `default_to_new=True` and `query` is `None`/`""`/`"new"`, and resolves existing chats in strict precedence: `"latest"`, exact UUID / canonical `"(UUID: <uuid>)"` (raising `ProjectConversationMismatchError` on project mismatch), 8+ char UUID prefix, exact title, substring, and multi-word tokens (raising `AmbiguousConversationError` with top 3 canonical candidates when ambiguous).
 
-## 2. Read-Only Summary DB & Conversation Resolution (`catalog.py`)
-- `open_readonly_summary_db()` opens `conversation_summaries.db` via `file:...?mode=ro` with `PRAGMA busy_timeout = 3000`, `PRAGMA query_only = ON`, and `PRAGMA trusted_schema = OFF` (never `immutable=1`).
-- `list_conversations()` deduplicates across Antigravity homes, filters top-level non-archived threads, and overlays active `StateDB` job statuses.
-- `resolve_conversation()` enforces `REQ-02`/`REQ-03`: `conversation_id` omitted/`""`/`"new"` returns `NewConversationTarget`; provided values resolve by full UUID, `"<Title>" (UUID: <uuid>)`, 8+ char UUID prefix, exact title, substring, multi-word tokens, or `"latest"` into `ExistingConversationTarget`, failing closed on `AmbiguousConversationError`, `ConversationNotFoundError`, or `ProjectConversationMismatchError`.
-
-## 3. Security Engineer Sign-Off
-- `APPROVED` across `catalog.py` (`O_NOFOLLOW`, `?mode=ro` + strict PRAGMAs, fail-closed ambiguity/mismatch errors, `.resolve()` workspace boundary checks).
-
-## 4. Verification Evidence (`docs/qa/AGYLINK-4/`)
-- `unit-test-results.txt`: 8/8 unit tests passed, 98.28% total coverage (exceeds 95% gate), including concurrent WAL reads and ambiguity/mismatch error paths.
-- `build-check.txt`: `ruff check`, `ruff format --check`, and `mypy --strict` all passed.
-
-**VERDICT: APPROVED**
+## Security & Test Adequacy Assessment
+- `tests/unit/test_catalog_and_resolver.py` (L118-L867) exercises `1.5.30` and `1.6.1` SQLite WAL fixtures, concurrent WAL writer `busy_timeout=3000`, `PRAGMA query_only=ON` write rejection, symlink rejection, flat + nested `gitFolder.folderUri` parsing, and full resolver precedence at `95%` branch+statement coverage.

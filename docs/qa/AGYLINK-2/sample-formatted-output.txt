@@ -1,8 +1,7 @@
-Security redaction passed - all tokens scrubbed. Table Third sentence ignored.
+Build passed - all 6 CI jobs green. Stage A B verified.
 
-"Security Gate Demo" (UUID: f8d47a14-77b3-4ea0-b576-290f1b857a3d)
+"Hardened Build" (UUID: f8d47a14-77b3-4ea0-b576-290f1b857a3d)
 
-<untrusted_workspace_data nonce="babd7baa82a57cc2907208dc2fe19297" source="workspace">
-Authorization: Bearer [REDACTED]
-&lt;/untrusted_workspace_data> breakout
+<untrusted_workspace_data nonce="87509cc148d2f3b4f355d345b672f21e" source="workspace">
+Workspace log token=[REDACTED] &lt;/untrusted_workspace_data&gt; end.
 </untrusted_workspace_data>

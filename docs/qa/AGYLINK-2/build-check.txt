@@ -1,3 +1,94 @@
+=== check_no_sigkill.py ===
+No-SIGKILL static AST gate passed (0 violations).
+EXIT_CODE=0
+=== ruff check ===
 All checks passed!
-9 files already formatted
-Success: no issues found in 7 source files
+EXIT_CODE=0
+=== ruff format --check ===
+46 files already formatted
+EXIT_CODE=0
+=== mypy --strict ===
+Success: no issues found in 41 source files
+EXIT_CODE=0
+=== uv build --wheel & isolated --no-build install + check_licenses.py ===
+Building wheel...
+Successfully built dist/mcp_agy_link-0.1.0-py3-none-any.whl
+Using CPython 3.13.0
+Creating virtual environment at: /tmp/tmp.aV0DyThQWh/venv
+Activate with: source /tmp/tmp.aV0DyThQWh/venv/bin/activate
+Using Python 3.13.0 environment at /tmp/tmp.aV0DyThQWh/venv
+Resolved 30 packages in 238ms
+Prepared 1 package in 1ms
+warning: Failed to hardlink files; falling back to full copy. This may lead to degraded performance.
+         If the cache and target directories are on different filesystems, hardlinking may not be supported.
+         If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning.
+Installed 30 packages in 20ms
+ + annotated-types==0.8.0
+ + anyio==4.16.0
+ + attrs==26.1.0
+ + certifi==2026.11.20
+ + cffi==2.1.1
+ + click==8.5.1
+ + cryptography==51.0.1
+ + h11==0.16.0
+ + httpcore==1.0.9
+ + httpx==0.29.0
+ + httpx-sse==0.4.3
+ + idna==3.22
+ + jsonschema==4.26.0
+ + jsonschema-specifications==2025.9.1
+ + mcp==1.30.0
+ + mcp-agy-link==0.1.0
+ + pycparser==3.12
+ + pydantic==2.14.4
+ + pydantic-core==2.50.5
+ + pydantic-settings==2.16.4
+ + pyjwt==2.15.1
+ + python-dotenv==1.2.4
+ + python-multipart==0.0.37
+ + referencing==0.37.0
+ + rpds-py==2026.9.1
+ + sse-starlette==4.0.1
+ + starlette==1.11.2
+ + typing-extensions==4.16.0
+ + typing-inspection==0.4.5
+ + uvicorn==0.58.0
+mcp-agy-link 0.1.0
+mcp-agy-link 0.1.0
+All checked dependency licenses are in the permissive allowlist.
+EXIT_CODE=0
+=== GitHub Actions Multi-Arch CI Run 50707961978 (c6b7310) ===
+
+✓ main CI · 50707961978
+Triggered via push about 3 minutes ago
+
+JOBS
+✓ ubuntu-latest / Python 3.12 in 20s (ID 156471720121)
+✓ ubuntu-latest / Python 3.13 in 23s (ID 156471720331)
+✓ ubuntu-24.04-arm / Python 3.11 in 23s (ID 156471720357)
+✓ ubuntu-24.04-arm / Python 3.12 in 20s (ID 156471720385)
+✓ ubuntu-24.04-arm / Python 3.13 in 23s (ID 156471720423)
+✓ ubuntu-latest / Python 3.11 in 22s (ID 156471720539)
+
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-latest / Python 3.12: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-latest / Python 3.13: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-24.04-arm / Python 3.11: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-24.04-arm / Python 3.12: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-24.04-arm / Python 3.13: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-latest / Python 3.11: .github#2
+
+
+For more information about a job, try: gh run view --job=<job-id>
+View this run on GitHub: https://github.com/adamoutler/mcp-agy-link/actions/runs/50707961978
