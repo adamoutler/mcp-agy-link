@@ -6,6 +6,7 @@ import errno
 import fcntl
 import os
 import re
+import stat
 from pathlib import Path
 from types import TracebackType
 
@@ -35,9 +36,12 @@ def verify_uid_and_db_inode(
         )
 
     try:
-        st = cli_db_path.stat()
+        st = os.lstat(cli_db_path)
     except OSError as exc:
         raise UidSplitBrainError(f"Cannot stat CLI DB {cli_db_path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise UidSplitBrainError(f"CLI DB {cli_db_path} must not be a symlink")
 
     if st.st_uid != active_euid:
         raise UidSplitBrainError(
@@ -74,7 +78,7 @@ class PresenceLock:
         if not _SAFE_SESSION_RE.fullmatch(session_uuid):
             raise ValueError(f"Unsafe session_uuid for presence lock: {session_uuid!r}")
 
-        presence_dir.mkdir(parents=True, exist_ok=True)
+        presence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_path = presence_dir / f"{session_uuid}.lock"
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(lock_path, flags, 0o600)

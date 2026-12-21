@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,9 +128,10 @@ def probe_landlock() -> int:
 
 def probe_bwrap() -> tuple[bool, str]:
     """Probe bubblewrap user-namespace execution and return (ok, detail)."""
+    bwrap_bin = shutil.which("bwrap") or "/usr/bin/bwrap"
     try:
-        proc = subprocess.run(
-            ["bwrap", "--ro-bind", "/", "/", "/bin/true"],
+        proc = subprocess.run(  # noqa: S603
+            [bwrap_bin, "--ro-bind", "/", "/", "/bin/true"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -177,6 +180,7 @@ def build_default_sandbox_spec(
     state_dir: Path | None = None,
     cache_dir: Path | None = None,
     overlay_dir: Path | None = None,
+    extra_read_paths: tuple[Path, ...] = (),
 ) -> SandboxSpec:
     """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
     home = home_dir if home_dir is not None else Path.home()
@@ -191,6 +195,7 @@ def build_default_sandbox_spec(
 
     read_candidates: list[Path] = [
         workspace_root,
+        home / ".local" / "bin",
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path("/usr"),
@@ -205,10 +210,19 @@ def build_default_sandbox_spec(
         Path("/etc/ld.so.cache"),
         Path("/etc/passwd"),
         Path("/etc/group"),
+        *extra_read_paths,
     ]
     if overlay_dir is not None:
         read_candidates.append(overlay_dir)
 
+    # Note on antigravity-oauth-token: Landlock permits the `agy` binary itself
+    # to access `antigravity-oauth-token` (required for `agy acp` auth refresh),
+    # while AGYLINK-6 `settings.json` + `PreToolUse` `hook_guard.py` block the
+    # LLM agent's `read_file` tool from reading it.
+    # Note on Linux Landlock: `allow_network=False` is enforced via bwrap
+    # (`--unshare-net`) when available (Landlock ABI v1-v3 does not gate TCP);
+    # `/tmp` is writable for runtime temp files; missing `-wal`/`-shm` files
+    # are skipped if absent at sandbox setup time.
     write_candidates: list[Path] = [
         agy_cli_dir / "conversations",
         agy_cli_dir / "brain",
@@ -218,7 +232,7 @@ def build_default_sandbox_spec(
         agy_cli_dir / "conversation_summaries.db-wal",
         agy_cli_dir / "conversation_summaries.db-shm",
         cache / "mcp-agy-link" / "acp-logs",
-        Path("/tmp"),
+        Path(tempfile.gettempdir()),
         Path("/dev/null"),
         Path("/dev/urandom"),
     ]
@@ -233,10 +247,11 @@ def build_default_sandbox_spec(
 
 
 def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access_mask: int) -> None:
-    """Open path with O_PATH|O_CLOEXEC and attach a Landlock path_beneath rule."""
-    if not path.exists():
+    """Open path with O_PATH|O_CLOEXEC|O_NOFOLLOW and attach a Landlock path_beneath rule."""
+    try:
+        fd = os.open(path, _O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
         return
-    fd = os.open(path, _O_PATH | os.O_CLOEXEC)
     try:
         attr = _LandlockPathBeneathAttr(
             allowed_access=ctypes.c_uint64(access_mask),
@@ -281,20 +296,34 @@ def apply_landlock_in_child(spec: SandboxSpec) -> None:
         raise SandboxError(f"landlock_create_ruleset failed: errno={err}")
 
     try:
+        seen_read: set[Path] = set()
         for path in spec.read_paths:
-            if not path.exists():
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
                 continue
-            mask = (_READ_EXEC_DIR if path.is_dir() else _READ_EXEC_FILE) & handled_fs
-            _add_path_rule(libc, ruleset_fd, path, mask)
+            if resolved in seen_read:
+                continue
+            seen_read.add(resolved)
+            mask = (_READ_EXEC_DIR if resolved.is_dir() else _READ_EXEC_FILE) & handled_fs
+            _add_path_rule(libc, ruleset_fd, resolved, mask)
 
+        seen_write: set[Path] = set()
         for path in spec.write_paths:
-            if not path.exists():
+            if path.is_symlink():
+                raise SandboxError(f"Refusing symlinked write_path: {path}")
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
                 continue
-            if path.is_dir():
+            if resolved in seen_write:
+                continue
+            seen_write.add(resolved)
+            if resolved.is_dir():
                 mask = (_READ_EXEC_DIR | _WRITE_DIR) & handled_fs
             else:
                 mask = (_READ_EXEC_FILE | _WRITE_FILE) & handled_fs
-            _add_path_rule(libc, ruleset_fd, path, mask)
+            _add_path_rule(libc, ruleset_fd, resolved, mask)
 
         if int(libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0:
             err = ctypes.get_errno()

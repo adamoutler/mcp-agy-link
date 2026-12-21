@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -169,6 +170,7 @@ def test_apply_landlock_in_child_mocked(tmp_path: Path) -> None:
 
     # Test fail-closed error paths
     for fail_num in (444, 445, 446):
+
         class _FailLibc:
             def syscall(self, num: int, *args: object, _fn: int = fail_num) -> int:
                 if num == _fn:
@@ -200,6 +202,17 @@ def test_apply_landlock_in_child_mocked(tmp_path: Path) -> None:
         pytest.raises(SandboxError, match="prctl"),
     ):
         apply_landlock_in_child(spec)
+
+    symlink_w = tmp_path / "sym_write"
+    symlink_w.symlink_to(log_dir)
+    sym_spec = SandboxSpec(workspace_root=ws, read_paths=(ws,), write_paths=(symlink_w,))
+    with (
+        patch("mcp_agy_link.agy.sandbox.probe_landlock", return_value=5),
+        patch("mcp_agy_link.agy.sandbox.ctypes.CDLL", return_value=fake_libc),
+        patch("mcp_agy_link.agy.sandbox.os.close"),
+        pytest.raises(SandboxError, match="Refusing symlinked write_path"),
+    ):
+        apply_landlock_in_child(sym_spec)
 
 
 @pytest.mark.skipif(
@@ -302,14 +315,68 @@ print(json.dumps(results))
         text=True,
         timeout=10,
         check=True,
-        env={**os.environ, "PYTHONPATH": str(Path.cwd() / "src")},
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")},
     )
     data = json.loads(proc.stdout.strip())
     assert data["read_ws"] == "workspace-ok"
-    assert data["read_ssh"].startswith("EACCES:")
-    assert data["read_aws"].startswith("EACCES:")
-    assert data["read_state"].startswith("EACCES:")
-    assert data["write_ws"].startswith("EACCES:")
-    assert data["write_git"].startswith("EACCES:")
-    assert data["unlink_ws"].startswith("EACCES:")
+    assert data["read_ssh"] == f"EACCES:{errno.EACCES}"
+    assert data["read_aws"] == f"EACCES:{errno.EACCES}"
+    assert data["read_state"] == f"EACCES:{errno.EACCES}"
+    assert data["write_ws"] == f"EACCES:{errno.EACCES}"
+    assert data["write_git"] == f"EACCES:{errno.EACCES}"
+    assert data["unlink_ws"] == f"EACCES:{errno.EACCES}"
     assert data["write_logs"] == "ok"
+
+
+def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
+    if probe_landlock() < 1:
+        pytest.skip("Kernel does not support Landlock")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cache_dir = tmp_path / "cache"
+    log_file = cache_dir / "mcp-agy-link" / "acp-logs" / "acp.log"
+    db_file = tmp_path / "conversation_summaries.db"
+    sentinel = tmp_path / "sentinel.txt"
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
+    spec = build_default_sandbox_spec(
+        workspace_root=ws,
+        cache_dir=cache_dir,
+        extra_read_paths=(fake_cli,),
+    )
+
+    env = os.environ.copy()
+    env["FAKE_AGY_DB_PATH"] = str(db_file)
+    sentinel_snippet = f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ok')"
+    env["PRE_TOOL_USE_CMD"] = f'{sys.executable} -c "{sentinel_snippet}"'
+
+    reqs = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+        + "\n"
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(fake_cli),
+            "acp",
+            "--process-per-session",
+            "--log-file",
+            str(log_file),
+        ],
+        input=reqs,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env=env,
+        preexec_fn=lambda: apply_landlock_in_child(spec),
+        check=True,
+    )
+    lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert "result" in lines[0]
+    assert "sessionId" in lines[1]["result"]
+    assert sentinel.read_text(encoding="utf-8") == "ok"
