@@ -24,6 +24,7 @@ _GOOGLE_PREFIXES = ("ya" + "29.", "AI" + "za", "GOC" + "SPX-", "1/" + "/")
 _AI_KEY_PREFIXES = ("sk-" + "ant-", "sk-" + "proj-", "sk" + "-")
 _SLACK_PREFIXES = ("xox" + "b-", "xox" + "p-", "xox" + "a-")
 _AWS_PREFIXES = ("AK" + "IA", "AS" + "IA")
+_ALL_KNOWN_PREFIXES = (*_GH_PREFIXES, *_GOOGLE_PREFIXES, *_AI_KEY_PREFIXES, *_SLACK_PREFIXES)
 
 # Stage 1: Linear-time patterns for headers (plain, JSON, single-quoted, and escaped JSON).
 _AUTH_HEADER_RE = re.compile(
@@ -223,11 +224,17 @@ def redact(text: str) -> str:
     out = text
     # Stage 1: Headers, known token prefixes, and URL credentials.
     if ":" in out:
-        out = _AUTH_HEADER_RE.sub(rf"\1{_REDACTED}", out)
-        out = _QUOTED_COOKIE_RE.sub(rf"\1{_REDACTED}", out)
-        out = _COOKIE_HEADER_RE.sub(rf"\1{_REDACTED}", out)
-    out = _KNOWN_TOKEN_RE.sub(_REDACTED, out)
-    out = _AWS_KEY_RE.sub(_REDACTED, out)
+        low_headers = out.lower()
+        if "authorization" in low_headers:
+            out = _AUTH_HEADER_RE.sub(rf"\1{_REDACTED}", out)
+        if "cookie" in low_headers:
+            if '"' in out or "'" in out:
+                out = _QUOTED_COOKIE_RE.sub(rf"\1{_REDACTED}", out)
+            out = _COOKIE_HEADER_RE.sub(rf"\1{_REDACTED}", out)
+    if any(p in out for p in _ALL_KNOWN_PREFIXES):
+        out = _KNOWN_TOKEN_RE.sub(_REDACTED, out)
+    if any(p in out for p in _AWS_PREFIXES):
+        out = _AWS_KEY_RE.sub(_REDACTED, out)
     if "://" in out and "@" in out:
         out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
     if "=" in out and ("?" in out or "&" in out or "#" in out):
