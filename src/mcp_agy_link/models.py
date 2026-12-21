@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
@@ -39,13 +39,15 @@ class ConversationRef:
 def provisional_slug(message: str) -> str:
     """Derive a deterministic 5-6 word title from a user message, never 'Untitled'."""
     cleaned = _PUNCT_AND_SPACE_RE.sub(" ", message.replace("\r", " ").replace("\n", " "))
-    words = [w for w in _WHITESPACE_RE.split(cleaned.strip()) if w]
+    words = [w for w in _WHITESPACE_RE.split(cleaned.strip()) if any(ch.isalnum() for ch in w)]
     if not words:
         return _DEFAULT_CHAT_TITLE
     selected = words[:6]
     title = " ".join(selected)
     if title.lower() == "untitled":
         return _DEFAULT_CHAT_TITLE
+    if len(title) > 80:
+        title = title[:80].rstrip()
     return title
 
 
@@ -77,6 +79,6 @@ class ClientAuthContext:
 class RunnerTelemetry:
     """Snapshot of active and queued turns from the local state store."""
 
-    active_turns: list[ConversationRef] = field(default_factory=list)
+    active_turns: tuple[ConversationRef, ...] = ()
     queued_count: int = 0
-    active_job_ids: list[str] = field(default_factory=list)
+    active_job_ids: tuple[str, ...] = ()

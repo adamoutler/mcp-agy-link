@@ -7,7 +7,7 @@ name = "mcp-agy-link"
 version = "0.1.0"
 description = "Auditable pure-Python MCP server and local async supervisor bridging remote/local AI clients to Google Antigravity."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.11,<3.14"
 authors = [
   { name = "Adam Outler" },
@@ -40,22 +40,35 @@ target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "S", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.killpg".msg = "os.killpg is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
+"os.kill".msg = "os.kill is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
+"posix.killpg".msg = "posix.killpg is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
+"posix.kill".msg = "posix.kill is permanently banned; use mcp_agy_link.agy.proc_safety (direct-child SIGTERM only)."
+"signal.SIGKILL".msg = "SIGKILL is permanently banned; use stdin EOF + proc.terminate() (SIGTERM)."
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S107", "S108", "S603"]
 
 [tool.mypy]
 strict = true
 python_version = "3.11"
 warn_unreachable = true
+explicit_package_bases = true
+mypy_path = "src"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error"]
 addopts = "--strict-markers"
+pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.coverage.run]
-source = ["src/mcp_agy_link"]
+source = ["src/mcp_agy_link", "scripts"]
 branch = true
 
 [tool.coverage.report]

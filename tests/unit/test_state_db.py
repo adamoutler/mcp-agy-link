@@ -77,7 +77,7 @@ def test_state_db_crud_and_sql_injection_safety(tmp_path: Path) -> None:
         assert db.dequeue_turn("turn-1") is False
 
         telemetry = db.get_runner_telemetry()
-        assert telemetry.active_job_ids == [malicious_id]
+        assert telemetry.active_job_ids == (malicious_id,)
         assert telemetry.queued_count == 0
         assert len(telemetry.active_turns) == 1
         assert telemetry.active_turns[0].uuid == "conv-1"
@@ -101,7 +101,7 @@ def test_state_db_oauth_and_pairing(tmp_path: Path) -> None:
         assert client["client_name"] == "Test Client"
         assert db.get_oauth_client("missing") is None
 
-        digest = hash_token("super-secret-token")
+        digest = hash_token("super-secret-token", key=db.hmac_key)
         db.store_oauth_token_digest(
             token_digest=digest,
             client_id="client-1",
@@ -114,11 +114,121 @@ def test_state_db_oauth_and_pairing(tmp_path: Path) -> None:
         assert db.revoke_oauth_token_digest(digest) is True
         assert db.get_oauth_token_by_digest(digest) is None
 
-        code_digest = hash_token("123456")
+        code_digest = hash_token("123456", key=db.hmac_key)
         db.create_pairing_session(
             session_id="pair-1",
             code_digest=code_digest,
             expires_at="2099-01-01T00:00:00+00:00",
         )
-        assert db.consume_pairing_session("pair-1") is True
-        assert db.consume_pairing_session("pair-1") is False
+        assert db.get_pairing_session("pair-1") is not None
+        wrong_digest = hash_token("wrong", key=db.hmac_key)
+        assert db.consume_pairing_session("pair-1", code_digest=wrong_digest) is False
+        assert db.consume_pairing_session("pair-1", code_digest=code_digest) is True
+        assert db.consume_pairing_session("pair-1", code_digest=code_digest) is False
+
+        expired_digest = hash_token("654321", key=db.hmac_key)
+        db.create_pairing_session(
+            session_id="pair-expired",
+            code_digest=expired_digest,
+            expires_at="2000-01-01T00:00:00+00:00",
+        )
+        assert db.consume_pairing_session("pair-expired", code_digest=expired_digest) is False
+
+
+def test_state_db_security_pragmas_telemetry_and_sqli(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    from mcp_agy_link.models import JobRecord, JobStatus
+
+    db_path = tmp_path / "secure" / "state.db"
+    with StateDB(db_path) as db:
+        assert db._conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        assert db._conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+        assert db._conn.execute("PRAGMA secure_delete;").fetchone()[0] == 1
+
+        db.create_job(
+            JobRecord(
+                job_id="j-run-1",
+                conversation_uuid=None,
+                title="Running No UUID",
+                pathway="low",
+                status=JobStatus.RUNNING,
+            )
+        )
+        db.create_job(
+            JobRecord(
+                job_id="j-q-1",
+                conversation_uuid=None,
+                title="Queued Job",
+                pathway="low",
+                status=JobStatus.QUEUED,
+            )
+        )
+        assert db.update_job_status("j-run-1", JobStatus.RUNNING, error_message="warn-1") is True
+        assert db.update_job_status("j-run-1", JobStatus.RUNNING, conversation_uuid="u-1") is True
+        j = db.get_job("j-run-1")
+        assert j is not None and j.error_message == "warn-1"
+
+        assert db.get_job("' OR '1'='1") is None
+        assert db.get_oauth_client("' OR '1'='1") is None
+        assert db.get_pairing_session("' OR '1'='1") is None
+
+        raw_token = "plaintext-secret-token-xyz"
+        raw_code = "plaintext-pair-code-xyz"
+        db.upsert_oauth_client(
+            client_id="c1",
+            client_name="Client",
+            redirect_uris="http://127.0.0.1/cb",
+            scopes="agy:read",
+        )
+        db.store_oauth_token_digest(
+            token_digest=hash_token(raw_token, key=db.hmac_key),
+            client_id="c1",
+            scopes="agy:read",
+            expires_at="2099-01-01T00:00:00+00:00",
+        )
+        db.create_pairing_session(
+            session_id="p1",
+            code_digest=hash_token(raw_code, key=db.hmac_key),
+            expires_at="2099-01-01T00:00:00+00:00",
+        )
+
+    with StateDB(db_path) as db2:
+        tel = db2.get_runner_telemetry()
+        assert tel.queued_count == 1
+        assert "j-run-1" in tel.active_job_ids
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{db_path}{suffix}")
+            if p.exists():
+                assert stat.S_IMODE(os.lstat(p).st_mode) == 0o600
+
+    raw_bytes = db_path.read_bytes()
+    assert b"plaintext-secret-token-xyz" not in raw_bytes
+    assert b"plaintext-pair-code-xyz" not in raw_bytes
+
+
+def test_state_db_rejects_fifo_and_symlink_parent(tmp_path: Path) -> None:
+    import os
+
+    fifo_path = tmp_path / "fifo.db"
+    os.mkfifo(fifo_path)
+    with pytest.raises(PermissionError):
+        StateDB(fifo_path)
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.symlink_to(real_dir)
+    with pytest.raises(PermissionError):
+        StateDB(sym_dir / "state.db")
+
+
+def test_state_db_explicit_hmac_key_validation(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        hash_token("tok", key=b"")
+    with pytest.raises(ValueError):
+        StateDB(tmp_path / "bad.db", hmac_key=b"")
+    db = StateDB(tmp_path / "explicit.db", hmac_key=b"0" * 32)
+    assert db.hmac_key == b"0" * 32
+    db.close()

@@ -64,11 +64,19 @@ class AppConfig:
         resolved_default_dir = Path(raw_default_dir).expanduser().resolve()
 
         xdg_state = environ.get("XDG_STATE_HOME")
-        state_base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+        state_base = (
+            Path(xdg_state)
+            if xdg_state and Path(xdg_state).is_absolute()
+            else Path.home() / ".local" / "state"
+        )
         state_dir = state_base / "mcp-agy-link"
 
         xdg_cache = environ.get("XDG_CACHE_HOME")
-        cache_base = Path(xdg_cache).expanduser() if xdg_cache else Path.home() / ".cache"
+        cache_base = (
+            Path(xdg_cache)
+            if xdg_cache and Path(xdg_cache).is_absolute()
+            else Path.home() / ".cache"
+        )
         cache_dir = cache_base / "mcp-agy-link" / "acp-logs"
 
         env_no_yolo = _parse_bool(environ.get("MCP_AGY_NO_YOLO"), default=False)
@@ -96,7 +104,9 @@ class AppConfig:
             cache_dir=cache_dir,
             allow_yolo=allow_yolo,
             wait_seconds=_clamp_wait_seconds(parsed_wait),
-            new_title_prefix=environ.get("MCP_AGY_NEW_TITLE_PREFIX", ""),
+            new_title_prefix=(
+                environ.get("MCP_AGY_NEW_PREFIX") or environ.get("MCP_AGY_NEW_TITLE_PREFIX") or ""
+            ),
             webhook_url=environ.get("MCP_AGY_WEBHOOK_URL") or None,
             public_url=environ.get("MCP_AGY_PUBLIC_URL") or None,
             trusted_proxies=trusted_proxies,

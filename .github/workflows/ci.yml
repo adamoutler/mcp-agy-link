@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -29,6 +32,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --dev
 
+      - name: Static No-SIGKILL and No-killpg AST gate
+        run: uv run python scripts/check_no_sigkill.py
+
       - name: Ruff lint
         run: uv run ruff check src tests scripts
 
@@ -39,23 +45,23 @@ jobs:
         run: uv run mypy --strict src tests scripts
 
       - name: Run unit tests with coverage
-        run: uv run pytest -W error --cov=mcp_agy_link --cov-report=term-missing
+        run: uv run pytest -W error --cov=src/mcp_agy_link --cov=scripts --cov-report=term-missing
 
       - name: Build wheel
         run: uv build --wheel
 
       - name: Verify pure-Python universal wheel
         run: |
+          test "$(ls dist/*.whl | wc -l)" -eq 1
           wheel_path=$(ls dist/*.whl | head -n 1)
           echo "Built wheel: $wheel_path"
           [[ "$wheel_path" == *py3-none-any.whl ]]
 
-      - name: Verify --no-build wheel install in isolated venv
+      - name: Verify --no-build wheel install and licenses in isolated venv
         run: |
           uv venv .isolated-venv --python "${{ matrix.python-version }}"
           uv pip install --python .isolated-venv/bin/python --no-build dist/*py3-none-any.whl
           .isolated-venv/bin/mcp-agy-link --version
+          .isolated-venv/bin/python -P -s -m mcp_agy_link --version
+          .isolated-venv/bin/python scripts/check_licenses.py
           rm -rf .isolated-venv
-
-      - name: Check runtime dependency licenses
-        run: uv run python scripts/check_licenses.py

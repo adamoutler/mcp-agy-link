@@ -95,9 +95,9 @@ def test_models_dataclasses() -> None:
     )
     auth = ClientAuthContext(client_id="client-1", scopes=frozenset({"mcp:read"}))
     telemetry = RunnerTelemetry(
-        active_turns=[ConversationRef(uuid="conv-1", title="Test Job")],
+        active_turns=(ConversationRef(uuid="conv-1", title="Test Job"),),
         queued_count=1,
-        active_job_ids=["job-1"],
+        active_job_ids=("job-1",),
     )
     assert job.status is JobStatus.QUEUED
     assert auth.supports_elicitation is False
@@ -112,7 +112,7 @@ def test_cli_version_and_subcommand_stubs(capsys: pytest.CaptureFixture[str]) ->
     assert f"mcp-agy-link {__version__}" in captured.out
 
     assert cli.main([]) == 2
-    for sub in ("doctor", "hook-guard", "runnerd", "stdio", "up", "pair", "auth"):
+    for sub in ("runnerd", "stdio", "up", "pair", "auth"):
         rc = cli.main([sub])
         assert rc == 1
         err = capsys.readouterr().err
@@ -128,3 +128,87 @@ def test_python_module_entrypoint() -> None:
     )
     assert proc.returncode == 0
     assert f"mcp-agy-link {__version__}" in proc.stdout
+
+
+def test_python_module_inprocess_entrypoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import runpy
+
+    monkeypatch.setattr(sys, "argv", ["mcp-agy-link", "--version"])
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_module("mcp_agy_link", run_name="__main__")
+    assert exc_info.value.code == 0
+    assert f"mcp-agy-link {__version__}" in capsys.readouterr().out
+
+
+def test_app_config_xdg_and_prefix_and_bounds(tmp_path: Path) -> None:
+    from mcp_agy_link.config import AppConfig
+
+    cfg_default = AppConfig.from_env(env={})
+    assert cfg_default.default_dir == Path.cwd().resolve()
+    assert cfg_default.wait_seconds == 8
+    assert cfg_default.allow_yolo is True
+
+    cfg_rel_xdg = AppConfig.from_env(
+        env={
+            "MCP_AGY_DEFAULT_DIR": str(tmp_path),
+            "XDG_STATE_HOME": "relative/state",
+            "XDG_CACHE_HOME": "relative/cache",
+            "MCP_AGY_NEW_PREFIX": "[AGY] ",
+            "MCP_AGY_NO_YOLO": "false",
+        }
+    )
+    assert cfg_rel_xdg.default_dir == tmp_path.resolve()
+    assert cfg_rel_xdg.state_dir == Path.home() / ".local" / "state" / "mcp-agy-link"
+    assert cfg_rel_xdg.cache_dir == Path.home() / ".cache" / "mcp-agy-link" / "acp-logs"
+    assert cfg_rel_xdg.new_title_prefix == "[AGY] "
+    assert cfg_rel_xdg.allow_yolo is True
+
+    for falsy in ("0", "no", "false"):
+        cfg_falsy = AppConfig.from_env(env={"MCP_AGY_NO_YOLO": falsy})
+        assert cfg_falsy.allow_yolo is True
+
+    cfg_no_yolo = AppConfig.from_env(no_yolo=True, env={})
+    assert cfg_no_yolo.allow_yolo is False
+
+    cfg_hi = AppConfig(
+        default_dir=tmp_path,
+        state_dir=tmp_path,
+        state_db_path=tmp_path / "state.db",
+        cache_dir=tmp_path,
+        wait_seconds=99,
+    )
+    assert cfg_hi.wait_seconds == 15
+
+    cfg_lo = AppConfig(
+        default_dir=tmp_path,
+        state_dir=tmp_path,
+        state_db_path=tmp_path / "state.db",
+        cache_dir=tmp_path,
+        wait_seconds=-1,
+    )
+    assert cfg_lo.wait_seconds == 0
+
+
+def test_provisional_slug_edge_cases_and_scopes() -> None:
+    from mcp_agy_link.models import ClientAuthContext, provisional_slug
+
+    assert provisional_slug("---") == "New Antigravity Chat"
+    assert provisional_slug("untitled") == "New Antigravity Chat"
+    assert provisional_slug("one two three four five") == "one two three four five"
+    assert provisional_slug("one two three four five six seven") == "one two three four five six"
+    long_msg = " ".join(["supercalifragilisticexpialidocious"] * 6)
+    slug = provisional_slug(long_msg)
+    assert len(slug) <= 80
+
+    ctx = ClientAuthContext(client_id="c1", scopes=frozenset({"agy:read", "agy:yolo"}))
+    assert "agy:read" in ctx.scopes
+    assert "agy:yolo" in ctx.scopes
+
+
+def test_python_module_import_only() -> None:
+    import importlib
+
+    mod = importlib.import_module("mcp_agy_link.__main__")
+    assert hasattr(mod, "main")
