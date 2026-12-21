@@ -19,7 +19,7 @@ def test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead() -> None
     """Replaces em/en-dashes, strips pipes/fences, and caps lead to <=2 sentences / <=280 chars."""
     ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="Table Test")
     lead = (
-        "First sentence\u2014with em-dash and | pipe |. ```python\n"
+        "First sentence\u2014with em-dash and | pipe |. ```python\nx = 1\n``` "
         "Second sentence\u2013with en-dash. "
         "Third sentence should be dropped."
     )
@@ -27,11 +27,18 @@ def test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead() -> None
     lead_line = out.split("\n\n", maxsplit=1)[0]
     assert "\u2014" not in lead_line
     assert "\u2013" not in lead_line
-    assert " - " in lead_line
+    assert "First sentence - with em-dash and pipe ." in lead_line
+    assert "Second sentence - with en-dash." in lead_line
+    assert "x = 1" not in lead_line
     assert "|" not in lead_line
     assert "```" not in lead_line
     assert "Third sentence" not in lead_line
     assert len(lead_line) <= 280
+
+    # Two separate inline pipes in prose must NOT delete words between them
+    multi_pipe = format_tts_reply("Stage A | B passed. Stage C | D is running.", ref)
+    mp_lead = multi_pipe.split("\n\n", maxsplit=1)[0]
+    assert mp_lead == "Stage A B passed. Stage C D is running."
 
 
 def test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead() -> None:
@@ -94,9 +101,15 @@ def test_format_tts_reply_redos_immunity_and_midline_code_fence() -> None:
     assert "hidden_inline_code" not in out_mid
     assert "Sentence one." in out_mid
 
+    single_line_fence = "Summary ok. ```inline_fenced_secret``` Done."
+    out_single = format_tts_reply(single_line_fence, ref)
+    assert "inline_fenced_secret" not in out_single
+
     for adversarial in (
         "-" * 500 + " Summary banner.",
         "---   " * 200 + "X",
+        " " * 200_000 + "X",
+        ("```code``` " * 95_000)[:1_048_576],
         ("Plain summary line. " * 55_000)[:1_048_576],
     ):
         t0 = time.perf_counter()

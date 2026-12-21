@@ -368,6 +368,9 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
         allow_network=raw_spec.allow_network,
         overlay_dir=raw_spec.overlay_dir,
     )
+    from mcp_agy_link.agy.sandbox import prepare_sandbox_write_targets
+
+    prepare_sandbox_write_targets(spec)
 
     env = os.environ.copy()
     env["FAKE_AGY_DB_PATH"] = str(db_file)
@@ -400,3 +403,41 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
     assert "result" in lines[0]
     assert "sessionId" in lines[1]["result"]
     assert db_file.is_file()
+
+    # Verify parent-safe prepare_sandbox_write_targets creates 0o600 DB/WAL & rejects symlinks
+    import stat as _stat
+
+    from mcp_agy_link.agy.sandbox import _touch_secure_nofollow, prepare_sandbox_write_targets
+
+    prep_dir = tmp_path / "prep_parent"
+    prep_dir.mkdir()
+    prep_db = prep_dir / "test.db"
+    prep_wal = prep_dir / "test.db-wal"
+    sym_target = tmp_path / "sym_target"
+    sym_target.write_text("orig", encoding="utf-8")
+    sym_db = prep_dir / "sym.db"
+    sym_db.symlink_to(sym_target)
+    assert _touch_secure_nofollow(sym_db) is False
+    assert _touch_secure_nofollow(prep_dir) is False
+    fifo_db = prep_dir / "fifo.db"
+    os.mkfifo(fifo_db)
+    assert _touch_secure_nofollow(fifo_db) is False
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(prep_dir)
+
+    prep_spec = SandboxSpec(
+        workspace_root=ws,
+        read_paths=(),
+        write_paths=(
+            prep_db,
+            prep_wal,
+            sym_db,
+            sym_parent / "child.db",
+            prep_dir / "other.txt",
+            prep_dir / "acp-logs",
+        ),
+    )
+    prepare_sandbox_write_targets(prep_spec)
+    assert prep_db.is_file()
+    assert _stat.S_IMODE(prep_db.stat().st_mode) == 0o600
+    assert (prep_dir / "acp-logs").is_dir()

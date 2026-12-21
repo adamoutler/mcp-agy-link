@@ -7,6 +7,7 @@ import os
 import secrets
 import shlex
 import shutil
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,26 @@ _STRIPPED_LOW_ENV_VARS: tuple[str, ...] = (
     "EDITOR",
     "LESSOPEN",
     "LESSCLOSE",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_SUPER_PREFIX",
 )
+
+
+def _default_hook_guard_executable() -> str:
+    """Resolve the exact interpreter/entrypoint prefix for ``hook-guard`` (uvx/venv safe)."""
+    sibling = Path(sys.executable).with_name("mcp-agy-link")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return shlex.quote(str(sibling))
+    return f"{shlex.quote(sys.executable)} -m mcp_agy_link"
 
 
 @dataclass(frozen=True)
@@ -115,7 +135,10 @@ def stage_overlay(
     resolved_hook_cmd = (
         hook_command
         if hook_command is not None
-        else f"mcp-agy-link hook-guard --workspace {shlex.quote(str(real_workspace))} --pathway low"
+        else (
+            f"{_default_hook_guard_executable()} hook-guard "
+            f"--workspace {shlex.quote(str(real_workspace))} --pathway low"
+        )
     )
 
     base_dir = (
@@ -152,8 +175,12 @@ def stage_overlay(
         }
     }
 
-    _write_secure_json(overlay_dir / "settings.json", settings_payload)
-    _write_secure_json(overlay_dir / "hooks.json", hooks_payload)
+    try:
+        _write_secure_json(overlay_dir / "settings.json", settings_payload)
+        _write_secure_json(overlay_dir / "hooks.json", hooks_payload)
+    except BaseException:
+        shutil.rmtree(overlay_dir, ignore_errors=True)
+        raise
 
     def _cleanup() -> None:
         shutil.rmtree(overlay_dir, ignore_errors=True)

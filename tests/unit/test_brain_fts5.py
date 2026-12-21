@@ -126,11 +126,64 @@ def _create_real_summary_only_db(
         conn.close()
 
 
-def test_sanitize_fts5_query_blocks_hostile_syntax() -> None:
+def test_sanitize_fts5_query_blocks_hostile_syntax_and_executes_on_live_sqlite(
+    tmp_path: Path,
+) -> None:
     assert sanitize_fts5_query("") == ""
     assert sanitize_fts5_query("   ") == ""
+    assert sanitize_fts5_query("--- * ? / &") == ""
     sanitized = sanitize_fts5_query('NEAR(a, b) OR * -- "unbalanced')
-    assert sanitized == '"NEAR(a," "b)" "OR" "*" "--" """unbalanced"'
+    assert sanitized == '"NEAR(a," "b)" "OR" """unbalanced"'
+
+    # Execute hostile & standalone-punctuation queries directly against live SQLite FTS5
+    live_db = tmp_path / "live_hostile" / "conversation_summaries.db"
+    _create_fts_db(
+        live_db,
+        [
+            (
+                "11111111-1111-1111-1111-111111111111",
+                0,
+                0,
+                "Landlock Sandbox Fix",
+                "[]",
+                "pa",
+                "PKCE fix and landlock sandbox policy",
+                "Verified",
+            )
+        ],
+    )
+    conn = sqlite3.connect(live_db)
+    try:
+        for hostile_q in (
+            'NEAR(a, b) OR * -- "unbalanced',
+            'landlock NEAR(a, b) OR * -- "unbalanced',
+            "landlock - sandbox",
+            "PKCE / fix",
+            '"landlock"',
+            "landlock?",
+        ):
+            fts_expr = sanitize_fts5_query(hostile_q)
+            assert fts_expr != ""
+            # Must NEVER raise sqlite3.OperationalError on direct FTS5 MATCH
+            conn.execute(
+                "SELECT conversation_id FROM conversations_fts WHERE conversations_fts MATCH ?",
+                (fts_expr,),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    # Verify search_brain hits FTS5 (source == "cli", zero fallback) on punctuation/quoted queries
+    for matching_q in ("landlock - sandbox", "PKCE / fix", '"landlock"', "landlock?"):
+        hits = search_brain(
+            matching_q,
+            cli_db_path=live_db,
+            desktop_db_path=tmp_path / "absent.db",
+            cli_brain_dir=tmp_path / "absent_brain",
+            desktop_brain_dir=tmp_path / "absent_brain2",
+        )
+        assert len(hits) == 1
+        assert hits[0].source == "cli"
+    assert search_brain("---", cli_db_path=live_db, desktop_db_path=tmp_path / "absent.db") == []
 
 
 def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
@@ -272,8 +325,8 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
 
     # Verify desktop conv2 hydrated from transcript.jsonl despite 00_plan.md existing!
     all_hits = search_brain(
-        "landlock",
-        cfg,
+        '"landlock?"',
+        config=cfg,
         limit=5,
         cli_db_path=cli_db,
         desktop_db_path=desktop_db,
@@ -281,6 +334,7 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
         desktop_brain_dir=desktop_brain,
     )
     by_all = {h.ref.uuid: h for h in all_hits}
+    assert "Landlock policy enforced" in by_all["11111111-1111-1111-1111-111111111111"].excerpt
     conv2_hit = by_all["22222222-2222-2222-2222-222222222222"]
     assert "transcript match" in conv2_hit.excerpt
     assert fake_secret not in conv2_hit.excerpt
@@ -290,8 +344,9 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
     # STT project routing via resolve_workspace ("mcp agy link" -> proj_a_dir)
     scoped = search_brain(
         "landlock",
-        cfg,
-        project="mcp agy link",
+        "mcp agy link",
+        5,
+        config=cfg,
         cli_db_path=cli_db,
         desktop_db_path=desktop_db,
         cli_brain_dir=cli_brain,
@@ -300,11 +355,12 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
     )
     assert [h.ref.uuid for h in scoped] == ["11111111-1111-1111-1111-111111111111"]
 
-    # Direct directory name project="proj-a" also must NOT leak sibling "proj-a-secret"
+    # Positional project="proj-a" call MUST enforce scoping and NOT leak proj-b or proj-a-secret
     scoped_dir = search_brain(
         "landlock",
-        cfg,
-        project="proj-a",
+        "proj-a",
+        5,
+        config=cfg,
         cli_db_path=cli_db,
         desktop_db_path=desktop_db,
         cli_brain_dir=cli_brain,
@@ -441,9 +497,9 @@ def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: 
 
     hits = search_brain(
         "Quotas",
-        cfg,
-        project="my-proj",
-        limit=5,
+        "my-proj",
+        5,
+        config=cfg,
         cli_db_path=cli_db_161,
         desktop_db_path=desktop_db_1530,
         cli_brain_dir=cli_brain,
@@ -460,11 +516,13 @@ def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: 
         assert "SECRET_SYMLINK_CONTENT" not in hit.excerpt
         assert "OUTSIDE_LOGS_LEAK" not in hit.excerpt
 
-    assert search_brain("Quotas", cfg, limit=0) == []
-    assert search_brain("   ", cfg, limit=5) == []
+    assert search_brain("Quotas", limit=0, config=cfg) == []
+    assert search_brain("   ", limit=5, config=cfg) == []
 
 
 def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
+    import os as _os
+
     from mcp_agy_link.agy.brain import (
         _extract_snippet,
         _hydrate_excerpt,
@@ -474,6 +532,9 @@ def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
 
     assert _read_regular_file_bounded(tmp_path / "does_not_exist.md") is None
     assert _read_regular_file_bounded(tmp_path) is None
+    fifo_path = tmp_path / "evil_pipe.md"
+    _os.mkfifo(fifo_path)
+    assert _read_regular_file_bounded(fifo_path) is None
     big_file = tmp_path / "big.md"
     big_file.write_text("x" * (300 * 1024), encoding="utf-8")
     read_back = _read_regular_file_bounded(big_file)
@@ -511,8 +572,8 @@ def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
         len(
             search_brain(
                 "100%_match",
-                cfg,
                 limit=1,
+                config=cfg,
                 cli_db_path=corrupt_db,
                 desktop_db_path=tmp_path / "no.db",
                 cli_brain_dir=scan_brain,
@@ -525,8 +586,8 @@ def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
         len(
             search_brain(
                 "transcript_only_hit",
-                cfg,
                 limit=5,
+                config=cfg,
                 cli_db_path=corrupt_db,
                 desktop_db_path=tmp_path / "no.db",
                 cli_brain_dir=scan_brain,
@@ -538,9 +599,9 @@ def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
     assert (
         search_brain(
             "transcript_only_hit",
-            cfg,
-            project="nonexistent_proj",
-            limit=5,
+            "nonexistent_proj",
+            5,
+            config=cfg,
             cli_db_path=corrupt_db,
             desktop_db_path=tmp_path / "no.db",
             cli_brain_dir=scan_brain,

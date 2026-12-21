@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -85,10 +86,15 @@ def _parse_quota_payload(payload: dict[str, object]) -> tuple[tuple[QuotaGroup, 
             if not isinstance(bkt, dict):
                 continue
             raw_frac = bkt.get("remaining_fraction", 0.0)
-            try:
-                frac = float(raw_frac) if isinstance(raw_frac, (int, float, str)) else 0.0
-            except ValueError:
+            if isinstance(raw_frac, bool) or not isinstance(raw_frac, (int, float, str)):
                 frac = 0.0
+            else:
+                try:
+                    frac = float(raw_frac)
+                except ValueError:
+                    frac = 0.0
+                if not math.isfinite(frac):
+                    frac = 0.0
             frac = max(0.0, min(1.0, frac))
             remaining_percent = round(frac * 100.0, 1)
             raw_reset = bkt.get("reset_time")
@@ -130,6 +136,7 @@ async def get_quota_status(
         *agy_bin,
         "usage",
         "--json",
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -138,8 +145,11 @@ async def get_quota_status(
             proc.communicate(),
             timeout=timeout_seconds,
         )
-    except TimeoutError:
-        await safe_terminate_async(proc, eof_wait_seconds=0.0, term_wait_seconds=3.0)
+    except BaseException:
+        if proc.returncode is None:
+            await asyncio.shield(
+                safe_terminate_async(proc, eof_wait_seconds=0.0, term_wait_seconds=3.0)
+            )
         raise
 
     if proc.returncode != 0:

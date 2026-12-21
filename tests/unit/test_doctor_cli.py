@@ -201,7 +201,11 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     assert "JSON-RPC error" in rep_sess_err.acp_handshake_detail
 
     # 8. Second-request EOF, second-request timeout, non-dict frame, and probe edge cases
-    from mcp_agy_link.agy.doctor import _run_pre_tool_use_probe
+    from mcp_agy_link.agy.doctor import (
+        _drain_stderr_bounded,
+        _extract_staged_hook_cmd,
+        _run_pre_tool_use_probe,
+    )
     from mcp_agy_link.agy.sandbox import SandboxSpec
 
     dummy_spec = SandboxSpec(workspace_root=tmp_path, read_paths=(), write_paths=())
@@ -210,8 +214,53 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
 
     ov_dir = tmp_path / "probe_ov"
     ov_dir.mkdir()
-    (ov_dir / "hooks.json").write_text("{}", encoding="utf-8")
-    (ov_dir / "settings.json").write_text("{}", encoding="utf-8")
+    h_file = ov_dir / "hooks.json"
+    s_file = ov_dir / "settings.json"
+    h_file.write_text("{bad", encoding="utf-8")
+    s_file.write_text("{}", encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text("{}", encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    s_file.write_text(
+        '{"toolPermission": "strict", "allowNonWorkspaceAccess": true}', encoding="utf-8"
+    )
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    s_file.write_text(
+        '{"toolPermission": "strict", "allowNonWorkspaceAccess": false}',
+        encoding="utf-8",
+    )
+    h_file.write_text("[]", encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text('{"hooks": "bad"}', encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text('{"hooks": {"PreToolUse": []}}', encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text('{"hooks": {"PreToolUse": [{"hooks": []}]}}', encoding="utf-8")
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text(
+        '{"hooks": {"PreToolUse": [{"hooks": [{"command": "   "}]}]}}',
+        encoding="utf-8",
+    )
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    h_file.write_text(
+        '{"hooks": {"PreToolUse": [{"hooks": [{"command": "mcp \\"unclosed"}]}]}}',
+        encoding="utf-8",
+    )
+    assert _extract_staged_hook_cmd(h_file, s_file) is None
+    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
+
+    h_file.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "*", "hooks": [{"type": "command", "command": "mcp-agy-link"}]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
     with patch("mcp_agy_link.agy.doctor.subprocess.run", side_effect=OSError("probe fail")):
         assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
     import subprocess as _sp
@@ -226,6 +275,90 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
         return_value=_sp.CompletedProcess(args=[], returncode=0, stdout="bad-json", stderr=""),
     ):
         assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
+
+    # Live child emits non-JSON banner on stdout then blocks on stdin: must NOT deadlock!
+    import time as _time
+
+    live_banner_cmd = _write_python_executable(
+        tmp_path / "live_banner_agy.py",
+        "import sys\n"
+        "sys.stdout.write('WARNING: non-json startup banner\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.read()\n",
+    )
+    t0 = _time.monotonic()
+    rep_banner = run_doctor(
+        agy_bin=live_banner_cmd,
+        workspace_root=tmp_path,
+        handshake_timeout=0.5,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert (_time.monotonic() - t0) < 2.5
+    assert rep_banner.acp_handshake_ok is False
+    assert "invalid JSON-RPC response" in rep_banner.acp_handshake_detail
+
+    # Second-request non-JSON response on live child + non-dict session/new result + BrokenPipe
+    sess_bad_json_cmd = _write_python_executable(
+        tmp_path / "sess_bad_json_agy.py",
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write('not-json-second\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.read()\n",
+    )
+    rep_sess_bad = run_doctor(
+        agy_bin=sess_bad_json_cmd,
+        workspace_root=tmp_path,
+        handshake_timeout=0.5,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_sess_bad.acp_handshake_ok is False
+    assert "invalid JSON-RPC response" in rep_sess_bad.acp_handshake_detail
+
+    sess_nondict_res_cmd = _write_python_executable(
+        tmp_path / "sess_nondict_res.py",
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':2,'result':'bad'}) + '\\n')\n"
+        "sys.stdout.flush()\n",
+    )
+    rep_sess_nondict = run_doctor(
+        agy_bin=sess_nondict_res_cmd,
+        workspace_root=tmp_path,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_sess_nondict.acp_handshake_ok is False
+    assert "JSON-RPC error" in rep_sess_nondict.acp_handshake_detail
+
+    # BrokenPipeError path: child closes stdin fd 0 immediately and exits before write completes
+    broken_pipe_cmd = _write_python_executable(
+        tmp_path / "broken_pipe_agy.py",
+        "import json, os, sys, time\n"
+        "sys.stdin.readline()\n"
+        "os.close(0)\n"
+        "sys.stderr.write('closed stdin early\\n')\n"
+        "sys.stderr.flush()\n"
+        "r = {'jsonrpc':'2.0','id':1,'result':{}}\n"
+        "sys.stdout.write(json.dumps(r) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.05)\n",
+    )
+    rep_bp = run_doctor(
+        agy_bin=broken_pipe_cmd,
+        workspace_root=tmp_path,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_bp.acp_handshake_ok is False
+
+    p_no_err = _sp.Popen([sys.executable, "-c", "pass"])
+    p_no_err.wait(timeout=5)
+    assert _drain_stderr_bounded(p_no_err) == ""
 
     sess_eof_cmd = _write_python_executable(
         tmp_path / "sess_eof_agy.py",

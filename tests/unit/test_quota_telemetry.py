@@ -170,6 +170,36 @@ async def test_get_quota_status_modes_and_timeout(
             cache_ttl_seconds=0.0,
         )
         assert status_empty.groups == ()
+
+        # Task cancellation (CancelledError) must also terminate & reap child PID (stdin=DEVNULL)
+        import asyncio as _asyncio
+
+        clear_quota_cache()
+        cancel_pid_file = tmp_path / "cancel_quota.pid"
+        cancel_script = (
+            "import os, sys, time; "
+            "assert sys.stdin.read() == ''; "
+            f"open({str(cancel_pid_file)!r}, 'w').write(str(os.getpid())); "
+            "time.sleep(10)"
+        )
+        task = _asyncio.create_task(
+            get_quota_status(
+                db,
+                agy_bin=(sys.executable, "-c", cancel_script),
+                timeout_seconds=10.0,
+                cache_ttl_seconds=0.0,
+            )
+        )
+        for _ in range(50):
+            if cancel_pid_file.exists() and cancel_pid_file.read_text(encoding="utf-8").strip():
+                break
+            await _asyncio.sleep(0.02)
+        assert cancel_pid_file.exists()
+        cancel_pid = int(cancel_pid_file.read_text(encoding="utf-8").strip())
+        task.cancel()
+        with pytest.raises(_asyncio.CancelledError):
+            await task
+        assert not Path(f"/proc/{cancel_pid}").exists()
     finally:
         db.close()
 
@@ -187,6 +217,15 @@ def test_parse_quota_payload_malformed_entries() -> None:
                     "buckets": [
                         "not-a-dict",
                         {"id": "b1", "name": "B1", "window": "1h", "remaining_fraction": "bad"},
+                        {"id": "b2", "name": "B2", "window": "1h", "remaining_fraction": "NaN"},
+                        {"id": "b3", "name": "B3", "window": "1h", "remaining_fraction": True},
+                        {
+                            "id": "b4",
+                            "name": "B4",
+                            "window": "1h",
+                            "remaining_fraction": float("inf"),
+                        },
+                        {"id": "b5", "name": "B5", "window": "1h", "remaining_fraction": None},
                     ],
                 },
             ]
@@ -195,4 +234,4 @@ def test_parse_quota_payload_malformed_entries() -> None:
     assert mode == "unknown"
     assert len(groups) == 2
     assert groups[0].buckets == ()
-    assert groups[1].buckets[0].remaining_percent == 0.0
+    assert [b.remaining_percent for b in groups[1].buckets] == [0.0, 0.0, 0.0, 0.0, 0.0]

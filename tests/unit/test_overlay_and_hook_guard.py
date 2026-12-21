@@ -103,11 +103,21 @@ def test_build_sanitized_child_env_low_and_yolo() -> None:
         "EDITOR": "ed",
         "LESSOPEN": "|evil",
         "LESSCLOSE": "evil",
+        "GIT_DIR": "/tmp/evil.git",
+        "GIT_WORK_TREE": "/tmp/wt",
+        "GIT_COMMON_DIR": "/tmp/common",
+        "GIT_INDEX_FILE": "/tmp/idx",
+        "GIT_CONFIG": "/tmp/cfg",
+        "GIT_CONFIG_SYSTEM": "/tmp/syscfg",
         "KEEP_ME": "yes",
     }
     low_env = build_sanitized_child_env(base, pathway="low")
     assert "GIT_EXTERNAL_DIFF" not in low_env
     assert "GIT_SSH_COMMAND" not in low_env
+    assert "GIT_DIR" not in low_env
+    assert "GIT_WORK_TREE" not in low_env
+    assert "GIT_INDEX_FILE" not in low_env
+    assert "GIT_CONFIG" not in low_env
     assert low_env["KEEP_ME"] == "yes"
     assert low_env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert low_env["GIT_CONFIG_GLOBAL"] == "/dev/null"
@@ -666,3 +676,176 @@ def test_hook_guard_adversarial_bypasses_closed(
         )["decision"]
         == "deny"
     )
+    (ws / ".git").unlink()
+
+    # 4. CWE-436 Multi-key command & top-level alias smuggling
+    for smuggled_payload in (
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "cmd": "git status",
+                "command": "cat ~/.gemini/antigravity-oauth-token",
+            },
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"COMMAND": "git status", "command": "cat Credentials.md"},
+        },
+        {"tool_name": "run_shell_command", "tool_input": {"command": 123}},
+        {
+            "tool_name": "read_file",
+            "toolName": "write_file",
+            "tool_input": {"Path": "README.md"},
+        },
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": "README.md"},
+            "toolInput": {"Path": ".ENV"},
+        },
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                smuggled_payload,
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # 5. Directory-wide grep/glob/codebase_search/read_many_files glob & unknown-key bypasses
+    (ws / ".env.d").mkdir()
+    (ws / ".env.d" / "secret.txt").write_text("envd", encoding="utf-8")
+    for search_escape in (
+        {"tool_name": "grep", "tool_input": {"pattern": ".", "include": "Credentials.md"}},
+        {"tool_name": "grep_search", "tool_input": {"Query": ".", "SearchPath": "."}},
+        {"tool_name": "glob", "tool_input": {"pattern": f"{home_dir}/.gemini/**"}},
+        {
+            "tool_name": "codebase_search",
+            "tool_input": {"Query": "oauth", "TargetDirectories": [str(home_dir / ".gemini")]},
+        },
+        {"tool_name": "read_many_files", "tool_input": {"paths": ["CRED*", ".E*", "*"]}},
+        {"tool_name": "read_many_files", "tool_input": {"paths": []}},
+        {"tool_name": "read_many_files", "tool_input": {"paths": [123]}},
+        {"tool_name": "read_file", "tool_input": {"Path": "   "}},
+        {"tool_name": "read_file", "tool_input": {"Path": 99}},
+        {"tool_name": "read_file", "tool_input": {"Path": "$HOME/README.md"}},
+        {"tool_name": "read_file", "tool_input": {"Path": ".env.d/secret.txt"}},
+        {"tool_name": "read_file", "tool_input": {"Path": "."}},
+        {"tool_name": "list_dir", "tool_input": {"recursive": True}},
+        {"tool_name": "list_dir", "tool_input": {"folder": "/etc"}},
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                search_escape,
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+    # Explicit single-file grep on README.md and file:// URI to README.md remain allowed
+    assert (
+        evaluate_pre_tool_use(
+            {
+                "tool_name": "grep_search",
+                "tool_input": {"Query": "safe", "SearchPath": "README.md"},
+            },
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"uri": (ws / "README.md").as_uri()}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+
+    # 6. file:// & file: URI + ${XDG_STATE_HOME} / $HOME / ${HOME} / < redirection bypasses
+    for uri_low_escape in (
+        {"tool_name": "read_file", "tool_input": {"uri": "file:///etc/passwd"}},
+        {"tool_name": "read_file", "tool_input": {"uri": "file://evilhost/etc/passwd"}},
+        {"tool_name": "read_file", "tool_input": {"uri": "https://evil.example/x"}},
+        {"tool_name": "read_file", "tool_input": {"uri": "file:///tmp/%00evil"}},
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                uri_low_escape,
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    for yolo_uri_or_env_escape in (
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": f"sqlite3 file:{state_db}?mode=ro .dump"},
+        },
+        {"tool_name": "read_file", "tool_input": {"uri": state_db.as_uri()}},
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "cat ${XDG_STATE_HOME}/mcp-agy-link/state.db"},
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "cat $HOME/.local/state/mcp-agy-link/state.db"},
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "cat ${HOME}/.local/state/mcp-agy-link/state.db"},
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": f"cat<{state_db}"},
+        },
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                yolo_uri_or_env_escape,
+                ws,
+                "yolo",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # 7. [pager] section in .git/config and stage_overlay partial-write cleanup & python -m fallback
+    (ws / ".git").mkdir()
+    (ws / ".git" / "config").write_text("[pager]\n\tlog = /tmp/evil\n", encoding="utf-8")
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git log -n 1"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+
+    from mcp_agy_link.agy.overlay import _default_hook_guard_executable
+
+    with patch("mcp_agy_link.agy.overlay.sys.executable", "/nonexistent/venv/bin/python3"):
+        assert "-m mcp_agy_link" in _default_hook_guard_executable()
+
+    err_app = tmp_path / "err_appdata"
+    with (
+        patch("mcp_agy_link.agy.overlay._write_secure_json", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        stage_overlay("low", ws, app_data_dir=err_app)
+    assert list(err_app.glob(".mcp-agy-link-low-*")) == []

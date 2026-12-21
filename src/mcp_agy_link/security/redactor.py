@@ -25,12 +25,15 @@ _AI_KEY_PREFIXES = ("sk-" + "ant-", "sk-" + "proj-", "sk" + "-")
 _SLACK_PREFIXES = ("xox" + "b-", "xox" + "p-", "xox" + "a-")
 _AWS_PREFIXES = ("AK" + "IA", "AS" + "IA")
 
-# Stage 1: Linear-time patterns for headers (plain, JSON, and escaped JSON), token prefixes, URLs.
+# Stage 1: Linear-time patterns for headers (plain, JSON, single-quoted, and escaped JSON).
 _AUTH_HEADER_RE = re.compile(
-    r'(?i)((?:\\"|")?\bAuthorization\b(?:\\"|")?\s*:\s*(?:\\"|")?(?:Bearer|Basic|Token)\s+)'
-    r'[^\s"\r\n\\]+'
+    r"""(?i)((?:\\"|["'])?\bAuthorization\b(?:\\"|["'])?\s*:\s*(?:\\"|["'])?(?:Bearer|Basic|Token)\s+)"""
+    r"""[^\s"'\r\n\\]+"""
 )
-_COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+")
+_QUOTED_COOKIE_RE = re.compile(
+    r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))[^"'\r\n\\]+"""
+)
+_COOKIE_HEADER_RE = re.compile(r"""(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)(?!["'\\])[^\r\n]+""")
 
 _KNOWN_TOKEN_RE = re.compile(
     r"(?:"
@@ -50,20 +53,24 @@ _URL_USERINFO_RE = re.compile(
     r"((?:https?|postgres(?:ql)?|redis|git|ssh|ftp)://)[^/\s:@]+:[^/\s@]+@"
 )
 _URL_QUERY_CRED_RE = re.compile(
-    r"(?i)([?&](?:access_token|refresh_token|client_secret|code)=)[^&#\s]+"
+    r"(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)[^&#\s]+"
 )
 
-# Stage 2: PEM blocks, JSON credential fields, URL-encoded & Base64-wrapped payloads.
+# Stage 2: PEM blocks, JSON/dict credential fields, URL-encoded & Base64-wrapped payloads.
 _PEM_BEGIN_PREFIX = "-----BEGIN "
 _PEM_END_PREFIX = "-----END "
 _PEM_SUFFIX = "PRIVATE KEY-----"
 _JSON_CRED_RE = re.compile(
     r'(?i)("(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)"\s*:\s*")[^"\\]*(?:\\.[^"\\]*)*(")'
+    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?:\\[^\r\n]|[^"\\\r\n])*(")'
+)
+_SINGLE_QUOTED_CRED_RE = re.compile(
+    r"(?i)('(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
+    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?:\\[^\r\n]|[^'\\\r\n])*(')"
 )
 _ESCAPED_JSON_CRED_RE = re.compile(
     r'(?i)(\\"(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\").*?(\\")'
+    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?:(?!\\")[^\r\n])*(\\")'
 )
 _URLENCODED_CRED_RE = re.compile(
     r"(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"
@@ -71,8 +78,8 @@ _URLENCODED_CRED_RE = re.compile(
 )
 _URLENCODED_JSON_CRED_RE = re.compile(
     r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
-    r"|client_secret|antigravity-oauth-token)%22(?:%20|\s)*%3A(?:%20|\s)*%22)"
-    r"(?:(?!%22)[^\s&])*(%22)"
+    r"|client_secret|antigravity-oauth-token)%22(?:%20|%09|%0[aAdD]|\+|\s)*%3A"
+    r"(?:%20|%09|%0[aAdD]|\+|\s)*%22)(?:(?!%22)[^\s&#])*(%22)"
 )
 _BASE64_CANDIDATE_RE = re.compile(
     r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])"
@@ -92,29 +99,26 @@ _SENSITIVE_DECODED_KEYWORDS = (
 )
 
 # Stage 3: Contextual KEY=VALUE / .env assignments with length >= 20 and entropy > 4.2 bits/char.
+# Character-disjoint escape (\\[^\r\n]) vs literal ((?!\3)[^\\\r\n]) guarantees O(N) runtime.
 _ENV_ASSIGN_RE = re.compile(
     r"""(?m)(?:^|(?<=[ \t;]))((?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)"""
-    r"""(?:(["'])((?:\\.|(?!\3)[^\r\n]){20,})\3|()([^\s"'#\r\n]{20,}))"""
+    r"""(?:(["'])((?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,})\3|()([^\s"'#\r\n]{20,}))"""
 )
 _UUID_V4_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 )
 _HEX_HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40,64}|[0-9a-fA-F]{128})$")
-_HASH_KEY_NAMES = frozenset(
-    {
-        "sha",
-        "sha1",
-        "sha256",
-        "sha512",
-        "commit",
-        "commit_sha",
-        "commit_ref",
-        "ref",
-        "git_ref",
-        "git_sha",
-        "git_commit",
-    }
+_HASH_KEY_TOKENS = frozenset({"sha", "sha1", "sha256", "sha512", "commit", "ref", "etag"})
+_SECRET_KEY_TOKENS = frozenset(
+    {"secret", "key", "token", "password", "passwd", "pwd", "auth", "cred", "credential"}
 )
+
+
+def _is_hash_key_name(key_name: str) -> bool:
+    parts = [p for p in key_name.lower().split("_") if p]
+    if any(p in _SECRET_KEY_TOKENS for p in parts):
+        return False
+    return any(p in _HASH_KEY_TOKENS for p in parts)
 
 
 def _shannon_entropy(value: str) -> float:
@@ -204,7 +208,7 @@ def _redact_env_match(match: re.Match[str]) -> str:
         return match.group(0)
     if _UUID_V4_RE.match(value):
         return match.group(0)
-    if key_name.lower() in _HASH_KEY_NAMES and _HEX_HASH_RE.match(value):
+    if _is_hash_key_name(key_name) and _HEX_HASH_RE.match(value):
         return match.group(0)
     if _shannon_entropy(value) > 4.2:
         return f"{prefix}{quote}{_REDACTED}{quote}"
@@ -220,20 +224,24 @@ def redact(text: str) -> str:
     # Stage 1: Headers, known token prefixes, and URL credentials.
     if ":" in out:
         out = _AUTH_HEADER_RE.sub(rf"\1{_REDACTED}", out)
+        out = _QUOTED_COOKIE_RE.sub(rf"\1{_REDACTED}", out)
         out = _COOKIE_HEADER_RE.sub(rf"\1{_REDACTED}", out)
     out = _KNOWN_TOKEN_RE.sub(_REDACTED, out)
     out = _AWS_KEY_RE.sub(_REDACTED, out)
     if "://" in out and "@" in out:
         out = _URL_USERINFO_RE.sub(rf"\1{_REDACTED}@", out)
-    if "=" in out and ("?" in out or "&" in out):
+    if "=" in out and ("?" in out or "&" in out or "#" in out):
         out = _URL_QUERY_CRED_RE.sub(rf"\1{_REDACTED}", out)
 
-    # Stage 2: PEM private keys, JSON credential fields, URL-encoded & Base64 payloads.
+    # Stage 2: PEM private keys, JSON/dict credential fields, URL-encoded & Base64 payloads.
     out = _redact_pem_blocks(out)
-    if ":" in out and '"' in out:
-        out = _JSON_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
-        if '\\"' in out:
-            out = _ESCAPED_JSON_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
+    if ":" in out and ('"' in out or "'" in out):
+        if '"' in out:
+            out = _JSON_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
+            if '\\"' in out:
+                out = _ESCAPED_JSON_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
+        if "'" in out:
+            out = _SINGLE_QUOTED_CRED_RE.sub(rf"\1{_REDACTED}\2", out)
     if "%3" in out or "%2" in out:
         out = _URLENCODED_CRED_RE.sub(rf"\1{_REDACTED}", out)
         if "%22" in out:

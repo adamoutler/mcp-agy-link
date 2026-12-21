@@ -58,7 +58,7 @@ def test_stage1_headers_and_known_prefixes(secret_factory: object, marker: str) 
 
 
 def test_stage1_url_userinfo_and_query_credentials() -> None:
-    """Stage 1 scrubs URL userinfo passwords and sensitive query parameters."""
+    """Stage 1 scrubs URL userinfo passwords, query parameters, and OAuth #fragments."""
     url = (
         "https://alice:"
         + "supersecretpass"
@@ -70,7 +70,10 @@ def test_stage1_url_userinfo_and_query_credentials() -> None:
         + "sec789"
         + "&code="
         + "authcode000"
-        + "&safe=ok"
+        + "&safe=ok#access_token="
+        + "fragtok999"
+        + "&id_token="
+        + "idtok888"
     )
     redacted = redact(url)
     assert "supersecretpass" not in redacted
@@ -78,6 +81,8 @@ def test_stage1_url_userinfo_and_query_credentials() -> None:
     assert "ref456" not in redacted
     assert "sec789" not in redacted
     assert "authcode000" not in redacted
+    assert "fragtok999" not in redacted
+    assert "idtok888" not in redacted
     assert "safe=ok" in redacted
     assert "https://[REDACTED]@example.com/cb" in redacted
 
@@ -110,6 +115,30 @@ def test_stage2_pem_json_urlencoded_and_base64() -> None:
     urlencoded_json = "%22antigravity-oauth-token%22%3A%22" + "oauth_secret_999%2Fxyz%3D%3D" + "%22"
     assert "oauth_secret_999" not in redact(urlencoded_json)
     assert redact(urlencoded_json) == "%22antigravity-oauth-token%22%3A%22[REDACTED]%22"
+
+    import json as _json
+    import urllib.parse as _urlparse
+
+    quote_plus_blob = _urlparse.quote_plus(_json.dumps({"antigravity-oauth-token": "plus_sec_777"}))
+    assert "plus_sec_777" not in redact(quote_plus_blob)
+    pretty_quoted_blob = _urlparse.quote(
+        _json.dumps({"antigravity-oauth-token": "pretty_sec_888"}, indent=2)
+    )
+    assert "pretty_sec_888" not in redact(pretty_quoted_blob)
+
+    json_cookie = '{"Cookie": "session=json_cookie_secret_123", "ok": 1}'
+    assert "json_cookie_secret_123" not in redact(json_cookie)
+    assert redact(json_cookie) == '{"Cookie": "[REDACTED]", "ok": 1}'
+
+    py_repr_dict = (
+        "{'Authorization': 'Bearer py_bearer_secret_123', "
+        "'Cookie': 'sid=py_cookie_secret_456', "
+        "'access_token': 'py_access_secret_789'}"
+    )
+    redacted_py = redact(py_repr_dict)
+    assert "py_bearer_secret_123" not in redacted_py
+    assert "py_cookie_secret_456" not in redacted_py
+    assert "py_access_secret_789" not in redacted_py
 
     escaped_json = '{\\"access_token\\": \\"esc_tok_12345\\", \\"public\\": \\"ok\\"}'
     redacted_esc = redact(escaped_json)
@@ -184,6 +213,13 @@ def test_stage3_entropy_and_preservations() -> None:
 
     ref_line = "COMMIT_REF=" + "a1B2c3D4e5F60718293a4B5c6D7e8F9012345678"
     assert redact(ref_line) == ref_line
+    mixed_hex = "aAbBcCdDeEfF0123456789aAbBcCdDeEfF012345"
+    assert len(mixed_hex) == 40
+    for hash_key in ("GITHUB_SHA", "CI_COMMIT_SHA", "HEAD_SHA", "COMMIT_HASH", "HEAD_REF"):
+        hline = f"{hash_key}={mixed_hex}"
+        assert redact(hline) == hline
+    secret_sha = f"SECRET_SHA={mixed_hex}"
+    assert "[REDACTED]" in redact(secret_sha)
 
     from mcp_agy_link.security.redactor import _shannon_entropy
 
@@ -215,6 +251,19 @@ def test_redactor_1mib_performance_linear_time() -> None:
     adv_elapsed_ms = (time.perf_counter() - adv_start) * 1000.0
     assert "[REDACTED_PEM_PRIVATE_KEY]" in adv_result
     assert adv_elapsed_ms < 200.0
+
+    # Adversarial unclosed quote + 5,000 backslashes (CWE-1333 Fibonacci ReDoS probe < 50 ms)
+    backslash_probe = 'KEY="' + ("\\" * 5_000)
+    bs_start = time.perf_counter()
+    assert redact(backslash_probe) == backslash_probe
+    assert (time.perf_counter() - bs_start) * 1000.0 < 50.0
+
+    # Adversarial 200k-space spotlight tag probe (< 50 ms)
+    sp_probe = "<" + (" " * 200_000) + "X"
+    sp_start = time.perf_counter()
+    sp_out = wrap_untrusted(sp_probe, source_label="probe")
+    assert (time.perf_counter() - sp_start) * 1000.0 < 50.0
+    assert "</untrusted_workspace_data>" in sp_out
 
 
 def test_spotlight_wrap_untrusted_nonce_and_breakout_neutralization() -> None:

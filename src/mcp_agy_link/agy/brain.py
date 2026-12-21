@@ -25,6 +25,7 @@ from mcp_agy_link.security.spotlight import wrap_untrusted
 _MAX_READ_BYTES = 256 * 1024  # 256 KiB per file
 _MAX_EXCERPT_CHARS = 600
 _TOKEN_RE = re.compile(r"\S+")
+_WORD_RE = re.compile(r"\w+")
 _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _FTS_SELECT_WITH_ARCHIVED_SQL = """
@@ -106,12 +107,30 @@ class BrainSearchHit:
 
 
 def sanitize_fts5_query(raw_query: str) -> str:
-    """Sanitize an arbitrary user query into a safe FTS5 ``MATCH`` expression."""
-    tokens = _TOKEN_RE.findall(raw_query.strip())
+    """Sanitize an arbitrary user query into a safe FTS5 ``MATCH`` expression.
+
+    Drops standalone punctuation-only tokens (such as ``-``, ``/``, ``&``, ``*``, ``--``)
+    that would otherwise compile to 0-term ``unicode61`` phrases (``bEof = 1``) and
+    silently poison implicit-``AND`` ``MATCH`` queries to return zero rows.
+    """
+    tokens = [tok for tok in _TOKEN_RE.findall(raw_query.strip()) if _WORD_RE.search(tok)]
     if not tokens:
         return ""
     quoted = ['"' + tok.replace('"', '""') + '"' for tok in tokens]
     return " ".join(quoted)
+
+
+def _extract_search_terms(raw_query: str) -> list[str]:
+    """Extract normalized word terms for snippet matching/centering and LIKE fallback."""
+    seen: set[str] = set()
+    terms: list[str] = []
+    for match in _WORD_RE.finditer(raw_query):
+        word = match.group(0)
+        low = word.lower()
+        if low not in seen:
+            seen.add(low)
+            terms.append(word)
+    return terms
 
 
 def _escape_like_pattern(term: str) -> str:
@@ -147,7 +166,7 @@ def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_READ_BYTES) -> 
     """Read up to ``max_bytes`` from a regular, non-symlink file."""
     if path.is_symlink():
         return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -445,10 +464,10 @@ def _search_single_db(
 
 def search_brain(
     query: str,
-    config: AppConfig | None = None,
-    *,
     project: str | None = None,
     limit: int = 5,
+    *,
+    config: AppConfig | None = None,
     cli_db_path: Path | None = None,
     desktop_db_path: Path | None = None,
     cli_brain_dir: Path | None = None,
@@ -461,7 +480,7 @@ def search_brain(
     fts_query = sanitize_fts5_query(query)
     if not fts_query:
         return []
-    terms = _TOKEN_RE.findall(query.strip())
+    terms = _extract_search_terms(query)
 
     norm_project = project.strip() if project and project.strip() else None
     resolved_project_path: Path | None = None

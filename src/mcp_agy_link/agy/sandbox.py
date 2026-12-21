@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import os
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -288,10 +289,40 @@ def build_default_sandbox_spec(
     )
 
 
-def _prepare_pre_landlock_write_targets(write_paths: tuple[Path, ...]) -> None:
-    """Pre-create expected writable runtime subdirs and SQLite WAL sidecars before confinement."""
-    import sqlite3
+def _touch_secure_nofollow(path: Path) -> bool:
+    """Atomically pre-create a 0o600 regular file with O_NOFOLLOW; return True if regular."""
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        os.fchmod(fd, 0o600)
+        return True
+    finally:
+        os.close(fd)
 
+
+def _prepare_pre_landlock_write_targets(
+    write_paths: tuple[Path, ...],
+    *,
+    init_sqlite_wal: bool,
+) -> None:
+    """Pre-create expected writable runtime subdirs and 0o600 SQLite WAL targets.
+
+    When called from the parent process before ``fork()`` (``init_sqlite_wal=True``),
+    initializes missing ``.db`` files into WAL mode after atomic ``O_NOFOLLOW`` ``0o600``
+    creation. Inside a forked ``preexec_fn`` child (``init_sqlite_wal=False``), executes
+    only direct ``os.mkdir`` / ``os.open`` syscalls without touching ``sqlite3.connect``.
+    """
     for path in write_paths:
         if path.is_symlink() or path.exists():
             continue
@@ -304,21 +335,20 @@ def _prepare_pre_landlock_write_targets(write_paths: tuple[Path, ...]) -> None:
                 with contextlib.suppress(OSError):
                     path.mkdir(parents=True, exist_ok=True)
         elif name.endswith(".db") and parent.is_dir():
-            with contextlib.suppress(OSError, sqlite3.Error):
-                conn = sqlite3.connect(path)
-                conn.execute("PRAGMA journal_mode=WAL;")
-                conn.close()
-                os.chmod(path, 0o600)
+            if _touch_secure_nofollow(path) and init_sqlite_wal:
+                with contextlib.suppress(OSError, sqlite3.Error):
+                    conn = sqlite3.connect(path)
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    conn.close()
         elif (
             name.endswith(".db-wal") or name.endswith(".db-shm") or name.endswith(".db-journal")
         ) and parent.is_dir():
-            with contextlib.suppress(OSError):
-                fd = os.open(
-                    path,
-                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                    0o600,
-                )
-                os.close(fd)
+            _touch_secure_nofollow(path)
+
+
+def prepare_sandbox_write_targets(spec: SandboxSpec) -> None:
+    """Parent-safe pre-fork preparation of writable dirs and 0o600 SQLite WAL files."""
+    _prepare_pre_landlock_write_targets(spec.write_paths, init_sqlite_wal=True)
 
 
 def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access_mask: int) -> None:
@@ -354,7 +384,7 @@ def apply_landlock_in_child(spec: SandboxSpec) -> None:
     if abi < 1:
         raise SandboxError("Landlock LSM is unavailable on this host (ABI < 1)")
 
-    _prepare_pre_landlock_write_targets(spec.write_paths)
+    _prepare_pre_landlock_write_targets(spec.write_paths, init_sqlite_wal=False)
 
     handled_fs = _handled_fs_mask_for_abi(abi)
     libc = ctypes.CDLL(None, use_errno=True)

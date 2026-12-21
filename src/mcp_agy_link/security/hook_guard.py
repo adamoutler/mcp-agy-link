@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from mcp_agy_link.models import Pathway
 _SHELL_META_CHARS: frozenset[str] = frozenset(
     {";", "|", "&", "`", "$", ">", "<", "(", ")", "*", "?", "[", "]", "{", "}", "~"}
 )
+_GLOB_META_CHARS: frozenset[str] = frozenset({"*", "?", "[", "]", "{", "}"})
 
 _ALLOWED_GIT_SUBCOMMANDS: frozenset[str] = frozenset({"status", "diff", "log", "show"})
 
@@ -32,17 +34,23 @@ _ALLOWED_GIT_FLAGS: frozenset[str] = frozenset(
 )
 _GIT_U_FLAG_RE = re.compile(r"^-U\d+$")
 _GIT_MAX_COUNT_EQ_RE = re.compile(r"^--max-count=\d+$")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]{1,31}:")
+_STATE_SPLIT_RE = re.compile(r"[\s<>|;&`\"'(),=]+")
 _MAX_GIT_CONFIG_BYTES = 262_144
 
 _DANGEROUS_GIT_CONFIG_TOKENS: tuple[str, ...] = (
     "[filter",
     "[include",
+    "[pager]",
     "textconv",
     "external",
     "fsmonitor",
     "sshcommand",
     "pager.",
 )
+
+_TOOL_NAME_KEYS_LOWER: frozenset[str] = frozenset({"tool_name", "toolname", "name"})
+_TOOL_INPUT_KEYS_LOWER: frozenset[str] = frozenset({"tool_input", "toolinput", "input"})
 
 _COMMAND_TOOLS_LOWER: frozenset[str] = frozenset(
     {
@@ -56,31 +64,19 @@ _COMMAND_TOOLS_LOWER: frozenset[str] = frozenset(
     }
 )
 
-_READONLY_FILE_TOOLS_LOWER: frozenset[str] = frozenset(
+_FILE_CONTENT_TOOLS_LOWER: frozenset[str] = frozenset(
     {
         "read_file",
         "read_many_files",
         "view_file",
         "view_file_outline",
         "view_code_item",
-        "list_dir",
-        "list_directory",
-        "find_by_name",
-        "glob",
-        "grep_search",
-        "grep",
-        "codebase_search",
     }
 )
-
-_STRICT_PATH_REQUIRED_TOOLS_LOWER: frozenset[str] = frozenset(
-    {
-        "read_file",
-        "read_many_files",
-        "view_file",
-        "view_file_outline",
-        "view_code_item",
-    }
+_GREP_FILE_TOOLS_LOWER: frozenset[str] = frozenset({"grep", "grep_search"})
+_DIR_LIST_TOOLS_LOWER: frozenset[str] = frozenset({"list_dir", "list_directory"})
+_READONLY_FILE_TOOLS_LOWER: frozenset[str] = (
+    _FILE_CONTENT_TOOLS_LOWER | _GREP_FILE_TOOLS_LOWER | _DIR_LIST_TOOLS_LOWER
 )
 
 _COMMAND_KEYS_LOWER: frozenset[str] = frozenset({"command", "commandline", "cmd"})
@@ -112,6 +108,52 @@ _PATH_KEYS_LOWER: frozenset[str] = frozenset(
         "location",
         "locations",
         "cwd",
+    }
+)
+
+_SAFE_NON_PATH_FILE_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "start_line",
+        "startline",
+        "end_line",
+        "endline",
+        "offset",
+        "limit",
+        "byte_offset",
+        "byteoffset",
+        "meta",
+        "explanation",
+        "description",
+        "item_path",
+        "node_path",
+    }
+)
+_SAFE_NON_PATH_GREP_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "query",
+        "pattern",
+        "case_insensitive",
+        "caseinsensitive",
+        "is_regex",
+        "isregex",
+        "match_per_line",
+        "matchperline",
+        "fixed_strings",
+        "context",
+        "before",
+        "after",
+        "max_results",
+        "limit",
+        "explanation",
+        "description",
+    }
+)
+_SAFE_NON_PATH_LIST_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "ignore",
+        "recursive",
+        "explanation",
+        "description",
     }
 )
 
@@ -157,15 +199,53 @@ def _iter_string_values(obj: Any) -> list[str]:
     return found
 
 
-def _expand_against_home(raw: str, real_home: Path) -> Path | None:
-    """Expand ``~`` / ``~/...`` against *real_home*; return ``None`` for ``~otheruser``."""
-    if raw == "~":
-        return real_home
-    if raw.startswith("~/") or raw.startswith("~\\"):
-        return real_home / raw[2:]
-    if raw.startswith("~"):
+def _normalize_uri_or_path(raw: str) -> str | None:
+    """Normalize ``file://`` and ``file:`` URIs to POSIX paths; reject other URI schemes."""
+    if raw.lower().startswith("file:"):
+        rest = raw[5:]
+        if rest.startswith("//"):
+            after_slashes = rest[2:]
+            netloc, sep, url_path = after_slashes.partition("/")
+            if not sep or netloc.lower() not in ("", "localhost"):
+                return None
+            candidate = "/" + url_path
+        else:
+            candidate = rest
+        candidate = candidate.split("?", 1)[0].split("#", 1)[0]
+        unquoted = urllib.parse.unquote(candidate)
+        if not unquoted or "\x00" in unquoted:
+            return None
+        return unquoted
+    if _URI_SCHEME_RE.match(raw):
         return None
-    return Path(raw)
+    return raw
+
+
+def _expand_env_and_home(
+    raw: str,
+    *,
+    real_home: Path,
+    real_state_dir: Path,
+) -> Path | None:
+    """Expand ``$XDG_STATE_HOME``, ``$HOME``, and ``~``; return ``None`` on invalid URI/user."""
+    normalized = _normalize_uri_or_path(raw)
+    if normalized is None:
+        return None
+    state_parent = str(real_state_dir.parent)
+    home_str = str(real_home)
+    expanded_str = (
+        normalized.replace("${XDG_STATE_HOME}", state_parent)
+        .replace("$XDG_STATE_HOME", state_parent)
+        .replace("${HOME}", home_str)
+        .replace("$HOME", home_str)
+    )
+    if expanded_str == "~":
+        return real_home
+    if expanded_str.startswith("~/") or expanded_str.startswith("~\\"):
+        return real_home / expanded_str[2:]
+    if expanded_str.startswith("~"):
+        return None
+    return Path(expanded_str)
 
 
 def _resolve_candidate_path(
@@ -173,8 +253,9 @@ def _resolve_candidate_path(
     *,
     real_workspace: Path,
     real_home: Path,
+    real_state_dir: Path,
 ) -> Path | None:
-    expanded = _expand_against_home(raw, real_home)
+    expanded = _expand_env_and_home(raw, real_home=real_home, real_state_dir=real_state_dir)
     if expanded is None:
         return None
     base = expanded if expanded.is_absolute() else real_workspace / expanded
@@ -182,44 +263,62 @@ def _resolve_candidate_path(
 
 
 def _tokenize_for_state_scan(raw: str) -> list[str]:
-    """Yield full string plus shell/whitespace tokens and ``--flag=value`` RHS segments."""
+    """Yield full string plus shell, redirection, ``--flag=val``, and ``file:`` tokens."""
     candidates: list[str] = [raw]
     try:
         tokens = shlex.split(raw)
     except ValueError:
         tokens = raw.split()
-    for tok in tokens:
-        cleaned = tok.strip("\"'`;,()")
+    for tok in (*tokens, *_STATE_SPLIT_RE.split(raw)):
+        cleaned = tok.strip("\"'`;,()<>")
         if cleaned:
             candidates.append(cleaned)
         if "=" in cleaned:
             _, rhs = cleaned.split("=", 1)
-            rhs_clean = rhs.strip("\"'`;,()")
+            rhs_clean = rhs.strip("\"'`;,()<>")
             if rhs_clean:
                 candidates.append(rhs_clean)
     return candidates
 
 
-def _extract_command(tool_input: Mapping[str, Any]) -> str | None:
-    for key, val in tool_input.items():
-        if str(key).lower() in _COMMAND_KEYS_LOWER and isinstance(val, str):
-            return val
-    return None
+def _extract_single_command(tool_input: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """Extract command string while failing closed on multi-key command parameter smuggling."""
+    matches = [
+        (str(key), val)
+        for key, val in tool_input.items()
+        if str(key).lower() in _COMMAND_KEYS_LOWER
+    ]
+    if len(matches) > 1:
+        return None, "Ambiguous multiple command keys in tool_input."
+    if len(matches) == 1:
+        _, val = matches[0]
+        if not isinstance(val, str):
+            return None, "Command parameter must be a string."
+        return val, None
+    return None, None
 
 
-def _extract_paths(tool_input: Mapping[str, Any]) -> list[str]:
-    """Extract candidate file/directory paths case-insensitively from *tool_input*."""
+def _extract_paths_strict(tool_input: Mapping[str, Any]) -> tuple[list[str], str | None]:
+    """Extract candidate paths case-insensitively, failing closed on malformed path values."""
     paths: list[str] = []
     for key, val in tool_input.items():
         if str(key).lower() not in _PATH_KEYS_LOWER:
             continue
-        if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
+        if isinstance(val, str):
+            stripped = val.strip()
+            if not stripped:
+                return [], f"Path parameter {key!r} must not be empty."
+            paths.append(stripped)
         elif isinstance(val, (list, tuple)):
+            if not val:
+                return [], f"Path list parameter {key!r} must not be empty."
             for item in val:
-                if isinstance(item, str) and item.strip():
-                    paths.append(item.strip())
-    return paths
+                if not isinstance(item, str) or not item.strip():
+                    return [], f"Path list parameter {key!r} contains invalid entry."
+                paths.append(item.strip())
+        else:
+            return [], f"Path parameter {key!r} must be a string or list of strings."
+    return paths, None
 
 
 def _matches_secret_pattern(path_str: str) -> bool:
@@ -235,13 +334,10 @@ def _matches_secret_pattern(path_str: str) -> bool:
         return True
     if len(lower_parts) >= 2 and lower_parts[-2] == ".git" and lower_parts[-1] == "config":
         return True
-    if any(seg.startswith("credentials") for seg in lower_parts):
+    if any(seg.startswith("credentials") or seg.startswith(".env") for seg in lower_parts):
         return True
     return bool(
-        lower_name.endswith("_key")
-        or lower_name.startswith(".env")
-        or lower_name.endswith(".pem")
-        or lower_name.endswith(".key")
+        lower_name.endswith("_key") or lower_name.endswith(".pem") or lower_name.endswith(".key")
     )
 
 
@@ -282,7 +378,12 @@ def _is_allowed_git_flag(arg: str) -> bool:
     return bool(_GIT_MAX_COUNT_EQ_RE.match(arg))
 
 
-def _validate_git_pathspec(token: str, real_workspace: Path, real_home: Path) -> str | None:
+def _validate_git_pathspec(
+    token: str,
+    real_workspace: Path,
+    real_home: Path,
+    real_state_dir: Path,
+) -> str | None:
     """Validate a positional git pathspec or ``rev:path`` token."""
     if token.startswith(":"):
         return f"Blocked git magic/index pathspec: {token}"
@@ -300,6 +401,7 @@ def _validate_git_pathspec(token: str, real_workspace: Path, real_home: Path) ->
         target,
         real_workspace=real_workspace,
         real_home=real_home,
+        real_state_dir=real_state_dir,
     )
     if resolved is None or not _is_within(resolved, real_workspace):
         return f"Blocked git pathspec escaping workspace: {token}"
@@ -308,7 +410,12 @@ def _validate_git_pathspec(token: str, real_workspace: Path, real_home: Path) ->
     return None
 
 
-def _scrub_git_command(cmd: str, real_workspace: Path, real_home: Path) -> dict[str, str]:
+def _scrub_git_command(
+    cmd: str,
+    real_workspace: Path,
+    real_home: Path,
+    real_state_dir: Path,
+) -> dict[str, str]:
     """4-vector hardened read-only git command scrubber."""
     if not cmd or not cmd.strip():
         return _deny("Empty command is not allowed.")
@@ -342,11 +449,31 @@ def _scrub_git_command(cmd: str, real_workspace: Path, real_home: Path) -> dict[
                     return _deny(f"Disallowed git flag: {arg}")
                 continue
 
-        path_err = _validate_git_pathspec(arg, real_workspace, real_home)
+        path_err = _validate_git_pathspec(arg, real_workspace, real_home, real_state_dir)
         if path_err is not None:
             return _deny(path_err)
 
     return _allow()
+
+
+def _validate_low_tool_keys(tool_lower: str, tool_input: Mapping[str, Any]) -> str | None:
+    """Reject unrecognized or glob-filter parameter keys on read-only file/grep/list tools."""
+    if tool_lower in _FILE_CONTENT_TOOLS_LOWER:
+        allowed_non_path = _SAFE_NON_PATH_FILE_KEYS_LOWER
+    elif tool_lower in _GREP_FILE_TOOLS_LOWER:
+        allowed_non_path = _SAFE_NON_PATH_GREP_KEYS_LOWER
+    else:
+        allowed_non_path = _SAFE_NON_PATH_LIST_KEYS_LOWER
+
+    for key, val in tool_input.items():
+        k_low = str(key).lower()
+        if k_low in _PATH_KEYS_LOWER:
+            continue
+        if k_low not in allowed_non_path:
+            return f"Parameter {key!r} is not permitted on {tool_lower!r} in low pathway."
+        if tool_lower in _DIR_LIST_TOOLS_LOWER and k_low == "recursive" and bool(val):
+            return "Recursive directory listing is not permitted in low pathway."
+    return None
 
 
 def evaluate_pre_tool_use(
@@ -362,20 +489,26 @@ def evaluate_pre_tool_use(
         return _deny(f"Unsupported pathway: {pathway!r}")
 
     all_payload_strings = _iter_string_values(payload)
-    if any("\x00" in s for s in all_payload_strings):
+    if any("\x00" in s or "%00" in s.lower() for s in all_payload_strings):
         return _deny("Null bytes are not allowed in hook payloads.")
 
-    raw_tool_name = payload.get("tool_name") or payload.get("toolName") or payload.get("name")
+    name_matches = [
+        (str(k), v) for k, v in payload.items() if str(k).lower() in _TOOL_NAME_KEYS_LOWER
+    ]
+    if len(name_matches) != 1:
+        return _deny("Missing or ambiguous tool_name keys in hook payload.")
+    raw_tool_name = name_matches[0][1]
     if not isinstance(raw_tool_name, str) or not raw_tool_name.strip():
         return _deny("Missing or invalid tool_name in hook payload.")
     tool_name = raw_tool_name.strip()
     tool_lower = tool_name.lower()
 
-    raw_input: Any = None
-    for k in ("tool_input", "toolInput", "input"):
-        if k in payload:
-            raw_input = payload[k]
-            break
+    input_matches = [
+        (str(k), v) for k, v in payload.items() if str(k).lower() in _TOOL_INPUT_KEYS_LOWER
+    ]
+    if len(input_matches) > 1:
+        return _deny("Ambiguous multiple tool_input keys in hook payload.")
+    raw_input: Any = input_matches[0][1] if input_matches else None
     if raw_input is None:
         tool_input: Mapping[str, Any] = {}
     elif isinstance(raw_input, Mapping):
@@ -392,36 +525,50 @@ def evaluate_pre_tool_use(
     )
     real_workspace = Path(os.path.realpath(workspace_root))
 
-    # Universal guard (BOTH low and yolo): block any path or command token targeting state_dir.
+    # Universal guard (low and yolo): block paths, URIs, env vars, or redirections to state_dir.
     for candidate_str in _iter_string_values(tool_input):
         stripped = candidate_str.strip()
         if not stripped:
             continue
         for token in _tokenize_for_state_scan(stripped):
-            if "mcp-agy-link" in token and "$XDG_STATE_HOME" in token:
+            if "mcp-agy-link" in token and "XDG_STATE_HOME" in token:
                 return _deny("Access to mcp-agy-link state_dir is forbidden.")
             resolved = _resolve_candidate_path(
                 token,
                 real_workspace=real_workspace,
                 real_home=real_home,
+                real_state_dir=real_state_dir,
             )
             if resolved is not None and _is_within(resolved, real_state_dir):
                 return _deny("Access to mcp-agy-link state_dir is forbidden.")
+
+    cmd_value, cmd_err = _extract_single_command(tool_input)
+    if cmd_err is not None:
+        return _deny(cmd_err)
 
     if pathway == "yolo":
         return _allow()
 
     # Pathway 1 ("low"): fail-closed allowlist of command tools (RO git only) and RO file tools.
-    cmd_value = _extract_command(tool_input)
     if tool_lower in _COMMAND_TOOLS_LOWER or cmd_value is not None:
-        return _scrub_git_command(cmd_value or "", real_workspace, real_home)
+        return _scrub_git_command(cmd_value or "", real_workspace, real_home, real_state_dir)
 
     if tool_lower not in _READONLY_FILE_TOOLS_LOWER:
         return _deny(f"Tool {tool_name!r} is not permitted in low pathway.")
 
-    extracted_paths = _extract_paths(tool_input)
-    if not extracted_paths and tool_lower in _STRICT_PATH_REQUIRED_TOOLS_LOWER:
-        return _deny(f"Tool {tool_name!r} requires an explicit target path.")
+    key_err = _validate_low_tool_keys(tool_lower, tool_input)
+    if key_err is not None:
+        return _deny(key_err)
+
+    extracted_paths, path_err = _extract_paths_strict(tool_input)
+    if path_err is not None:
+        return _deny(path_err)
+
+    if not extracted_paths:
+        if tool_lower in _DIR_LIST_TOOLS_LOWER:
+            extracted_paths = [str(real_workspace)]
+        else:
+            return _deny(f"Tool {tool_name!r} requires an explicit target file path.")
 
     protected_home_vaults = (
         real_home / ".gemini",
@@ -431,18 +578,27 @@ def evaluate_pre_tool_use(
         real_home / ".password-store",
     )
     for raw_path in extracted_paths:
+        if any(ch in raw_path for ch in _GLOB_META_CHARS):
+            return _deny(f"Wildcard globs are not permitted in low pathway paths: {raw_path!r}")
+        if "$" in raw_path:
+            return _deny(f"Environment variable expansion is not permitted in paths: {raw_path!r}")
         resolved = _resolve_candidate_path(
             raw_path,
             real_workspace=real_workspace,
             real_home=real_home,
+            real_state_dir=real_state_dir,
         )
         if resolved is None:
-            return _deny(f"Path {raw_path!r} uses unsupported user home expansion.")
+            return _deny(f"Path {raw_path!r} uses unsupported URI scheme or user home expansion.")
         if not _is_within(resolved, real_workspace):
             return _deny(f"Path {raw_path!r} resolves outside workspace_root.")
         if any(_is_within(resolved, vault) for vault in protected_home_vaults):
             return _deny(f"Path {raw_path!r} targets protected home credential vault.")
         if _matches_secret_pattern(raw_path) or _matches_secret_pattern(str(resolved)):
             return _deny(f"Path {raw_path!r} matches protected secret pattern.")
+        if tool_lower not in _DIR_LIST_TOOLS_LOWER and resolved.is_dir():
+            return _deny(
+                f"Directory target {raw_path!r} is not permitted on file/grep tool {tool_name!r}."
+            )
 
     return _allow()

@@ -7,13 +7,14 @@ import re
 import secrets
 
 _SPOOFED_TAG_RE = re.compile(
-    r"<\s*(/?)\s*untrusted_workspace_data([^>\r\n]*)(>?)",
+    r"<\s*(?:(/)\s*)?untrusted_workspace_data([^>\r\n]*)(>?)",
     re.IGNORECASE,
 )
 
 
 def _neutralize_tag(match: re.Match[str]) -> str:
-    slash, attrs, closing = match.group(1), match.group(2), match.group(3)
+    slash = match.group(1) or ""
+    attrs, closing = match.group(2), match.group(3)
     end = "&gt;" if closing else ""
     return f"&lt;{slash}untrusted_workspace_data{attrs}{end}"
 

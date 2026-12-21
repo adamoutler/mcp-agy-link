@@ -21,6 +21,7 @@ from mcp_agy_link.agy.sandbox import (
     SandboxSpec,
     apply_landlock_in_child,
     build_default_sandbox_spec,
+    prepare_sandbox_write_targets,
     probe_bwrap,
     probe_landlock,
 )
@@ -119,13 +120,70 @@ def _read_rpc_response_by_id(
         sel.close()
 
 
+def _drain_stderr_bounded(proc: subprocess.Popen[bytes], max_bytes: int = 4096) -> str:
+    """Deadline-bounded (100ms) non-blocking stderr drain via selectors (never hangs)."""
+    if proc.stderr is None or proc.stderr.closed:
+        return ""
+    fd = proc.stderr.fileno()
+    buf = bytearray()
+    deadline = time.monotonic() + 0.1
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    try:
+        while len(buf) < max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not sel.select(timeout=min(0.05, remaining)):
+                break
+            chunk = os.read(fd, min(1024, max_bytes - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        sel.close()
+    return buf.decode("utf-8", errors="replace").strip()
+
+
+def _extract_staged_hook_cmd(hooks_file: Path, settings_file: Path) -> list[str] | None:
+    """Parse and validate staged ``settings.json`` and ``hooks.json`` overlay contracts."""
+    try:
+        settings_data = json.loads(settings_file.read_text(encoding="utf-8"))
+        hooks_data = json.loads(hooks_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(settings_data, dict) or settings_data.get("toolPermission") != "strict":
+        return None
+    if settings_data.get("allowNonWorkspaceAccess") is not False:
+        return None
+    if not isinstance(hooks_data, dict):
+        return None
+    hooks_obj = hooks_data.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return None
+    pre_list = hooks_obj.get("PreToolUse")
+    if not isinstance(pre_list, list) or not pre_list or not isinstance(pre_list[0], dict):
+        return None
+    inner_hooks = pre_list[0].get("hooks")
+    if not isinstance(inner_hooks, list) or not inner_hooks or not isinstance(inner_hooks[0], dict):
+        return None
+    raw_cmd = inner_hooks[0].get("command")
+    if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        return None
+    try:
+        parsed = shlex.split(raw_cmd)
+    except ValueError:
+        return None
+    return parsed if parsed else None
+
+
 def _run_pre_tool_use_probe(
     workspace_root: Path,
     spec: SandboxSpec,
     landlock_abi: int,
     overlay_dir: Path | None,
 ) -> bool:
-    """Verify staged hooks.json and execute a real Landlock-confined hook-guard allow/deny probe."""
+    """Verify staged hooks.json/settings.json and execute Landlock-confined hook-guard probe."""
     if overlay_dir is None:
         return False
     hooks_file = overlay_dir / "hooks.json"
@@ -133,6 +191,12 @@ def _run_pre_tool_use_probe(
     if not hooks_file.is_file() or not settings_file.is_file():
         return False
 
+    cmd = _extract_staged_hook_cmd(hooks_file, settings_file)
+    if cmd is None:
+        return False
+
+    if landlock_abi >= 1:
+        prepare_sandbox_write_targets(spec)
     preexec = (lambda: apply_landlock_in_child(spec)) if landlock_abi >= 1 else None
     src_dir = str(Path(__file__).resolve().parents[2])
     env = {**os.environ, "PYTHONPATH": src_dir}
@@ -141,17 +205,6 @@ def _run_pre_tool_use_probe(
     deny_payload = json.dumps(
         {"tool_name": "read_file", "tool_input": {"Path": "~/.ssh/id_ed25519"}}
     )
-
-    cmd = [
-        sys.executable,
-        "-m",
-        "mcp_agy_link",
-        "hook-guard",
-        "--workspace",
-        str(workspace_root),
-        "--pathway",
-        "low",
-    ]
     try:
         allow_proc = subprocess.run(  # noqa: S603
             cmd,
@@ -223,6 +276,8 @@ def _run_acp_handshake(
             overlay_dir=overlay_ctx.overlay_dir,
             extra_read_paths=cmd_read_paths,
         )
+        if landlock_abi >= 1:
+            prepare_sandbox_write_targets(spec)
         env = os.environ.copy()
         env["FAKE_AGY_DB_PATH"] = str(db_file)
 
@@ -248,67 +303,64 @@ def _run_acp_handshake(
             return False, f"failed to spawn {cmd[0]}: {exc}", False
 
         deadline = time.monotonic() + handshake_timeout
+        session_id = "unknown"
+        err_msg: str | None = None
+        eof_default: str | None = None
         try:
-            if proc.stdin is None:
-                return False, "acp child stdin unavailable", False
+            stdin_pipe = proc.stdin
+            if stdin_pipe is None:  # pragma: no cover
+                raise BrokenPipeError("acp child stdin unavailable")
             init_req = {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
                 "params": {"protocolVersion": 1, "clientCapabilities": {}},
             }
-            proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-            proc.stdin.flush()
+            stdin_pipe.write((json.dumps(init_req) + "\n").encode("utf-8"))
+            stdin_pipe.flush()
 
             init_resp, init_err = _read_rpc_response_by_id(proc, 1, deadline)
             if init_err == "TIMEOUT":
-                return False, "acp handshake timed out", False
-            if init_resp is None:
-                stderr_out = (
-                    proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    if proc.stderr is not None
-                    else ""
-                )
+                err_msg = "acp handshake timed out"
+            elif init_resp is None:
                 if init_err and init_err != "EOF":
-                    return False, init_err, False
-                return False, stderr_out or "expected 2 JSON-RPC responses, got 0", False
-            if "result" not in init_resp:
-                return False, f"JSON-RPC error: {init_resp}", False
+                    err_msg = init_err
+                else:
+                    eof_default = "expected 2 JSON-RPC responses, got 0"
+            elif "result" not in init_resp:
+                err_msg = f"JSON-RPC error: {init_resp}"
+            else:
+                sess_req = {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": str(workspace_root), "mcpServers": []},
+                }
+                stdin_pipe.write((json.dumps(sess_req) + "\n").encode("utf-8"))
+                stdin_pipe.flush()
 
-            sess_req = {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {"cwd": str(workspace_root), "mcpServers": []},
-            }
-            proc.stdin.write((json.dumps(sess_req) + "\n").encode("utf-8"))
-            proc.stdin.flush()
-
-            sess_resp, sess_err = _read_rpc_response_by_id(proc, 2, deadline)
-            if sess_err == "TIMEOUT":
-                return False, "acp handshake timed out", False
-            if sess_resp is None:
-                stderr_out = (
-                    proc.stderr.read().decode("utf-8", errors="replace").strip()
-                    if proc.stderr is not None
-                    else ""
-                )
-                if sess_err and sess_err != "EOF":
-                    return False, sess_err, False
-                return False, stderr_out or "expected 2 JSON-RPC responses, got 1", False
-            if "result" not in sess_resp or not isinstance(sess_resp["result"], dict):
-                return False, f"JSON-RPC error: {sess_resp}", False
-
-            session_id = str(sess_resp["result"].get("sessionId", "unknown"))
+                sess_resp, sess_err = _read_rpc_response_by_id(proc, 2, deadline)
+                if sess_err == "TIMEOUT":
+                    err_msg = "acp handshake timed out"
+                elif sess_resp is None:
+                    if sess_err and sess_err != "EOF":
+                        err_msg = sess_err
+                    else:
+                        eof_default = "expected 2 JSON-RPC responses, got 1"
+                elif "result" not in sess_resp or not isinstance(sess_resp["result"], dict):
+                    err_msg = f"JSON-RPC error: {sess_resp}"
+                else:
+                    session_id = str(sess_resp["result"].get("sessionId", "unknown"))
         except BrokenPipeError:
-            stderr_out = (
-                proc.stderr.read().decode("utf-8", errors="replace").strip()
-                if proc.stderr is not None
-                else ""
-            )
-            return False, stderr_out or "acp child closed stdin unexpectedly", False
+            eof_default = "acp child closed stdin unexpectedly"
         finally:
+            stderr_out = _drain_stderr_bounded(proc) if eof_default is not None else ""
             safe_terminate_sync(proc, eof_wait_seconds=1.5, term_wait_seconds=3.0)
+
+        if err_msg is not None:
+            return False, err_msg, False
+        if eof_default is not None:
+            return False, stderr_out or eof_default, False
 
         pre_tool_ok = _run_pre_tool_use_probe(
             workspace_root,
