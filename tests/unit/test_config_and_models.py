@@ -212,3 +212,12 @@ def test_python_module_import_only() -> None:
 
     mod = importlib.import_module("mcp_agy_link.__main__")
     assert hasattr(mod, "main")
+
+
+def test_cli_runtime_subparsers_accept_default_dir_and_no_yolo(tmp_path: Path) -> None:
+    parser = cli.build_parser()
+    for sub in ("runnerd", "stdio", "up", "pair"):
+        parsed = parser.parse_args([sub, "--default-dir", str(tmp_path), "--no-yolo"])
+        assert parsed.command == sub
+        assert parsed.default_dir == str(tmp_path)
+        assert parsed.no_yolo is True

@@ -232,3 +232,84 @@ def test_state_db_explicit_hmac_key_validation(tmp_path: Path) -> None:
     db = StateDB(tmp_path / "explicit.db", hmac_key=b"0" * 32)
     assert db.hmac_key == b"0" * 32
     db.close()
+
+
+def test_state_db_multithreaded_rlock_and_post_reopen_wal_hardening(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    db_path = tmp_path / "mt" / "state.db"
+    with StateDB(db_path) as db:
+
+        def _worker(idx: int) -> bool:
+            jid = f"mt-job-{idx}"
+            db.create_job(
+                JobRecord(
+                    job_id=jid,
+                    conversation_uuid=f"conv-{idx}",
+                    title=f"Thread {idx}",
+                    pathway="low",
+                    status=JobStatus.RUNNING,
+                )
+            )
+            db.enqueue_turn(turn_id=f"turn-{idx}", job_id=jid, message="hi", pathway="low")
+            rec = db.get_job(jid)
+            assert rec is not None and rec.job_id == jid
+            db.upsert_oauth_client(
+                client_id=f"cli-{idx}",
+                client_name="Test",
+                redirect_uris="[]",
+                scopes="agy:read",
+            )
+            tok_dig = hash_token(f"tok-{idx}", key=db.hmac_key)
+            db.store_oauth_token_digest(
+                token_digest=tok_dig,
+                client_id=f"cli-{idx}",
+                scopes="agy:read",
+                expires_at="2099-01-01T00:00:00+00:00",
+            )
+            _ = db.get_runner_telemetry()
+            assert db.dequeue_turn(f"turn-{idx}") is True
+            assert db.revoke_oauth_token_digest(tok_dig) is True
+            assert db.update_job_status(jid, JobStatus.COMPLETED) is True
+            return db.delete_job(jid)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker, range(24)))
+        assert all(results)
+
+    # Reopen after clean close (which unlinked -wal/-shm) under umask 0o022, perform write,
+    # and assert lazily recreated -wal/-shm sidecars are hardened to 0o600.
+    old_umask = os.umask(0o022)
+    try:
+        db_reopen = StateDB(db_path)
+        try:
+            db_reopen.create_job(
+                JobRecord(
+                    job_id="post-reopen-job",
+                    conversation_uuid="conv-reopen",
+                    title="Reopen Write",
+                    pathway="low",
+                    status=JobStatus.QUEUED,
+                )
+            )
+            wal_path = Path(f"{db_path}-wal")
+            assert wal_path.exists()
+            assert stat.S_IMODE(os.lstat(wal_path).st_mode) == 0o600
+        finally:
+            db_reopen.close()
+    finally:
+        os.umask(old_umask)
+
+    # Pre-planted symlinked and FIFO -wal sidecars fail closed with PermissionError
+    wal_sym = Path(f"{db_path}-wal")
+    wal_sym.unlink(missing_ok=True)
+    target = tmp_path / "outside_wal.txt"
+    target.write_text("x", encoding="utf-8")
+    wal_sym.symlink_to(target)
+    with pytest.raises(PermissionError, match="symlinked WAL sidecar"):
+        StateDB(db_path)
+
+    wal_sym.unlink()
+    os.mkfifo(wal_sym)
+    with pytest.raises(PermissionError, match="non-regular WAL sidecar"):
+        StateDB(db_path)

@@ -15,6 +15,8 @@ from typing import cast
 
 from mcp_agy_link.models import ConversationRef, JobRecord, JobStatus, Pathway, RunnerTelemetry
 
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
@@ -78,12 +80,13 @@ def hash_token(token: str, *, key: bytes) -> str:
 
 
 class StateDB:
-    """Hardened SQLite state store enforcing 0o600 permissions and no-symlink opens."""
+    """Hardened SQLite store enforcing 0o600 permissions, RLock serialization, and no symlinks."""
 
     def __init__(self, db_path: Path, *, hmac_key: bytes | None = None) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
         self._ensure_secure_file(db_path)
+        self._secure_wal_sidecars(db_path)
         if hmac_key is not None:
             if not hmac_key:
                 raise ValueError("hmac_key must be non-empty")
@@ -92,14 +95,17 @@ class StateDB:
             self._hmac_key = self._load_or_create_hmac_key(db_path.parent / ".hmac_key")
 
         self._conn = sqlite3.connect(str(db_path), timeout=3.0, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA busy_timeout = 3000;")
-        self._conn.execute("PRAGMA foreign_keys = ON;")
-        self._conn.execute("PRAGMA secure_delete = ON;")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.commit()
-        self._secure_wal_sidecars(db_path)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode = WAL;")
+            self._conn.execute("PRAGMA busy_timeout = 3000;")
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            self._conn.execute("PRAGMA secure_delete = ON;")
+            self._conn.executescript(_SCHEMA_SQL)
+            self._commit_locked()
+        except Exception:
+            self._conn.close()
+            raise
 
     @property
     def hmac_key(self) -> bytes:
@@ -107,41 +113,51 @@ class StateDB:
         return self._hmac_key
 
     @staticmethod
-    def _ensure_secure_file(file_path: Path) -> None:
-        parent = file_path.parent
+    def _ensure_secure_parent(parent: Path) -> None:
         try:
             parent_st = os.lstat(parent)
         except FileNotFoundError:
             parent.mkdir(parents=True, exist_ok=True)
             parent_st = os.lstat(parent)
 
-        if stat.S_ISLNK(parent_st.st_mode):
-            raise PermissionError(f"Refusing to use symlinked parent directory: {parent}")
+        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            raise PermissionError(f"Refusing to use symlinked or non-directory parent: {parent}")
         os.chmod(parent, 0o700)
 
+    @classmethod
+    def _open_secure_regular_fd(cls, file_path: Path) -> int:
+        cls._ensure_secure_parent(file_path.parent)
         try:
             st = os.lstat(file_path)
         except FileNotFoundError:
             st = None
 
-        if st is not None and stat.S_ISLNK(st.st_mode):
-            raise PermissionError(f"Refusing to open symlinked file: {file_path}")
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing to open symlinked file: {file_path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing to open non-regular file: {file_path}")
 
-        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | _O_CLOEXEC
         fd = os.open(file_path, flags, 0o600)
         try:
             fstat = os.fstat(fd)
             if not stat.S_ISREG(fstat.st_mode):
                 raise PermissionError(f"Refusing to open non-regular file: {file_path}")
             os.fchmod(fd, 0o600)
-        finally:
+        except Exception:
             os.close(fd)
+            raise
+        return fd
+
+    @classmethod
+    def _ensure_secure_file(cls, file_path: Path) -> None:
+        fd = cls._open_secure_regular_fd(file_path)
+        os.close(fd)
 
     @classmethod
     def _load_or_create_hmac_key(cls, key_path: Path) -> bytes:
-        cls._ensure_secure_file(key_path)
-        flags = os.O_RDWR | os.O_NOFOLLOW
-        fd = os.open(key_path, flags)
+        fd = cls._open_secure_regular_fd(key_path)
         try:
             existing = os.read(fd, 64)
             if len(existing) >= 32:
@@ -165,7 +181,9 @@ class StateDB:
                 continue
             if stat.S_ISLNK(st.st_mode):
                 raise PermissionError(f"Refusing symlinked WAL sidecar: {sidecar}")
-            fd = os.open(sidecar, os.O_RDWR | os.O_NOFOLLOW)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing non-regular WAL sidecar: {sidecar}")
+            fd = os.open(sidecar, os.O_RDWR | os.O_NOFOLLOW | _O_CLOEXEC)
             try:
                 fstat = os.fstat(fd)
                 if not stat.S_ISREG(fstat.st_mode):
@@ -173,6 +191,11 @@ class StateDB:
                 os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
+
+    def _commit_locked(self) -> None:
+        self._secure_wal_sidecars(self.db_path)
+        self._conn.commit()
+        self._secure_wal_sidecars(self.db_path)
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -192,26 +215,27 @@ class StateDB:
         now = _utc_now_iso()
         created_at = job.created_at or now
         updated_at = job.updated_at or now
-        self._conn.execute(
-            """
-            INSERT INTO jobs (
-                job_id, conversation_uuid, title, pathway, status,
-                project, created_at, updated_at, error_message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job.job_id,
-                job.conversation_uuid,
-                job.title,
-                job.pathway,
-                job.status.value,
-                job.project,
-                created_at,
-                updated_at,
-                job.error_message,
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, conversation_uuid, title, pathway, status,
+                    project, created_at, updated_at, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job.job_id,
+                    job.conversation_uuid,
+                    job.title,
+                    job.pathway,
+                    job.status.value,
+                    job.project,
+                    created_at,
+                    updated_at,
+                    job.error_message,
+                ),
+            )
+            self._commit_locked()
         return JobRecord(
             job_id=job.job_id,
             conversation_uuid=job.conversation_uuid,
@@ -226,7 +250,8 @@ class StateDB:
 
     def get_job(self, job_id: str) -> JobRecord | None:
         """Fetch a job record by ID."""
-        row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         if row is None:
             return None
         return JobRecord(
@@ -263,14 +288,15 @@ class StateDB:
                 """,
                 (status.value, conversation_uuid, error_message, now, job_id),
             )
-            self._conn.commit()
+            self._commit_locked()
             return cur.rowcount > 0
 
     def delete_job(self, job_id: str) -> bool:
         """Delete a job record by ID."""
-        cur = self._conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
-        self._conn.commit()
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM jobs WHERE job_id = ?", (job_id,))
+            self._commit_locked()
+            return cur.rowcount > 0
 
     # --- Queued Turns CRUD ---
 
@@ -285,21 +311,23 @@ class StateDB:
         project: str | None = None,
     ) -> None:
         """Enqueue a turn associated with an existing job."""
-        self._conn.execute(
-            """
-            INSERT INTO queued_turns (
-                turn_id, job_id, conversation_uuid, message, pathway, project, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO queued_turns (
+                    turn_id, job_id, conversation_uuid, message, pathway, project, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
+            )
+            self._commit_locked()
 
     def dequeue_turn(self, turn_id: str) -> bool:
         """Remove a queued turn by ID."""
-        cur = self._conn.execute("DELETE FROM queued_turns WHERE turn_id = ?", (turn_id,))
-        self._conn.commit()
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM queued_turns WHERE turn_id = ?", (turn_id,))
+            self._commit_locked()
+            return cur.rowcount > 0
 
     # --- OAuth Clients & Tokens CRUD ---
 
@@ -312,18 +340,21 @@ class StateDB:
         scopes: str,
     ) -> None:
         """Insert or update an OAuth 2.1 client registration."""
-        self._conn.execute(
-            """
-            INSERT INTO oauth_clients (client_id, client_name, redirect_uris, scopes, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(client_id) DO UPDATE SET
-                client_name = excluded.client_name,
-                redirect_uris = excluded.redirect_uris,
-                scopes = excluded.scopes
-            """,
-            (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO oauth_clients (
+                    client_id, client_name, redirect_uris, scopes, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(client_id) DO UPDATE SET
+                    client_name = excluded.client_name,
+                    redirect_uris = excluded.redirect_uris,
+                    scopes = excluded.scopes
+                """,
+                (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
+            )
+            self._commit_locked()
 
     def get_oauth_client(self, client_id: str) -> dict[str, str | None] | None:
         """Fetch an OAuth client record by client_id."""
@@ -345,14 +376,15 @@ class StateDB:
         expires_at: str,
     ) -> None:
         """Store an HMAC-SHA256 OAuth token digest (never plaintext)."""
-        self._conn.execute(
-            """
-            INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
+            )
+            self._commit_locked()
 
     def get_oauth_token_by_digest(self, token_digest: str) -> dict[str, str | None] | None:
         """Look up an OAuth token record by its HMAC-SHA256 digest."""
@@ -367,12 +399,13 @@ class StateDB:
 
     def revoke_oauth_token_digest(self, token_digest: str) -> bool:
         """Revoke an OAuth token by its digest."""
-        cur = self._conn.execute(
-            "DELETE FROM oauth_tokens WHERE token_digest = ?",
-            (token_digest,),
-        )
-        self._conn.commit()
-        return cur.rowcount > 0
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM oauth_tokens WHERE token_digest = ?",
+                (token_digest,),
+            )
+            self._commit_locked()
+            return cur.rowcount > 0
 
     # --- Pairing Sessions CRUD ---
 
@@ -384,14 +417,17 @@ class StateDB:
         expires_at: str,
     ) -> None:
         """Create a new pairing session storing only the code digest."""
-        self._conn.execute(
-            """
-            INSERT INTO pairing_sessions (session_id, code_digest, expires_at, consumed, created_at)
-            VALUES (?, ?, ?, 0, ?)
-            """,
-            (session_id, code_digest, expires_at, _utc_now_iso()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO pairing_sessions (
+                    session_id, code_digest, expires_at, consumed, created_at
+                )
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                (session_id, code_digest, expires_at, _utc_now_iso()),
+            )
+            self._commit_locked()
 
     def get_pairing_session(self, session_id: str) -> dict[str, object] | None:
         """Fetch a pairing session record by session_id."""
@@ -438,7 +474,7 @@ class StateDB:
                 """,
                 (session_id,),
             )
-            self._conn.commit()
+            self._commit_locked()
             return cur.rowcount > 0
 
     # --- Telemetry ---

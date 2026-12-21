@@ -20,6 +20,8 @@ _SUBCOMMANDS: tuple[tuple[str, str], ...] = (
     ("auth", "Manage OAuth 2.1 clients and tokens."),
 )
 
+_RUNTIME_CONFIG_SUBCOMMANDS: frozenset[str] = frozenset({"runnerd", "stdio", "up", "pair"})
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level CLI argument parser."""
@@ -66,6 +68,19 @@ def build_parser() -> argparse.ArgumentParser:
                 default="low",
                 help="Execution pathway policy (low or yolo).",
             )
+        elif name in _RUNTIME_CONFIG_SUBCOMMANDS:
+            sub.add_argument(
+                "--default-dir",
+                type=str,
+                default=None,
+                help="Default workspace directory when project is omitted.",
+            )
+            sub.add_argument(
+                "--no-yolo",
+                action="store_true",
+                default=False,
+                help="Disable the send_msg_yolo pathway.",
+            )
     return parser
 
 
@@ -87,8 +102,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 
         raw_stdin = sys.stdin.read()
+        if not raw_stdin.strip():
+            print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
+            return 0
         try:
-            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+            payload = json.loads(raw_stdin)
         except json.JSONDecodeError as exc:
             print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
             return 0
