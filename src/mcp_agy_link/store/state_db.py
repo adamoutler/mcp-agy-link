@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS queued_turns (
     message TEXT NOT NULL,
     pathway TEXT NOT NULL CHECK (pathway IN ('low', 'yolo')),
     project TEXT,
+    enable_browser INTEGER NOT NULL DEFAULT 0,
+    slash_command TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -102,6 +104,7 @@ class StateDB:
             self._conn.execute("PRAGMA foreign_keys = ON;")
             self._conn.execute("PRAGMA secure_delete = ON;")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_queued_turns_columns()
             self._commit_locked()
         except Exception:
             self._conn.close()
@@ -191,6 +194,18 @@ class StateDB:
                 os.fchmod(fd, 0o600)
             finally:
                 os.close(fd)
+
+    def _migrate_queued_turns_columns(self) -> None:
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(queued_turns)").fetchall()
+        }
+        if "enable_browser" not in cols:
+            self._conn.execute(
+                "ALTER TABLE queued_turns ADD COLUMN enable_browser INTEGER NOT NULL DEFAULT 0"
+            )
+        if "slash_command" not in cols:
+            self._conn.execute("ALTER TABLE queued_turns ADD COLUMN slash_command TEXT")
 
     def _commit_locked(self) -> None:
         self._secure_wal_sidecars(self.db_path)
@@ -309,16 +324,29 @@ class StateDB:
         pathway: Pathway,
         conversation_uuid: str | None = None,
         project: str | None = None,
+        enable_browser: bool = False,
+        slash_command: str | None = None,
     ) -> None:
         """Enqueue a turn associated with an existing job."""
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO queued_turns (
-                    turn_id, job_id, conversation_uuid, message, pathway, project, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    turn_id, job_id, conversation_uuid, message, pathway,
+                    project, enable_browser, slash_command, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
+                (
+                    turn_id,
+                    job_id,
+                    conversation_uuid,
+                    message,
+                    pathway,
+                    project,
+                    1 if enable_browser else 0,
+                    slash_command,
+                    _utc_now_iso(),
+                ),
             )
             self._commit_locked()
 
@@ -525,6 +553,27 @@ class StateDB:
             )
             self._commit_locked()
             return cur.rowcount > 0
+
+    def fail_orphaned_running_jobs(
+        self,
+        *,
+        reason: str = "Interrupted by runnerd restart.",
+    ) -> int:
+        """Transition stale RUNNING jobs left over from a prior daemon lifetime to FAILED."""
+        now = _utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                   SET status = ?,
+                       error_message = COALESCE(error_message, ?),
+                       updated_at = ?
+                 WHERE status = ?
+                """,
+                (JobStatus.FAILED.value, reason, now, JobStatus.RUNNING.value),
+            )
+            self._commit_locked()
+            return int(cur.rowcount)
 
     # --- Telemetry ---
 

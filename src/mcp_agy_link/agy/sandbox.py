@@ -234,6 +234,7 @@ def build_default_sandbox_spec(
     cache_dir: Path | None = None,
     overlay_dir: Path | None = None,
     extra_read_paths: tuple[Path, ...] = (),
+    extra_write_paths: tuple[Path, ...] = (),
 ) -> SandboxSpec:
     """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
     home = home_dir if home_dir is not None else Path.home()
@@ -309,6 +310,7 @@ def build_default_sandbox_spec(
         Path(tempfile.gettempdir()),
         Path("/dev/null"),
         Path("/dev/urandom"),
+        *extra_write_paths,
     ]
     if overlay_dir is not None:
         write_candidates.append(overlay_dir / "cache")

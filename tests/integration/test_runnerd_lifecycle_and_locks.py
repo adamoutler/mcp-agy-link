@@ -689,6 +689,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
         "    p.parse_args()\n"
         "    fail_on = os.environ.get('FAKE_AGY_FAIL_RPC', '')\n"
         "    allow_path = os.environ.get('FAKE_AGY_ALLOW_PATH', '')\n"
+        "    sys.stdout.write('WARNING: benign cli banner on stdout\\n')\n"
         "    sys.stdout.write('\\n'); sys.stdout.flush()\n"
         "    for line in sys.stdin:\n"
         "        if not line.strip(): continue\n"
@@ -970,3 +971,208 @@ async def test_acp_worker_and_daemon_branch_coverage(
             monkeypatch.delenv("FAKE_AGY_IGNORE_EOF", raising=False)
             monkeypatch.delenv("FAKE_AGY_IGNORE_EOF_SECONDS", raising=False)
             monkeypatch.delenv("FAKE_AGY_IGNORE_SIGTERM", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3 as _sqlite3
+    import tempfile as _tempfile
+
+    from mcp_agy_link.agy.acp_worker import _build_low_spawn_spec
+    from mcp_agy_link.agy.overlay import stage_overlay
+    from mcp_agy_link.agy.quota import QuotaBucket, QuotaGroup, QuotaStatus
+    from mcp_agy_link.models import JobRecord, RunnerTelemetry
+    from mcp_agy_link.store.state_db import StateDB
+
+    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
+    app_data.mkdir(parents=True)
+    cli_db = app_data / "conversation_summaries.db"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
+    monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    # 1. Legacy StateDB schema migration adds enable_browser & slash_command automatically
+    legacy_db_path = tmp_path / "legacy_state" / "state.db"
+    legacy_db_path.parent.mkdir(mode=0o700, parents=True)
+    raw_conn = _sqlite3.connect(legacy_db_path)
+    raw_conn.execute(
+        """
+        CREATE TABLE queued_turns (
+            turn_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            conversation_uuid TEXT,
+            message TEXT NOT NULL,
+            pathway TEXT NOT NULL,
+            project TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+    os.chmod(legacy_db_path, 0o600)
+    with StateDB(legacy_db_path) as migrated_db:
+        migrated_db.create_job(
+            JobRecord(
+                job_id="orphan-run",
+                conversation_uuid=None,
+                title="Crashed Turn",
+                pathway="low",
+                status=JobStatus.RUNNING,
+            )
+        )
+        assert migrated_db.fail_orphaned_running_jobs() == 1
+        rec = migrated_db.get_job("orphan-run")
+        assert rec is not None and rec.status == JobStatus.FAILED
+
+    # 2. Custom cache_dir (not ending in mcp-agy-link/acp-logs) puts log_file.parent in write_paths
+    #    and symlinked log_file.parent fails closed.
+    custom_cache = tmp_path / "flat_custom_logs"
+    custom_cache.mkdir()
+    sym_logs = tmp_path / "sym_logs"
+    sym_logs.symlink_to(custom_cache)
+    ov = stage_overlay("low", ws, app_data_dir=app_data)
+    try:
+        custom_req = AcpTurnRequest(
+            job_id="job-custom-cache",
+            workspace_root=ws,
+            message="check log dir",
+            pathway="low",
+            conversation_uuid=None,
+            existing_title=None,
+            log_file=custom_cache / "job-custom-cache.log",
+            agy_bin=(sys.executable, str(_FAKE_AGY)),
+            home_dir=tmp_path / "home",
+            app_data_dir=app_data,
+            cache_dir=custom_cache,
+        )
+        _, spec, _ = _build_low_spawn_spec(custom_req, ov, ["agy", "acp"])
+        assert custom_cache in spec.write_paths
+
+        sym_req = AcpTurnRequest(
+            job_id="job-sym-log",
+            workspace_root=ws,
+            message="x",
+            pathway="low",
+            conversation_uuid=None,
+            existing_title=None,
+            log_file=sym_logs / "job.log",
+            home_dir=tmp_path / "home",
+            app_data_dir=app_data,
+        )
+        with pytest.raises(PermissionError, match="symlinked ACP log directory"):
+            _build_low_spawn_spec(sym_req, ov, ["agy", "acp"])
+    finally:
+        ov.cleanup()
+
+    # 3. Queued when_quota_ready=True YOLO turns preserve enable_browser=True and slash_command,
+    #    RunnerDaemon.start() reconciles pre-existing orphaned RUNNING rows, and cancel_turn handles
+    #    an orphaned RUNNING row deterministically.
+    with _tempfile.TemporaryDirectory(prefix="agyrc-") as sdir:
+        state_dir = tmp_path / "rc_state" / "mcp-agy-link"
+        cfg = AppConfig(
+            default_dir=ws,
+            state_dir=state_dir,
+            state_db_path=state_dir / "state.db",
+            cache_dir=custom_cache,
+            allow_yolo=True,
+            wait_seconds=8,
+        )
+        with StateDB(cfg.state_db_path) as pre_db:
+            pre_db.create_job(
+                JobRecord(
+                    job_id="job-pre-crash",
+                    conversation_uuid=None,
+                    title="Pre Crash",
+                    pathway="low",
+                    status=JobStatus.RUNNING,
+                )
+            )
+
+        daemon = RunnerDaemon(
+            cfg,
+            socket_path=Path(sdir) / "rc.sock",
+            agy_bin=(sys.executable, str(_FAKE_AGY)),
+            cli_db_path=cli_db,
+            app_data_dir=app_data,
+            home_dir=tmp_path / "home",
+            presence_dir=app_data / "presence",
+            quota_provider=lambda: asyncio.sleep(
+                0,
+                result=QuotaStatus(
+                    groups=(
+                        QuotaGroup(
+                            name="Pro",
+                            buckets=(
+                                QuotaBucket(
+                                    bucket_id="pro",
+                                    name="Pro",
+                                    window="5h",
+                                    remaining_percent=90.0,
+                                    reset_time=None,
+                                ),
+                            ),
+                        ),
+                    ),
+                    telemetry=RunnerTelemetry(),
+                    raw_mode="pro",
+                    cached=False,
+                ),
+            ),
+            quota_poll_seconds=0.05,
+            skip_uid_check=True,
+        )
+        await daemon.start()
+        try:
+            # Pre-crash RUNNING job was reconciled on start()
+            reconciled = daemon.get_job_payload("job-pre-crash")
+            assert reconciled["status"] == JobStatus.FAILED.value
+
+            # Orphaned RUNNING job inserted without in-memory task is cancelled deterministically
+            daemon.state_db.create_job(
+                JobRecord(
+                    job_id="job-orphan-cancel",
+                    conversation_uuid=None,
+                    title="Orphan Cancel",
+                    pathway="low",
+                    status=JobStatus.RUNNING,
+                )
+            )
+            c_orphan = await daemon.cancel_turn(job_id="job-orphan-cancel")
+            assert c_orphan["status"] == JobStatus.CANCELLED.value
+
+            # Queued YOLO turn with enable_browser=True
+            q_browser = await daemon.dispatch_turn(
+                message="inspect gemini devmode",
+                pathway="yolo",
+                when_quota_ready=True,
+                enable_browser=True,
+            )
+            # Queued YOLO turn with slash_command="/plan"
+            q_slash = await daemon.dispatch_turn(
+                message="outline architecture",
+                pathway="yolo",
+                when_quota_ready=True,
+                slash_command="/plan",
+            )
+            for jid in (q_browser["job_id"], q_slash["job_id"]):
+                for _ in range(40):
+                    got = daemon.get_job_payload(jid)
+                    if got["status"] == JobStatus.COMPLETED.value:
+                        break
+                    await asyncio.sleep(0.05)
+
+            got_browser = daemon.get_job_payload(q_browser["job_id"])
+            assert got_browser["status"] == JobStatus.COMPLETED.value
+            assert "/browser inspect gemini devmode" in got_browser["response_text"]
+            assert (custom_cache / f"{q_browser['job_id']}.log").is_file()
+
+            got_slash = daemon.get_job_payload(q_slash["job_id"])
+            assert got_slash["status"] == JobStatus.COMPLETED.value
+            assert "/plan outline architecture" in got_slash["response_text"]
+        finally:
+            await daemon.stop()

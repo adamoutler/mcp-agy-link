@@ -214,6 +214,9 @@ def _build_low_spawn_spec(
     inner_cmd: list[str],
 ) -> tuple[list[str], SandboxSpec, bool]:
     """Return ``(spawn_argv, sandbox_spec, use_landlock_preexec)`` for Pathway 1."""
+    log_parent = request.log_file.parent
+    if log_parent.is_symlink():
+        raise PermissionError(f"Refusing symlinked ACP log directory: {log_parent}")
     extra_reads: list[Path] = []
     for tok in _resolve_agy_cmd(request.agy_bin):
         if tok.startswith("-"):
@@ -228,6 +231,7 @@ def _build_low_spawn_spec(
         cache_dir=request.cache_dir,
         overlay_dir=overlay_ctx.overlay_dir,
         extra_read_paths=tuple(extra_reads),
+        extra_write_paths=(log_parent,),
     )
     if sys.platform == "darwin":
         profile = build_seatbelt_profile(spec)
@@ -388,7 +392,10 @@ async def run_acp_turn(
             text = raw.decode("utf-8", errors="replace").strip()
             if not text:
                 return {}
-            obj = json.loads(text)
+            try:
+                obj = json.loads(text)
+            except json.JSONDecodeError:
+                return {}
             return obj if isinstance(obj, dict) else {}
 
         async def _handle_notification_or_request(msg: dict[str, Any]) -> str | None:

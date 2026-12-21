@@ -260,7 +260,7 @@ class RunnerDaemon:
                     app_data_dir=self.app_data_dir,
                     home_dir=self.home_dir,
                     state_dir=self.config.state_dir,
-                    cache_dir=self.config.cache_dir.parent.parent,
+                    cache_dir=self.config.cache_dir,
                     new_title_prefix=self.config.new_title_prefix,
                     enable_browser=enable_browser,
                     slash_command=slash_command,
@@ -333,6 +333,8 @@ class RunnerDaemon:
         ws = resolve_workspace(str(project) if project else None, self.config)
         pathway = cast(Pathway, str(row["pathway"]))
         conv_uuid = str(row["conversation_uuid"]) if row.get("conversation_uuid") else None
+        enable_browser = str(row.get("enable_browser") or "0") in ("1", "true", "True")
+        slash_cmd = str(row["slash_command"]) if row.get("slash_command") else None
         job = self._state_db.get_job(job_id)
         title = job.title if job is not None else provisional_slug(str(row["message"]))
         self._cancel_events[job_id] = asyncio.Event()
@@ -346,8 +348,8 @@ class RunnerDaemon:
                 conversation_uuid=conv_uuid,
                 existing_title=title if conv_uuid else None,
                 project=str(project) if project else None,
-                enable_browser=False,
-                slash_command=None,
+                enable_browser=enable_browser,
+                slash_command=slash_cmd,
             )
         )
         self._active_tasks[job_id] = task
@@ -417,6 +419,8 @@ class RunnerDaemon:
                 pathway=pathway,
                 conversation_uuid=conv_uuid,
                 project=project,
+                enable_browser=enable_browser,
+                slash_command=slash_command,
             )
             return {
                 "ok": True,
@@ -542,9 +546,17 @@ class RunnerDaemon:
             }
 
         cancel_ev = self._cancel_events.get(target_job_id)
+        done_ev = self._done_events.get(target_job_id)
+        if cancel_ev is None and done_ev is None:
+            # Orphaned RUNNING job from an earlier daemon instance: reconcile deterministically.
+            self._state_db.update_job_status(
+                target_job_id,
+                JobStatus.CANCELLED,
+                error_message="Orphaned running turn cancelled.",
+            )
+            return self.get_job_payload(target_job_id)
         if cancel_ev is not None:
             cancel_ev.set()
-        done_ev = self._done_events.get(target_job_id)
         if done_ev is not None:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(done_ev.wait()), timeout=6.0)
@@ -641,11 +653,12 @@ class RunnerDaemon:
                 await writer.wait_closed()
 
     async def start(self) -> None:
-        """Validate UID/inode, bind 0600 Unix socket, and start scheduler."""
+        """Validate UID/inode, reconcile stale RUNNING rows, bind 0600 Unix socket, start scheduler."""
         if not self.skip_uid_check and self.cli_db_path.exists():
             verify_uid_and_db_inode(self.cli_db_path)
         _ensure_socket_parent(self.socket_path)
         _remove_stale_socket(self.socket_path)
+        self._state_db.fail_orphaned_running_jobs()
 
         old_umask = os.umask(0o077)
         try:
