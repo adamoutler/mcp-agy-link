@@ -114,11 +114,46 @@ def test_cli_version_and_subcommand_stubs(
     assert f"mcp-agy-link {__version__}" in captured.out
 
     assert cli.main([]) == 2
-    for sub in ("stdio", "up", "pair", "auth"):
+    for sub in ("up", "pair", "auth"):
         rc = cli.main([sub])
         assert rc == 1
         err = capsys.readouterr().err
         assert f"{sub}: not yet implemented" in err
+
+    # Verify `cli.main(["stdio", ...])` wires run_stdio_server cleanly
+    stdio_calls: list[Path | None] = []
+
+    async def _fake_run_stdio(
+        cfg: AppConfig, *, socket_path: Path | None = None, agy_bin: tuple[str, ...] = ("agy",)
+    ) -> None:
+        del cfg, agy_bin
+        stdio_calls.append(socket_path)
+
+    monkeypatch.setattr("mcp_agy_link.mcp_server.server.run_stdio_server", _fake_run_stdio)
+    assert (
+        cli.main(
+            [
+                "stdio",
+                "--default-dir",
+                str(tmp_path),
+                "--socket-path",
+                str(tmp_path / "stdio.sock"),
+                "--agy-bin",
+                "/bin/true",
+            ]
+        )
+        == 0
+    )
+    assert stdio_calls == [tmp_path / "stdio.sock"]
+
+    async def _fake_stdio_kb(
+        cfg: AppConfig, *, socket_path: Path | None = None, agy_bin: tuple[str, ...] = ("agy",)
+    ) -> None:
+        del cfg, socket_path, agy_bin
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("mcp_agy_link.mcp_server.server.run_stdio_server", _fake_stdio_kb)
+    assert cli.main(["stdio", "--default-dir", str(tmp_path)]) == 0
 
     # Verify `cli.main(["runnerd", ...])` wires RunnerDaemon.serve_forever cleanly
     from mcp_agy_link.runner.daemon import RunnerDaemon

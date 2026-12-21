@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Disable the send_msg_yolo pathway.",
             )
-            if name == "runnerd":
+            if name in ("runnerd", "stdio"):
                 sub.add_argument(
                     "--agy-bin",
                     default=None,
@@ -155,6 +155,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         daemon = RunnerDaemon(cfg, socket_path=sock, agy_bin=agy_bin)
         try:
             asyncio.run(daemon.serve_forever())
+        except KeyboardInterrupt:
+            return 0
+        return 0
+    if args.command == "stdio":
+        import asyncio
+
+        from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.mcp_server.server import run_stdio_server
+
+        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
+        sock = Path(args.socket_path) if args.socket_path else None
+        try:
+            asyncio.run(run_stdio_server(cfg, socket_path=sock, agy_bin=agy_bin))
         except KeyboardInterrupt:
             return 0
         return 0
