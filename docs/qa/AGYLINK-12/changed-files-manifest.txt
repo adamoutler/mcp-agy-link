@@ -22,3 +22,4 @@ c7a31c4c884b21f38550c0a23caa9bc8edf53c99fda7f70a8d8ce5f44d80e0cd  docs/qa/AGYLIN
 026fb93aad8774606d1da5818828e12b39825603406b90f7b63000f01be3d437  docs/qa/AGYLINK-12/screenshots/03-gemini-connected-apps-active.png
 e43b16a60ed6ac5108d81b9315347c8db7ad6c604776811f265edd198fda919a  docs/qa/AGYLINK-12/screenshots/04-gemini-live-start-chat-proof.png
 b989e7c0bf63094bab71b7f0fd4f796244909c274a8e90439eeda2a3071f8fda  docs/qa/AGYLINK-12/screenshots/05-agy-history-visibility-proof.png
+3fa186b57bd437607b27b3d168480c7ef1fc7da36c657dbc3c14bf9876505172  docs/qa/AGYLINK-12/reality-checker-report.md
