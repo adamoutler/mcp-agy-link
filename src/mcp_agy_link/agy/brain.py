@@ -9,7 +9,14 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from mcp_agy_link.agy.catalog import open_readonly_summary_db
+from mcp_agy_link.agy.catalog import (
+    CatalogError,
+    _normalize_name,
+    _parse_workspace_uris,
+    _uri_to_path,
+    open_readonly_summary_db,
+    resolve_workspace,
+)
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.models import ConversationRef
 from mcp_agy_link.security.redactor import redact
@@ -18,6 +25,70 @@ from mcp_agy_link.security.spotlight import wrap_untrusted
 _MAX_READ_BYTES = 256 * 1024  # 256 KiB per file
 _MAX_EXCERPT_CHARS = 600
 _TOKEN_RE = re.compile(r"\S+")
+_SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_FTS_SELECT_WITH_ARCHIVED_SQL = """
+    SELECT conversation_id, title, workspace, project, user_body, agent_body,
+           bm25(conversations_fts) AS rank
+      FROM conversations_fts
+     WHERE conversations_fts MATCH ?
+       AND COALESCE(archived, 0) = 0
+     ORDER BY rank ASC
+     LIMIT ?
+"""
+
+_FTS_SELECT_NO_ARCHIVED_SQL = """
+    SELECT conversation_id, title, workspace, project, user_body, agent_body,
+           bm25(conversations_fts) AS rank
+      FROM conversations_fts
+     WHERE conversations_fts MATCH ?
+     ORDER BY rank ASC
+     LIMIT ?
+"""
+
+_LIKE_FALLBACK_WITH_KILLED_SQL = """
+    SELECT conversation_id, title, preview, workspace_uris, project_id
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+       AND COALESCE(killed, 0) = 0
+       AND (
+            title LIKE ? ESCAPE '\\'
+         OR preview LIKE ? ESCAPE '\\'
+         OR workspace_uris LIKE ? ESCAPE '\\'
+       )
+     ORDER BY last_modified_time DESC
+     LIMIT ?
+"""
+
+_LIKE_FALLBACK_NO_KILLED_SQL = """
+    SELECT conversation_id, title, preview, workspace_uris, project_id
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+       AND (
+            title LIKE ? ESCAPE '\\'
+         OR preview LIKE ? ESCAPE '\\'
+         OR workspace_uris LIKE ? ESCAPE '\\'
+       )
+     ORDER BY last_modified_time DESC
+     LIMIT ?
+"""
+
+_ALL_TOP_SUMMARIES_WITH_KILLED_SQL = """
+    SELECT conversation_id, title, workspace_uris, project_id
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+       AND COALESCE(killed, 0) = 0
+"""
+
+_ALL_TOP_SUMMARIES_NO_KILLED_SQL = """
+    SELECT conversation_id, title, workspace_uris, project_id
+      FROM conversation_summaries
+     WHERE COALESCE(parent_conversation_id, '') = ''
+       AND COALESCE(nesting_depth, 0) = 0
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,19 +100,47 @@ class BrainSearchHit:
     source: str
     score: float
 
+    def format_canonical(self) -> str:
+        """Return the canonical ``"<Title>" (UUID: <uuid>)`` conversation reference."""
+        return self.ref.format_canonical()
+
 
 def sanitize_fts5_query(raw_query: str) -> str:
-    """Sanitize an arbitrary user query into a safe FTS5 ``MATCH`` expression.
-
-    Every whitespace-delimited token is double-quoted with internal double
-    quotes doubled so FTS5 operators (``NEAR``, ``OR``, ``*``, ``--``) and
-    unbalanced quotes never raise ``sqlite3.OperationalError``.
-    """
+    """Sanitize an arbitrary user query into a safe FTS5 ``MATCH`` expression."""
     tokens = _TOKEN_RE.findall(raw_query.strip())
     if not tokens:
         return ""
     quoted = ['"' + tok.replace('"', '""') + '"' for tok in tokens]
     return " ".join(quoted)
+
+
+def _escape_like_pattern(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _safe_conv_dir(brain_dir: Path, conversation_id: str) -> Path | None:
+    """Validate ``conversation_id`` against CWE-22 traversal and symlink escapes."""
+    if not _SAFE_CONV_ID_RE.fullmatch(conversation_id):
+        return None
+    if not brain_dir.is_dir() or brain_dir.is_symlink():
+        return None
+    candidate = brain_dir / conversation_id
+    if candidate.is_symlink() or not candidate.is_dir():
+        return None
+    real_brain = brain_dir.resolve()
+    real_candidate = candidate.resolve()
+    if real_candidate == real_brain or not _is_within(real_candidate, real_brain):
+        return None
+    return candidate
 
 
 def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_READ_BYTES) -> str | None:
@@ -72,6 +171,13 @@ def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_READ_BYTES) -> 
         os.close(fd)
 
 
+def _has_term_match(text: str, terms: list[str]) -> bool:
+    if not text:
+        return False
+    lower = text.lower()
+    return any(term.lower() in lower for term in terms)
+
+
 def _extract_snippet(text: str, terms: list[str], max_chars: int = _MAX_EXCERPT_CHARS) -> str:
     """Extract a bounded snippet centered around the first matching term."""
     cleaned = " ".join(text.split())
@@ -91,45 +197,78 @@ def _extract_snippet(text: str, terms: list[str], max_chars: int = _MAX_EXCERPT_
     return cleaned[start:end]
 
 
+def _read_transcript_safe(conv_dir: Path) -> str | None:
+    """Read ``.system_generated/logs/transcript.jsonl`` rejecting intermediate symlinks."""
+    sys_dir = conv_dir / ".system_generated"
+    if sys_dir.is_symlink() or not sys_dir.is_dir():
+        return None
+    logs_dir = sys_dir / "logs"
+    if logs_dir.is_symlink() or not logs_dir.is_dir():
+        return None
+    transcript = logs_dir / "transcript.jsonl"
+    if not transcript.exists():
+        return None
+    return _read_regular_file_bounded(transcript)
+
+
 def _hydrate_excerpt(
     brain_dir: Path,
     conversation_id: str,
     terms: list[str],
     fallback_text: str,
 ) -> str:
-    """Hydrate an excerpt from ``brain/<uuid>/*.md`` or ``transcript.jsonl``."""
-    conv_dir = brain_dir / conversation_id
-    if conv_dir.is_dir() and not conv_dir.is_symlink():
+    """Hydrate an excerpt prioritizing files that actually match search terms."""
+    conv_dir = _safe_conv_dir(brain_dir, conversation_id)
+    first_nonempty_md: str = ""
+    transcript_content: str | None = None
+
+    if conv_dir is not None:
         for md_file in sorted(conv_dir.glob("*.md")):
             content = _read_regular_file_bounded(md_file)
-            if content:
-                snippet = _extract_snippet(content, terms)
-                if snippet:
-                    return snippet
-        transcript = conv_dir / ".system_generated" / "logs" / "transcript.jsonl"
-        if transcript.exists():
-            content = _read_regular_file_bounded(transcript)
-            if content:
-                snippet = _extract_snippet(content, terms)
-                if snippet:
-                    return snippet
+            if not content:
+                continue
+            if not first_nonempty_md:
+                first_nonempty_md = content
+            if _has_term_match(content, terms):
+                return _extract_snippet(content, terms)
+
+        transcript_content = _read_transcript_safe(conv_dir)
+        if transcript_content and _has_term_match(transcript_content, terms):
+            return _extract_snippet(transcript_content, terms)
+
+    if fallback_text and _has_term_match(fallback_text, terms):
+        return _extract_snippet(fallback_text, terms)
+    if first_nonempty_md:
+        return _extract_snippet(first_nonempty_md, terms)
+    if transcript_content:
+        return _extract_snippet(transcript_content, terms)
     return _extract_snippet(fallback_text, terms)
 
 
 def _project_matches(
     project_filter: str | None,
+    resolved_project_path: Path | None,
     row_project: str | None,
-    row_workspace: str | None,
+    row_workspace_raw: str | None,
 ) -> bool:
-    """Verify workspace/project scoping when ``project`` is specified."""
-    if project_filter is None:
+    """Verify workspace/project scoping using canonical path boundaries and normalized names."""
+    if project_filter is None or not project_filter.strip():
         return True
-    target = project_filter.strip().lower()
-    if not target:
+    norm_filter = _normalize_name(project_filter)
+
+    if row_project and _normalize_name(row_project) == norm_filter:
         return True
-    if row_project and target == row_project.strip().lower():
-        return True
-    return bool(row_workspace and target in row_workspace.strip().lower())
+
+    uris = _parse_workspace_uris(row_workspace_raw)
+    for uri in uris:
+        uri_path = _uri_to_path(uri)
+        if uri_path is None:
+            continue
+        if resolved_project_path is not None and uri_path == resolved_project_path:
+            return True
+        if _normalize_name(uri_path.name) == norm_filter:
+            return True
+    return False
 
 
 def _search_single_db(
@@ -139,70 +278,99 @@ def _search_single_db(
     fts_query: str,
     terms: list[str],
     project: str | None,
+    resolved_project_path: Path | None,
     limit: int,
 ) -> list[BrainSearchHit]:
-    """Search one ``conversation_summaries.db`` with FTS5 and LIKE+scan fallback."""
+    """Search one ``conversation_summaries.db`` with FTS5 and real-schema LIKE+scan fallback."""
     if not db_path.exists() or not db_path.is_file():
         return []
 
-    hits: list[BrainSearchHit] = []
     conn: sqlite3.Connection | None = None
     try:
         conn = open_readonly_summary_db(db_path)
         try:
-            rows = conn.execute(
-                """
-                SELECT conversation_id, title, workspace, project, user_body, agent_body,
-                       bm25(conversations_fts) AS rank
-                FROM conversations_fts
-                WHERE conversations_fts MATCH ?
-                ORDER BY rank ASC
-                LIMIT ?
-                """,
-                (fts_query, max(limit * 3, limit)),
-            ).fetchall()
+            fts_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(conversations_fts);").fetchall()
+            }
+            if not fts_cols:
+                raise sqlite3.OperationalError("conversations_fts missing")
+            fts_sql = (
+                _FTS_SELECT_WITH_ARCHIVED_SQL
+                if "archived" in fts_cols
+                else _FTS_SELECT_NO_ARCHIVED_SQL
+            )
+            rows = conn.execute(fts_sql, (fts_query, max(limit * 10, 50))).fetchall()
+
+            best_by_id: dict[str, BrainSearchHit] = {}
             for row in rows:
-                if not _project_matches(project, row["project"], row["workspace"]):
+                if not _project_matches(
+                    project,
+                    resolved_project_path,
+                    row["project"],
+                    row["workspace"],
+                ):
                     continue
                 conv_id = str(row["conversation_id"])
+                if not _SAFE_CONV_ID_RE.fullmatch(conv_id):
+                    continue
+                rank = float(row["rank"]) if row["rank"] is not None else 0.0
+                score = -rank
+                prev = best_by_id.get(conv_id)
+                if prev is not None and prev.score >= score:
+                    continue
                 title = str(row["title"] or conv_id)
                 fallback = f"{row['user_body'] or ''} {row['agent_body'] or ''}".strip()
                 raw_excerpt = _hydrate_excerpt(brain_dir, conv_id, terms, fallback)
                 safe_excerpt = wrap_untrusted(redact(raw_excerpt), source_label="brain")
-                rank = float(row["rank"]) if row["rank"] is not None else 0.0
-                hits.append(
-                    BrainSearchHit(
-                        ref=ConversationRef(uuid=conv_id, title=title),
-                        excerpt=safe_excerpt,
-                        source=source_label,
-                        score=-rank,
-                    )
+                best_by_id[conv_id] = BrainSearchHit(
+                    ref=ConversationRef(uuid=conv_id, title=title),
+                    excerpt=safe_excerpt,
+                    source=source_label,
+                    score=score,
                 )
-            return hits[:limit]
+            ranked = sorted(best_by_id.values(), key=lambda h: h.score, reverse=True)
+            return ranked[:limit]
         except sqlite3.DatabaseError:
-            # Degrade to parameterized LIKE on conversation_summaries + bounded brain scan
-            like_pattern = f"%{terms[0]}%" if terms else "%"
+            like_pattern = _escape_like_pattern(terms[0]) if terms else "%"
+            sum_cols: set[str] = set()
             try:
-                rows = conn.execute(
-                    """
-                    SELECT conversation_id, title, workspace
-                    FROM conversation_summaries
-                    WHERE title LIKE ? OR workspace LIKE ?
-                    LIMIT ?
-                    """,
-                    (like_pattern, like_pattern, max(limit * 3, limit)),
-                ).fetchall()
+                sum_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(conversation_summaries);").fetchall()
+                }
+                if sum_cols:
+                    like_sql = (
+                        _LIKE_FALLBACK_WITH_KILLED_SQL
+                        if "killed" in sum_cols
+                        else _LIKE_FALLBACK_NO_KILLED_SQL
+                    )
+                    rows = conn.execute(
+                        like_sql,
+                        (like_pattern, like_pattern, like_pattern, max(limit * 5, 25)),
+                    ).fetchall()
+                else:
+                    rows = []
             except sqlite3.DatabaseError:
                 rows = []
 
+            hits: list[BrainSearchHit] = []
             seen_ids: set[str] = set()
             for row in rows:
-                if not _project_matches(project, None, row["workspace"]):
-                    continue
                 conv_id = str(row["conversation_id"])
+                if not _SAFE_CONV_ID_RE.fullmatch(conv_id):
+                    continue
+                if not _project_matches(
+                    project,
+                    resolved_project_path,
+                    row["project_id"],
+                    row["workspace_uris"],
+                ):
+                    continue
                 seen_ids.add(conv_id)
                 title = str(row["title"] or conv_id)
-                raw_excerpt = _hydrate_excerpt(brain_dir, conv_id, terms, title)
+                fallback = f"{title} {row['preview'] or ''}".strip()
+                raw_excerpt = _hydrate_excerpt(brain_dir, conv_id, terms, fallback)
                 safe_excerpt = wrap_untrusted(redact(raw_excerpt), source_label="brain")
                 hits.append(
                     BrainSearchHit(
@@ -214,31 +382,61 @@ def _search_single_db(
                 )
 
             if len(hits) < limit and brain_dir.is_dir() and not brain_dir.is_symlink():
-                for conv_dir in sorted(brain_dir.iterdir()):
+                summary_meta: dict[str, tuple[str, str, str]] = {}
+                if sum_cols:
+                    all_sql = (
+                        _ALL_TOP_SUMMARIES_WITH_KILLED_SQL
+                        if "killed" in sum_cols
+                        else _ALL_TOP_SUMMARIES_NO_KILLED_SQL
+                    )
+                    try:
+                        for srow in conn.execute(all_sql).fetchall():
+                            summary_meta[str(srow["conversation_id"])] = (
+                                str(srow["title"] or srow["conversation_id"]),
+                                str(srow["project_id"] or ""),
+                                str(srow["workspace_uris"] or ""),
+                            )
+                    except sqlite3.DatabaseError:
+                        summary_meta = {}
+
+                has_project_filter = bool(project and project.strip())
+                for child in sorted(brain_dir.iterdir()):
                     if len(hits) >= limit:
                         break
-                    if not conv_dir.is_dir() or conv_dir.is_symlink():
+                    conv_dir = _safe_conv_dir(brain_dir, child.name)
+                    if conv_dir is None:
                         continue
                     conv_id = conv_dir.name
                     if conv_id in seen_ids:
                         continue
-                    if project is not None:
-                        continue
+                    meta = summary_meta.get(conv_id)
+                    if has_project_filter:
+                        if meta is None:
+                            continue
+                        if not _project_matches(project, resolved_project_path, meta[1], meta[2]):
+                            continue
+                    conv_title = meta[0] if meta is not None else conv_id
+                    matched_snippet: str | None = None
                     for md_file in sorted(conv_dir.glob("*.md")):
                         content = _read_regular_file_bounded(md_file)
-                        if content and any(t.lower() in content.lower() for t in terms):
-                            snippet = _extract_snippet(content, terms)
-                            safe_excerpt = wrap_untrusted(redact(snippet), source_label="brain")
-                            hits.append(
-                                BrainSearchHit(
-                                    ref=ConversationRef(uuid=conv_id, title=conv_id),
-                                    excerpt=safe_excerpt,
-                                    source=f"{source_label}_scan",
-                                    score=0.25,
-                                )
-                            )
-                            seen_ids.add(conv_id)
+                        if content and _has_term_match(content, terms):
+                            matched_snippet = _extract_snippet(content, terms)
                             break
+                    if matched_snippet is None:
+                        t_content = _read_transcript_safe(conv_dir)
+                        if t_content and _has_term_match(t_content, terms):
+                            matched_snippet = _extract_snippet(t_content, terms)
+                    if matched_snippet is not None:
+                        safe_excerpt = wrap_untrusted(redact(matched_snippet), source_label="brain")
+                        hits.append(
+                            BrainSearchHit(
+                                ref=ConversationRef(uuid=conv_id, title=conv_title),
+                                excerpt=safe_excerpt,
+                                source=f"{source_label}_scan",
+                                score=0.25,
+                            )
+                        )
+                        seen_ids.add(conv_id)
             return hits[:limit]
     finally:
         if conn is not None:
@@ -247,7 +445,7 @@ def _search_single_db(
 
 def search_brain(
     query: str,
-    config: AppConfig,
+    config: AppConfig | None = None,
     *,
     project: str | None = None,
     limit: int = 5,
@@ -255,15 +453,28 @@ def search_brain(
     desktop_db_path: Path | None = None,
     cli_brain_dir: Path | None = None,
     desktop_brain_dir: Path | None = None,
+    projects_dir: Path | None = None,
 ) -> list[BrainSearchHit]:
     """Search CLI and Desktop ``conversation_summaries.db`` and ``brain/`` artifacts."""
-    del config  # Reserved for workspace-root resolution extensions
     if limit <= 0:
         return []
     fts_query = sanitize_fts5_query(query)
     if not fts_query:
         return []
     terms = _TOKEN_RE.findall(query.strip())
+
+    norm_project = project.strip() if project and project.strip() else None
+    resolved_project_path: Path | None = None
+    if norm_project is not None:
+        active_cfg = config if config is not None else AppConfig.from_env()
+        try:
+            resolved_project_path = resolve_workspace(
+                norm_project,
+                active_cfg,
+                projects_dir=projects_dir,
+            )
+        except CatalogError:
+            resolved_project_path = None
 
     resolved_cli_db = (
         cli_db_path
@@ -291,7 +502,16 @@ def search_brain(
         (resolved_cli_db, resolved_cli_brain, "cli"),
         (resolved_desktop_db, resolved_desktop_brain, "desktop"),
     ):
-        for hit in _search_single_db(db_path, b_dir, label, fts_query, terms, project, limit):
+        for hit in _search_single_db(
+            db_path,
+            b_dir,
+            label,
+            fts_query,
+            terms,
+            norm_project,
+            resolved_project_path,
+            limit,
+        ):
             existing = combined.get(hit.ref.uuid)
             if existing is None or hit.score > existing.score:
                 combined[hit.ref.uuid] = hit

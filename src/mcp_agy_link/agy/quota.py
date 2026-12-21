@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from mcp_agy_link.agy.proc_safety import safe_terminate_async
 from mcp_agy_link.models import RunnerTelemetry
+from mcp_agy_link.security.redactor import redact
 from mcp_agy_link.store.state_db import StateDB
 
 
@@ -142,11 +143,18 @@ async def get_quota_status(
         raise
 
     if proc.returncode != 0:
-        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+        err_msg = redact(stderr_bytes.decode("utf-8", errors="replace").strip())
         raise RuntimeError(f"agy usage --json failed (exit {proc.returncode}): {err_msg}")
 
     raw_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    payload = json.loads(raw_text) if raw_text else {}
+    if raw_text:
+        try:
+            payload = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            safe_preview = redact(raw_text[:200])
+            raise RuntimeError(f"agy usage --json returned invalid JSON: {safe_preview}") from exc
+    else:
+        payload = {}
     if not isinstance(payload, dict):
         payload = {}
 
