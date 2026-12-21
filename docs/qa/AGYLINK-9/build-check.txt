@@ -1,0 +1,10 @@
+$ uv run python scripts/check_no_sigkill.py
+No-SIGKILL static AST gate passed (0 violations).
+$ uv run python scripts/check_licenses.py --include-dev
+All checked dependency licenses are in the permissive allowlist.
+$ uv run ruff check src tests scripts
+All checks passed!
+$ uv run ruff format --check src tests scripts
+65 files already formatted
+$ uv run mypy --strict src tests scripts
+Success: no issues found in 58 source files

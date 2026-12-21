@@ -1,0 +1,3923 @@
+diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
+index 930db34..37fb9a3 100644
+--- a/src/mcp_agy_link/cli.py
++++ b/src/mcp_agy_link/cli.py
+@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
+                 default=False,
+                 help="Disable the send_msg_yolo pathway.",
+             )
+-            if name in ("runnerd", "stdio"):
++            if name in ("runnerd", "stdio", "up"):
+                 sub.add_argument(
+                     "--agy-bin",
+                     default=None,
+@@ -93,6 +93,54 @@ def build_parser() -> argparse.ArgumentParser:
+                     default=None,
+                     help="Override path for the 0600 Unix domain socket.",
+                 )
++            if name == "up":
++                sub.add_argument(
++                    "--public-url",
++                    type=str,
++                    default=None,
++                    help="Canonical external HTTPS URL (e.g. https://agy.example.com).",
++                )
++                sub.add_argument(
++                    "--bind",
++                    type=str,
++                    default="127.0.0.1",
++                    help="Bind address (default 127.0.0.1).",
++                )
++                sub.add_argument(
++                    "--port",
++                    type=int,
++                    default=8787,
++                    help="Bind port (default 8787).",
++                )
++                sub.add_argument(
++                    "--trusted-proxy",
++                    action="append",
++                    default=None,
++                    help="Trusted reverse proxy IP/CIDR (comma-separated or repeatable).",
++                )
++        elif name == "auth":
++            auth_sub = sub.add_subparsers(dest="auth_action", metavar="ACTION")
++            list_p = auth_sub.add_parser("list", help="List registered OAuth 2.1 clients.")
++            list_p.add_argument(
++                "--json",
++                action="store_true",
++                dest="json_output",
++                help="Output client list as JSON.",
++            )
++            rev_p = auth_sub.add_parser("revoke", help="Revoke OAuth 2.1 client and tokens.")
++            rev_p.add_argument(
++                "--all",
++                action="store_true",
++                dest="revoke_all",
++                help="Revoke all registered OAuth 2.1 clients and tokens.",
++            )
++            rev_p.add_argument(
++                "client_id",
++                nargs="?",
++                default=None,
++                type=str,
++                help="Client ID to revoke (or pass --all).",
++            )
+     return parser
+ 
+ 
+@@ -172,5 +220,73 @@ def main(argv: Sequence[str] | None = None) -> int:
+         except KeyboardInterrupt:
+             return 0
+         return 0
++    if args.command == "up":
++        import uvicorn
++
++        from mcp_agy_link.config import AppConfig
++        from mcp_agy_link.mcp_server.http_app import create_http_app
++
++        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
++        proxies: list[str] = list(cfg.trusted_proxies)
++        if args.trusted_proxy:
++            for item in args.trusted_proxy:
++                proxies.extend(p.strip() for p in str(item).split(",") if p.strip())
++        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
++        sock = Path(args.socket_path) if args.socket_path else None
++        app = create_http_app(
++            cfg,
++            public_url=args.public_url,
++            bind_host=args.bind,
++            bind_port=int(args.port),
++            trusted_proxies=tuple(proxies),
++            agy_bin=agy_bin,
++            socket_path=sock,
++        )
++        uvicorn.run(
++            app,
++            host=args.bind,
++            port=int(args.port),
++            server_header=False,
++            date_header=False,
++        )
++        return 0
++    if args.command == "auth":
++        from mcp_agy_link.config import AppConfig
++        from mcp_agy_link.store.state_db import StateDB
++
++        if args.auth_action is None:
++            print("Usage: mcp-agy-link auth {list|revoke}", file=sys.stderr)
++            return 2
++        cfg = AppConfig.from_env()
++        with StateDB(cfg.state_db_path) as sdb:
++            if args.auth_action == "list":
++                clients = sdb.list_oauth_clients()
++                if args.json_output:
++                    print(json.dumps(clients, indent=2))
++                elif not clients:
++                    print("No registered OAuth 2.1 clients.")
++                else:
++                    for c in clients:
++                        print(
++                            f"{c['client_id']}  name={c['client_name']!r}  "
++                            f"scopes={c['scopes']!r}  "
++                            f"access={c['active_access_tokens']}  "
++                            f"refresh={c['active_refresh_tokens']}"
++                        )
++                return 0
++            if args.auth_action == "revoke":
++                target = "--all" if args.revoke_all else args.client_id
++                if not target:
++                    print(
++                        "Usage: mcp-agy-link auth revoke {<client_id>|--all}",
++                        file=sys.stderr,
++                    )
++                    return 2
++                removed = sdb.revoke_oauth_client(str(target))
++                if removed == 0 and str(target) not in ("--all", "all"):
++                    print(f"Client not found: {target}", file=sys.stderr)
++                    return 1
++                print(f"Revoked {removed} client registration(s).")
++                return 0
+     print(f"{args.command}: not yet implemented", file=sys.stderr)
+     return 1
+diff --git a/src/mcp_agy_link/mcp_server/GEMINI.md b/src/mcp_agy_link/mcp_server/GEMINI.md
+index 049a9e4..9ba9999 100644
+--- a/src/mcp_agy_link/mcp_server/GEMINI.md
++++ b/src/mcp_agy_link/mcp_server/GEMINI.md
+@@ -6,6 +6,7 @@
+ - `formatting.py`: `format_tts_reply(lead_summary, ref, untrusted_body=None)` producing `<= 2` sentences (`<= 280` chars) plain TTS lead, canonical `"<Title>" (UUID: <uuid>)` reference, and 3-stage redacted + 128-bit CSPRNG nonce-fenced body.
+ - `yolo_gate.py`: `enforce_yolo_launch_gate`, `is_yolo_visible`, `resolve_client_auth_context`, `bind_client_auth_context`, and `validate_slash_command` enforcing `--no-yolo` (`config.allow_yolo`), `"agy:read"` + `"agy:yolo"` scopes, and uncached per-call `session.elicit_form(...)` confirmation whenever the connected MCP client declares form elicitation support.
+ - `server.py`: `create_mcp_server` exposing `send_msg`, `send_msg_yolo`, `get_conversation`, `cancel_turn`, `list_conversations`, `search_brain`, and `get_quota_status` with strict JSON Schemas (`additionalProperties: False`), exact `ToolAnnotations`, pre-elicitation target/project mismatch validation, `O_NOFOLLOW` bounded tail hydration, and `ensure_runner_client` / `run_stdio_server`.
++- `http_app.py`: `create_http_app` Starlette Streamable HTTP ASGI server mounting `/`, `/mcp`, and `/sse` (`GET`, `HEAD`, `POST`, `DELETE`, `OPTIONS`), negotiating `2025-11-25` and `2026-07-28`, returning `401` with both `WWW-Authenticate` and `Link` headers, and enforcing trusted-proxy `X-Forwarded-*`, exact `Host == <public-fqdn>`, and `Origin` / CORS rules.
+ 
+ ## What It Depends On
+ - `mcp` (`mcp.server.lowlevel.Server`, `mcp.server.stdio.stdio_server`, `mcp.types`)
+diff --git a/src/mcp_agy_link/mcp_server/http_app.py b/src/mcp_agy_link/mcp_server/http_app.py
+new file mode 100644
+index 0000000..fbca541
+--- /dev/null
++++ b/src/mcp_agy_link/mcp_server/http_app.py
+@@ -0,0 +1,477 @@
++"""Hardened Starlette Streamable HTTP /mcp ASGI app with OAuth 2.1 and 6-part Gemini preflight."""
++
++from __future__ import annotations
++
++import contextlib
++import ipaddress
++import urllib.parse
++from collections.abc import AsyncIterator, Callable, Sequence
++from pathlib import Path
++from typing import Any
++
++import httpx
++from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
++from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
++from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
++from mcp.shared.version import SUPPORTED_PROTOCOL_VERSIONS
++from starlette.applications import Starlette
++from starlette.authentication import AuthCredentials
++from starlette.requests import Request
++from starlette.responses import JSONResponse, Response
++from starlette.routing import Route
++from starlette.types import ASGIApp, Receive, Scope, Send
++
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client
++from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE
++from mcp_agy_link.oauth.endpoints import (
++    AgyOAuthProvider,
++    SlidingWindowRateLimiter,
++    build_oauth_routes,
++    normalize_public_issuer,
++)
++from mcp_agy_link.runner.client import RunnerClient
++from mcp_agy_link.store.state_db import StateDB
++
++if "2026-07-28" not in SUPPORTED_PROTOCOL_VERSIONS:
++    SUPPORTED_PROTOCOL_VERSIONS.append("2026-07-28")
++
++_ALLOWED_EXTERNAL_WEB_ORIGINS: frozenset[str] = frozenset(
++    {
++        "https://gemini.google.com",
++        "https://claude.ai",
++    }
++)
++_CORS_ALLOW_METHODS = "GET, HEAD, POST, DELETE, OPTIONS"
++_CORS_ALLOW_HEADERS = (
++    "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID"
++)
++_CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate, Link"
++
++
++def _parse_trusted_networks(
++    entries: Sequence[str],
++) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
++    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
++    for raw in entries:
++        tok = raw.strip()
++        if not tok:
++            continue
++        if "/" in tok:
++            nets.append(ipaddress.ip_network(tok, strict=False))
++        else:
++            addr = ipaddress.ip_address(tok)
++            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
++                addr = addr.ipv4_mapped
++            prefix = 32 if isinstance(addr, ipaddress.IPv4Address) else 128
++            nets.append(ipaddress.ip_network(f"{addr}/{prefix}", strict=False))
++    return tuple(nets)
++
++
++def _ip_is_trusted(
++    peer_ip: str,
++    trusted_nets: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
++) -> bool:
++    try:
++        addr = ipaddress.ip_address(peer_ip)
++    except ValueError:
++        return False
++    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
++        addr = addr.ipv4_mapped
++    return any(addr in net for net in trusted_nets)
++
++
++def _host_matches_issuer(host_header: str, issuer: str) -> bool:
++    if not host_header:
++        return False
++    clean_host = host_header.strip().lower()
++    parsed_iss = urllib.parse.urlsplit(issuer)
++    expected_netloc = parsed_iss.netloc.lower()
++    if clean_host == expected_netloc:
++        return True
++    default_port = 443 if parsed_iss.scheme == "https" else 80
++    if parsed_iss.port is None and clean_host == f"{expected_netloc}:{default_port}":
++        return True
++    return bool(
++        parsed_iss.port == default_port and clean_host == (parsed_iss.hostname or "").lower()
++    )
++
++
++def _origin_is_allowed(origin: str, issuer: str) -> bool:
++    clean = origin.strip().rstrip("/").lower()
++    if not clean or clean == "null":
++        return False
++    if clean == issuer.lower():
++        return True
++    if clean in _ALLOWED_EXTERNAL_WEB_ORIGINS:
++        return True
++    parsed_iss = urllib.parse.urlsplit(issuer)
++    if (parsed_iss.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
++        parsed_orig = urllib.parse.urlsplit(clean)
++        if (parsed_orig.hostname or "").lower() in ("127.0.0.1", "localhost", "::1"):
++            return parsed_orig.scheme in ("http", "https")
++    return False
++
++
++def _build_401_headers(
++    issuer: str, *, error: str = "invalid_token", desc: str | None = None
++) -> dict[str, str]:
++    prm_url = f"{issuer}/.well-known/oauth-protected-resource"
++    description = desc or "The access token is missing or invalid."
++    return {
++        "WWW-Authenticate": (
++            f'Bearer error="{error}", '
++            f'error_description="{description}", '
++            f'resource_metadata="{prm_url}"'
++        ),
++        "Link": f'<{prm_url}>; rel="oauth-protected-resource"',
++        "Cache-Control": "no-store",
++    }
++
++
++class _ProxyHostOriginCORSFirewall:
++    """Outer ASGI firewall enforcing trusted proxy headers, Host, Origin, and CORS."""
++
++    def __init__(
++        self,
++        app: ASGIApp,
++        *,
++        issuer: str,
++        trusted_proxies: Sequence[str],
++    ) -> None:
++        self.app = app
++        self.issuer = issuer
++        self.trusted_nets = _parse_trusted_networks(trusted_proxies)
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] != "http":
++            await self.app(scope, receive, send)
++            return
++
++        raw_headers: list[tuple[bytes, bytes]] = list(scope.get("headers") or [])
++        hdr_map: dict[bytes, bytes] = {k.lower(): v for k, v in raw_headers}
++        client_tuple = scope.get("client")
++        peer_ip = str(client_tuple[0]) if client_tuple else "127.0.0.1"
++        trusted = _ip_is_trusted(peer_ip, self.trusted_nets)
++
++        has_xfp = b"x-forwarded-proto" in hdr_map
++        has_xfh = b"x-forwarded-host" in hdr_map
++        if not trusted and (has_xfp or has_xfh):
++            resp = JSONResponse(
++                {
++                    "error": "invalid_request",
++                    "error_description": "Untrusted X-Forwarded-* header rejected.",
++                },
++                status_code=400,
++            )
++            await resp(scope, receive, send)
++            return
++
++        effective_scheme = str(scope.get("scheme") or "http")
++        effective_host = hdr_map.get(b"host", b"").decode("latin-1")
++        true_client_ip = peer_ip
++
++        if trusted:
++            if has_xfp:
++                xfp = hdr_map[b"x-forwarded-proto"].decode("latin-1").split(",")[0].strip().lower()
++                if xfp not in ("http", "https"):
++                    resp = JSONResponse(
++                        {
++                            "error": "invalid_request",
++                            "error_description": "Invalid X-Forwarded-Proto.",
++                        },
++                        status_code=400,
++                    )
++                    await resp(scope, receive, send)
++                    return
++                effective_scheme = xfp
++            if has_xfh:
++                effective_host = (
++                    hdr_map[b"x-forwarded-host"].decode("latin-1").split(",")[0].strip()
++                )
++            if b"x-forwarded-for" in hdr_map:
++                hops = [
++                    h.strip()
++                    for h in hdr_map[b"x-forwarded-for"].decode("latin-1").split(",")
++                    if h.strip()
++                ]
++                for hop in reversed(hops):
++                    if not _ip_is_trusted(hop, self.trusted_nets):
++                        true_client_ip = hop
++                        break
++
++        if not _host_matches_issuer(effective_host, self.issuer):
++            resp = JSONResponse(
++                {"error": "invalid_host", "error_description": "Host header mismatch."},
++                status_code=421,
++            )
++            await resp(scope, receive, send)
++            return
++
++        origin_bytes = hdr_map.get(b"origin")
++        origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
++        path = str(scope.get("path") or "/")
++        method = str(scope.get("method") or "GET").upper()
++
++        if origin_bytes is not None:
++            if not _origin_is_allowed(origin_str, self.issuer):
++                resp = JSONResponse(
++                    {"error": "invalid_origin", "error_description": "Origin not permitted."},
++                    status_code=403,
++                )
++                await resp(scope, receive, send)
++                return
++            if (
++                path == "/oauth/authorize"
++                and method == "POST"
++                and origin_str.rstrip("/").lower() != self.issuer.lower()
++            ):
++                resp = JSONResponse(
++                    {
++                        "error": "invalid_origin",
++                        "error_description": "Cross-origin POST to /oauth/authorize denied.",
++                    },
++                    status_code=403,
++                )
++                await resp(scope, receive, send)
++                return
++
++        if method == "OPTIONS":
++            cors_headers: dict[str, str] = {
++                "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
++                "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
++                "Access-Control-Expose-Headers": _CORS_EXPOSE_HEADERS,
++                "Access-Control-Max-Age": "600",
++            }
++            if origin_str:
++                cors_headers["Access-Control-Allow-Origin"] = origin_str
++                cors_headers["Vary"] = "Origin"
++            preflight = Response(status_code=204, headers=cors_headers)
++            await preflight(scope, receive, send)
++            return
++
++        mutated_scope = dict(scope)
++        mutated_scope["scheme"] = effective_scheme
++        state_dict = dict(mutated_scope.get("state") or {})
++        state_dict["true_client_ip"] = true_client_ip
++        mutated_scope["state"] = state_dict
++
++        async def _send_with_cors(message: Any) -> None:
++            if message["type"] == "http.response.start":
++                headers = list(message.get("headers") or [])
++                headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
++                if origin_str:
++                    headers.append((b"access-control-allow-origin", origin_str.encode()))
++                    headers.append((b"vary", b"Origin"))
++                message = {**message, "headers": headers}
++            await send(message)
++
++        await self.app(mutated_scope, receive, _send_with_cors)
++
++
++class _MCPProtectedEndpoint:
++    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + WWW-Authenticate + Link."""
++
++    def __init__(
++        self,
++        provider: AgyOAuthProvider,
++        session_manager_getter: Callable[[], StreamableHTTPSessionManager],
++    ) -> None:
++        self.provider = provider
++        self._get_manager = session_manager_getter
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        req = Request(scope, receive=receive)
++        method = req.method.upper()
++        auth_hdr = req.headers.get("authorization", "")
++        token_str = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
++        access_tok = await self.provider.load_access_token(token_str) if token_str else None
++
++        if access_tok is None:
++            headers_401 = _build_401_headers(self.provider.public_issuer)
++            if method == "HEAD":
++                resp: Response = Response(status_code=401, headers=headers_401)
++            else:
++                resp = JSONResponse(
++                    {
++                        "error": "invalid_token",
++                        "error_description": "The access token is missing or invalid.",
++                    },
++                    status_code=401,
++                    headers=headers_401,
++                )
++            await resp(scope, receive, send)
++            return
++
++        if READ_SCOPE not in access_tok.scopes:
++            headers_403 = _build_401_headers(
++                self.provider.public_issuer,
++                error="insufficient_scope",
++                desc="The access token lacks required agy:read scope.",
++            )
++            resp_403 = (
++                Response(status_code=403, headers=headers_403)
++                if method == "HEAD"
++                else JSONResponse(
++                    {
++                        "error": "insufficient_scope",
++                        "error_description": "The access token lacks required agy:read scope.",
++                    },
++                    status_code=403,
++                    headers=headers_403,
++                )
++            )
++            await resp_403(scope, receive, send)
++            return
++
++        if method == "HEAD":
++            head_ok = Response(
++                status_code=200,
++                headers={
++                    "Allow": _CORS_ALLOW_METHODS,
++                    "MCP-Protocol-Version": "2025-11-25",
++                },
++            )
++            await head_ok(scope, receive, send)
++            return
++
++        authed_scope = dict(scope)
++        authed_scope["user"] = AuthenticatedUser(access_tok)
++        authed_scope["auth"] = AuthCredentials(access_tok.scopes)
++        manager = self._get_manager()
++        authed_app = AuthContextMiddleware(manager.handle_request)
++        await authed_app(authed_scope, receive, send)
++
++
++def create_http_app(
++    config: AppConfig,
++    *,
++    public_url: str | None = None,
++    bind_host: str = "127.0.0.1",
++    bind_port: int = 8787,
++    trusted_proxies: Sequence[str] | None = None,
++    runner_client: RunnerClient | None = None,
++    state_db: StateDB | None = None,
++    agy_bin: tuple[str, ...] = ("agy",),
++    app_data_dir: Path | None = None,
++    desktop_data_dir: Path | None = None,
++    projects_dir: Path | None = None,
++    socket_path: Path | None = None,
++    skip_uid_check: bool = False,
++    cimd_resolver: Callable[..., list[Any]] | None = None,
++    cimd_transport: httpx.AsyncBaseTransport | None = None,
++    consent_renderer: Callable[..., str] | None = None,
++) -> ASGIApp:
++    """Construct the hardened Starlette Streamable HTTP + OAuth 2.1 ASGI application."""
++    raw_public = public_url or config.public_url or f"http://{bind_host}:{bind_port}"
++    issuer = normalize_public_issuer(raw_public)
++    effective_proxies = (
++        tuple(trusted_proxies) if trusted_proxies is not None else config.trusted_proxies
++    )
++
++    own_db = state_db is None
++    active_db_box: dict[str, StateDB] = {}
++    if state_db is not None:
++        active_db_box["db"] = state_db
++
++    def _get_active_db() -> StateDB:
++        if "db" not in active_db_box:
++            active_db_box["db"] = StateDB(config.state_db_path)
++        return active_db_box["db"]
++
++    class _LazyStateDBProxy:
++        """Forwards StateDB attribute access lazily so construction does not leak open fds."""
++
++        def __getattr__(self, item: str) -> Any:
++            return getattr(_get_active_db(), item)
++
++    provider = AgyOAuthProvider(
++        config,
++        _LazyStateDBProxy(),  # type: ignore[arg-type]
++        public_issuer=issuer,
++        cimd_resolver=cimd_resolver,
++        cimd_transport=cimd_transport,
++    )
++    rate_limiter = SlidingWindowRateLimiter()
++
++    holder: dict[str, StreamableHTTPSessionManager] = {}
++
++    def _client_ip(request: Request) -> str:
++        st_ip = getattr(request.state, "true_client_ip", None)
++        if isinstance(st_ip, str) and st_ip:
++            return st_ip
++        return request.client.host if request.client else "127.0.0.1"
++
++    @contextlib.asynccontextmanager
++    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
++        db_inst = _get_active_db()
++        try:
++            if runner_client is not None:
++                mcp_srv = create_mcp_server(
++                    config,
++                    runner_client,
++                    state_db=db_inst,
++                    agy_bin=agy_bin,
++                    app_data_dir=app_data_dir,
++                    desktop_data_dir=desktop_data_dir,
++                    projects_dir=projects_dir,
++                )
++                mgr = StreamableHTTPSessionManager(
++                    app=mcp_srv,
++                    stateless=False,
++                    json_response=False,
++                    security_settings=None,
++                )
++                holder["mgr"] = mgr
++                async with mgr.run():
++                    yield
++            else:
++                async with ensure_runner_client(
++                    config,
++                    socket_path=socket_path,
++                    agy_bin=agy_bin,
++                    app_data_dir=app_data_dir,
++                    skip_uid_check=skip_uid_check,
++                ) as (managed_rc, _managed_db):
++                    mcp_srv = create_mcp_server(
++                        config,
++                        managed_rc,
++                        state_db=db_inst,
++                        agy_bin=agy_bin,
++                        app_data_dir=app_data_dir,
++                        desktop_data_dir=desktop_data_dir,
++                        projects_dir=projects_dir,
++                    )
++                    mgr = StreamableHTTPSessionManager(
++                        app=mcp_srv,
++                        stateless=False,
++                        json_response=False,
++                        security_settings=None,
++                    )
++                    holder["mgr"] = mgr
++                    async with mgr.run():
++                        yield
++        finally:
++            if own_db and "db" in active_db_box:
++                active_db_box.pop("db").close()
++
++    mcp_endpoint = _MCPProtectedEndpoint(provider, lambda: holder["mgr"])
++    oauth_routes = build_oauth_routes(
++        provider,
++        rate_limiter,
++        client_ip_getter=_client_ip,
++        consent_renderer=consent_renderer,
++    )
++    mcp_methods = ["GET", "HEAD", "POST", "DELETE"]
++    routes = [
++        *oauth_routes,
++        Route("/", endpoint=mcp_endpoint, methods=mcp_methods),
++        Route("/mcp", endpoint=mcp_endpoint, methods=mcp_methods),
++        Route("/sse", endpoint=mcp_endpoint, methods=mcp_methods),
++    ]
++    starlette_app = Starlette(routes=routes, lifespan=lifespan)
++    return _ProxyHostOriginCORSFirewall(
++        starlette_app,
++        issuer=issuer,
++        trusted_proxies=effective_proxies,
++    )
+diff --git a/src/mcp_agy_link/oauth/GEMINI.md b/src/mcp_agy_link/oauth/GEMINI.md
+new file mode 100644
+index 0000000..6cf1a58
+--- /dev/null
++++ b/src/mcp_agy_link/oauth/GEMINI.md
+@@ -0,0 +1,20 @@
++# GEMINI.md - `mcp_agy_link.oauth`
++
++## What This Module Is
++Single-owner OAuth 2.1 Persistent Linking authorization server (`OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, and RFC 7009 revocation.
++
++## What It Depends On
++- `mcp.server.auth.provider` (`OAuthAuthorizationServerProvider`, `AuthorizationCode`, `RefreshToken`, `AccessToken`, `AuthorizationParams`) and `mcp.shared.auth` (`OAuthClientInformationFull`, `OAuthToken`)
++- `starlette` (`Request`, `Response`, `JSONResponse`, `HTMLResponse`, `RedirectResponse`, `Route`)
++- `httpx` (DNS-pinned `follow_redirects=False`, `trust_env=False` CIMD HTTPS fetching)
++- `mcp_agy_link.store.state_db` (`StateDB`, `hash_token`)
++- `mcp_agy_link.mcp_server.yolo_gate` (`READ_SCOPE`, `YOLO_SCOPE`)
++
++## What Depends On It
++- `mcp_agy_link.mcp_server.http_app` (mounts discovery + `/oauth/*` routes and verifies `/mcp` Bearer tokens)
++- `mcp_agy_link.cli` (`mcp-agy-link up`, `pair`, and `auth list|revoke`)
++
++## Security & Behavioral Contracts
++- **Pairing Window Fail-Closed (`403`):** Both `POST /oauth/register` and `GET/POST /oauth/authorize` return HTTP `403 Pairing Window Closed` whenever no unconsumed, unexpired pairing session exists in `StateDB`.
++- **16-URI DCR & DNS-Pinned CIMD:** Validates `1..16` `redirect_uris` against strict Google/Gemini (`oauth-redirect*.googleusercontent.com`, `gemini.google.com`, `vertexaisearch.cloud.google.com`), Claude (`claude.ai`), Open WebUI callback paths, and loopback rules (rejecting fragments `#`, userinfo, backslashes, `..` traversal, and domain-suffix spoofing). CIMD fetches HTTPS only, resolves DNS once, requires every resolved IP to be public/global (blocking loopback, RFC1918, CGNAT, link-local, and cloud metadata `169.254.169.254` / `fd00:ec2::254`), disables redirects, caps bodies at `64 KiB`, and verifies `doc["client_id"] == fetched_url`.
++- **Mandatory `S256` PKCE, Verbatim `<= 4096`-Byte `state`, & `__Host-agy_csrf`:** Rejects missing/`plain` `code_challenge_method`, preserves existing `redirect_uri` query params while echoing `state` (`<= 4096` UTF-8 bytes) byte-for-byte, binds consent form submission to `__Host-agy_csrf` (`Secure; HttpOnly; SameSite=Lax; Path=/`) via constant-time HMAC, enforces RFC 8707 `aud`, and stores all client secrets, auth codes, access tokens, and non-rotating refresh tokens strictly as `HMAC-SHA256` digests in `StateDB`.
+diff --git a/src/mcp_agy_link/oauth/__init__.py b/src/mcp_agy_link/oauth/__init__.py
+new file mode 100644
+index 0000000..969f2b1
+--- /dev/null
++++ b/src/mcp_agy_link/oauth/__init__.py
+@@ -0,0 +1,35 @@
++"""Single-owner OAuth 2.1 Persistent Linking package."""
++
++from mcp_agy_link.oauth.endpoints import (
++    AgyAuthorizationCode,
++    AgyOAuthProvider,
++    AgyRefreshToken,
++    OAuthFlowError,
++    SlidingWindowRateLimiter,
++    allowed_resource_audiences,
++    append_query_params_verbatim,
++    build_oauth_routes,
++    canonical_mcp_resource,
++    compute_s256_challenge,
++    fetch_cimd_client,
++    normalize_public_issuer,
++    validate_redirect_uri,
++    validate_redirect_uri_list,
++)
++
++__all__ = [
++    "AgyAuthorizationCode",
++    "AgyOAuthProvider",
++    "AgyRefreshToken",
++    "OAuthFlowError",
++    "SlidingWindowRateLimiter",
++    "allowed_resource_audiences",
++    "append_query_params_verbatim",
++    "build_oauth_routes",
++    "canonical_mcp_resource",
++    "compute_s256_challenge",
++    "fetch_cimd_client",
++    "normalize_public_issuer",
++    "validate_redirect_uri",
++    "validate_redirect_uri_list",
++]
+diff --git a/src/mcp_agy_link/oauth/endpoints.py b/src/mcp_agy_link/oauth/endpoints.py
+new file mode 100644
+index 0000000..3a0c159
+--- /dev/null
++++ b/src/mcp_agy_link/oauth/endpoints.py
+@@ -0,0 +1,1280 @@
++"""Single-owner OAuth 2.1 Persistent Linking server, DCR/CIMD validator, and Starlette routes."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import hmac
++import html
++import ipaddress
++import json
++import re
++import secrets
++import socket
++import time
++import urllib.parse
++from collections import OrderedDict, deque
++from collections.abc import Callable, Sequence
++from datetime import UTC, datetime, timedelta
++from typing import Any
++
++import httpx
++from mcp.server.auth.provider import (
++    AccessToken,
++    AuthorizationCode,
++    AuthorizationParams,
++    OAuthAuthorizationServerProvider,
++    RefreshToken,
++    RegistrationError,
++    TokenError,
++)
++from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
++from pydantic import AnyUrl
++from starlette.requests import Request
++from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
++from starlette.routing import Route
++
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
++from mcp_agy_link.store.state_db import StateDB, hash_token
++
++_MAX_DCR_URIS = 16
++_MAX_STATE_BYTES = 4096
++_MAX_OAUTH_BODY_BYTES = 65_536
++_AUTH_CODE_TTL_SECONDS = 300
++_ACCESS_TOKEN_TTL_SECONDS = 3600
++_REFRESH_TOKEN_TTL_SECONDS = 365 * 86400
++_PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
++_PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
++_GOOGLE_REDIRECT_HOST_RE = re.compile(r"^oauth-redirect(?:-[a-z0-9-]+)?\.googleusercontent\.com$")
++_OPEN_WEBUI_CALLBACK_RE = re.compile(
++    r"^(?:/oauth/(?:clients/[A-Za-z0-9._-]+/)?callback|/api/v1/auths/oauth/callback)$"
++)
++_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
++    {
++        ipaddress.IPv4Address("169.254.169.254"),
++        ipaddress.IPv6Address("fd00:ec2::254"),
++    }
++)
++
++
++class OAuthFlowError(ValueError):
++    """Structured OAuth 2.1 HTTP error carrying status code and RFC 6749 error slug."""
++
++    def __init__(self, status_code: int, error: str, description: str) -> None:
++        super().__init__(description)
++        self.status_code = status_code
++        self.error = error
++        self.description = description
++
++
++class AgyAuthorizationCode(AuthorizationCode):
++    """Authorization code model retaining the exact raw redirect_uri string."""
++
++    raw_redirect_uri: str
++
++
++class AgyRefreshToken(RefreshToken):
++    """Refresh token model retaining grant_id for sibling token revocation."""
++
++    grant_id: str | None = None
++
++
++class SlidingWindowRateLimiter:
++    """Bounded LRU sliding-window rate limiter keyed by (bucket, client_ip)."""
++
++    def __init__(self, *, max_keys: int = 4096) -> None:
++        self._max_keys = max_keys
++        self._hits: OrderedDict[tuple[str, str], deque[float]] = OrderedDict()
++
++    def allow(
++        self,
++        bucket: str,
++        client_ip: str,
++        *,
++        limit: int,
++        window_seconds: float = 60.0,
++    ) -> bool:
++        now = time.monotonic()
++        cutoff = now - window_seconds
++        key = (bucket, client_ip)
++        q = self._hits.get(key)
++        if q is None:
++            if len(self._hits) >= self._max_keys:
++                self._hits.popitem(last=False)
++            q = deque()
++            self._hits[key] = q
++        else:
++            self._hits.move_to_end(key)
++        while q and q[0] <= cutoff:
++            q.popleft()
++        if len(q) >= limit:
++            return False
++        q.append(now)
++        return True
++
++
++def normalize_public_issuer(public_url: str) -> str:
++    """Return canonical ``scheme://netloc`` issuer string without trailing slash."""
++    parsed = urllib.parse.urlsplit(public_url.strip())
++    scheme = (parsed.scheme or "https").lower()
++    if scheme not in ("http", "https") or not parsed.netloc:
++        raise ValueError(f"Invalid public_url: {public_url!r}")
++    return f"{scheme}://{parsed.netloc}"
++
++
++def allowed_resource_audiences(issuer: str) -> frozenset[str]:
++    """Return canonical RFC 8707 audience identifiers accepted by this server."""
++    base = issuer.rstrip("/")
++    return frozenset({base, f"{base}/", f"{base}/mcp", f"{base}/sse"})
++
++
++def canonical_mcp_resource(issuer: str) -> str:
++    """Return the primary RFC 9728 / RFC 8707 resource URL (``<issuer>/mcp``)."""
++    return f"{issuer.rstrip('/')}/mcp"
++
++
++def validate_redirect_uri(raw_uri: str, *, public_issuer: str | None = None) -> str:
++    """Validate a single DCR/CIMD redirect_uri against the 16-URI security allowlist."""
++    if not raw_uri or raw_uri != raw_uri.strip():
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri has surrounding spaces.")
++    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_uri) or "\\" in raw_uri:
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri contains illegal chars.")
++    if "#" in raw_uri:
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri must not have a fragment.")
++
++    parsed = urllib.parse.urlsplit(raw_uri)
++    scheme = parsed.scheme.lower()
++    if parsed.username is not None or parsed.password is not None:
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri must not contain userinfo.")
++    hostname = (parsed.hostname or "").lower()
++    if not hostname:
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri is missing hostname.")
++
++    unquoted_path = urllib.parse.unquote(parsed.path or "/")
++    if "\\" in unquoted_path or ".." in unquoted_path.split("/"):
++        raise OAuthFlowError(400, "invalid_redirect_uri", "redirect_uri contains path traversal.")
++
++    try:
++        port = parsed.port
++    except ValueError as exc:
++        raise OAuthFlowError(400, "invalid_redirect_uri", f"Invalid port: {exc}") from exc
++
++    # 1. Loopback native/CLI callbacks (localhost / 127.0.0.1 / ::1 ONLY)
++    if hostname in ("localhost", "127.0.0.1", "::1"):
++        if scheme not in ("http", "https"):
++            raise OAuthFlowError(400, "invalid_redirect_uri", "Loopback URI requires http/https.")
++        return raw_uri
++
++    # 2. All remote redirect URIs MUST use HTTPS
++    if scheme != "https":
++        raise OAuthFlowError(400, "invalid_redirect_uri", "Remote redirect_uri must use https://.")
++    if port not in (None, 443):
++        # Allow custom HTTPS port ONLY when matching configured public_issuer host:port
++        pub_netloc = urllib.parse.urlsplit(public_issuer).netloc.lower() if public_issuer else ""
++        if parsed.netloc.lower() != pub_netloc:
++            raise OAuthFlowError(400, "invalid_redirect_uri", "Disallowed non-443 remote port.")
++
++    path = parsed.path or "/"
++    if _GOOGLE_REDIRECT_HOST_RE.fullmatch(hostname) and (
++        path.startswith("/r/") or path.startswith("/a/") or path.startswith("/oauth")
++    ):
++        return raw_uri
++    if hostname in ("gemini.google.com", "vertexaisearch.cloud.google.com") and path.startswith(
++        "/"
++    ):
++        return raw_uri
++    if hostname == "claude.ai" and path in (
++        "/api/mcp/auth_callback",
++        "/oauth/callback",
++    ):
++        return raw_uri
++    if _OPEN_WEBUI_CALLBACK_RE.fullmatch(path):
++        return raw_uri
++
++    raise OAuthFlowError(
++        400,
++        "invalid_redirect_uri",
++        f"redirect_uri host/path not in allowlist: {hostname}{path}",
++    )
++
++
++def validate_redirect_uri_list(
++    uris: Sequence[str],
++    *,
++    public_issuer: str | None = None,
++) -> list[str]:
++    """Validate 1..16 DCR/CIMD redirect URIs without duplicates."""
++    if not uris or len(uris) > _MAX_DCR_URIS:
++        raise OAuthFlowError(
++            400,
++            "invalid_redirect_uri",
++            f"redirect_uris count must be between 1 and {_MAX_DCR_URIS}.",
++        )
++    out: list[str] = []
++    seen: set[str] = set()
++    for raw in uris:
++        checked = validate_redirect_uri(raw, public_issuer=public_issuer)
++        if checked not in seen:
++            seen.add(checked)
++            out.append(checked)
++    return out
++
++
++def append_query_params_verbatim(
++    raw_redirect_uri: str,
++    extra_params: Sequence[tuple[str, str]],
++) -> str:
++    """Append OAuth query parameters while preserving existing redirect_uri query params intact."""
++    split = urllib.parse.urlsplit(raw_redirect_uri)
++    encoded_new = urllib.parse.urlencode(extra_params, quote_via=urllib.parse.quote)
++    combined_query = f"{split.query}&{encoded_new}" if split.query else encoded_new
++    return urllib.parse.urlunsplit((split.scheme, split.netloc, split.path, combined_query, ""))
++
++
++def _is_public_global_ip(raw_ip: str) -> bool:
++    addr = ipaddress.ip_address(raw_ip)
++    if isinstance(addr, ipaddress.IPv6Address):
++        if addr.ipv4_mapped is not None:
++            addr = addr.ipv4_mapped
++        elif addr.sixtofour is not None:
++            addr = addr.sixtofour
++    if addr in _METADATA_IPS:
++        return False
++    if (
++        addr.is_private
++        or addr.is_loopback
++        or addr.is_link_local
++        or addr.is_multicast
++        or addr.is_reserved
++        or addr.is_unspecified
++    ):
++        return False
++    return bool(addr.is_global)
++
++
++async def fetch_cimd_client(
++    client_id_url: str,
++    *,
++    public_issuer: str | None = None,
++    resolver: Callable[..., list[Any]] | None = None,
++    transport: httpx.AsyncBaseTransport | None = None,
++) -> OAuthClientInformationFull:
++    """Fetch and validate an HTTPS Client ID Metadata Document with DNS-pinned SSRF protection."""
++    if "#" in client_id_url or "\\" in client_id_url:
++        raise OAuthFlowError(400, "invalid_client", "CIMD URL contains fragment or backslash.")
++    parsed = urllib.parse.urlsplit(client_id_url)
++    if parsed.scheme.lower() != "https":
++        raise OAuthFlowError(400, "invalid_client", "CIMD client_id URL must use https://.")
++    if parsed.username or parsed.password:
++        raise OAuthFlowError(400, "invalid_client", "CIMD URL must not contain userinfo.")
++    hostname = parsed.hostname
++    if not hostname:
++        raise OAuthFlowError(400, "invalid_client", "CIMD URL missing hostname.")
++    port = parsed.port or 443
++
++    lookup = socket.getaddrinfo if resolver is None else resolver
++    try:
++        infos = lookup(hostname, port, type=socket.SOCK_STREAM)
++    except OSError as exc:
++        raise OAuthFlowError(400, "invalid_client", f"CIMD DNS lookup failed: {exc}") from exc
++    if not infos:
++        raise OAuthFlowError(400, "invalid_client", "CIMD DNS returned no records.")
++
++    pinned_ip: str | None = None
++    for info in infos:
++        ip_str = str(info[4][0])
++        if not _is_public_global_ip(ip_str):
++            raise OAuthFlowError(400, "invalid_client", f"Blocked non-public CIMD IP: {ip_str}")
++        if pinned_ip is None:
++            pinned_ip = ip_str
++    if pinned_ip is None:
++        raise OAuthFlowError(400, "invalid_client", "No valid public IP for CIMD host.")
++
++    ip_obj = ipaddress.ip_address(pinned_ip)
++    ip_host = f"[{pinned_ip}]" if isinstance(ip_obj, ipaddress.IPv6Address) else pinned_ip
++    host_header = hostname if port == 443 else f"{hostname}:{port}"
++    pinned_url = urllib.parse.urlunsplit(
++        ("https", f"{ip_host}:{port}", parsed.path or "/", parsed.query, "")
++    )
++
++    async with httpx.AsyncClient(
++        follow_redirects=False,
++        timeout=httpx.Timeout(5.0),
++        trust_env=False,
++        transport=transport,
++    ) as client:
++        req = client.build_request(
++            "GET",
++            pinned_url,
++            headers={
++                "Host": host_header,
++                "Accept": "application/json",
++                "Accept-Encoding": "identity",
++            },
++            extensions={"sni_hostname": hostname},
++        )
++        resp = await client.send(req, stream=True)
++        try:
++            if resp.status_code != 200:
++                raise OAuthFlowError(
++                    400,
++                    "invalid_client",
++                    f"CIMD fetch returned HTTP {resp.status_code} (redirects disabled).",
++                )
++            chunks: list[bytes] = []
++            total = 0
++            async for chunk in resp.aiter_bytes():
++                total += len(chunk)
++                if total > _MAX_OAUTH_BODY_BYTES:
++                    raise OAuthFlowError(400, "invalid_client", "CIMD document exceeds 64 KiB.")
++                chunks.append(chunk)
++            raw_bytes = b"".join(chunks)
++        finally:
++            await resp.aclose()
++
++    try:
++        doc = json.loads(raw_bytes.decode("utf-8"))
++    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
++        raise OAuthFlowError(400, "invalid_client", f"Invalid CIMD JSON: {exc}") from exc
++    if not isinstance(doc, dict) or doc.get("client_id") != client_id_url:
++        raise OAuthFlowError(
++            400,
++            "invalid_client",
++            "CIMD JSON client_id must exactly match the fetched URL.",
++        )
++    raw_uris = doc.get("redirect_uris")
++    if not isinstance(raw_uris, list) or not all(isinstance(u, str) for u in raw_uris):
++        raise OAuthFlowError(400, "invalid_client", "CIMD redirect_uris must be a string list.")
++    checked_uris = validate_redirect_uri_list(raw_uris, public_issuer=public_issuer)
++    client_name = str(doc.get("client_name") or hostname)[:120]
++    scope_str = str(doc.get("scope") or f"{READ_SCOPE} {YOLO_SCOPE}")
++    return OAuthClientInformationFull(
++        client_id=client_id_url,
++        client_name=client_name,
++        redirect_uris=[AnyUrl(u) for u in checked_uris],
++        token_endpoint_auth_method="none",  # noqa: S106
++        grant_types=["authorization_code", "refresh_token"],
++        response_types=["code"],
++        scope=scope_str,
++    )
++
++
++def compute_s256_challenge(code_verifier: str) -> str:
++    """Compute RFC 7636 S256 code_challenge for *code_verifier*."""
++    digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
++    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
++
++
++class AgyOAuthProvider(
++    OAuthAuthorizationServerProvider[AgyAuthorizationCode, AgyRefreshToken, AccessToken]
++):
++    """Direct SQLite-backed OAuth 2.1 Persistent Linking provider."""
++
++    def __init__(
++        self,
++        config: AppConfig,
++        state_db: StateDB,
++        *,
++        public_issuer: str,
++        cimd_resolver: Callable[..., list[Any]] | None = None,
++        cimd_transport: httpx.AsyncBaseTransport | None = None,
++    ) -> None:
++        self.config = config
++        self.state_db = state_db
++        self.public_issuer = normalize_public_issuer(public_issuer)
++        self._cimd_resolver = cimd_resolver
++        self._cimd_transport = cimd_transport
++        self._raw_redirect_cache: dict[str, tuple[str, ...]] = {}
++
++    def supported_scopes(self) -> list[str]:
++        """Return currently supported OAuth scopes honoring --no-yolo."""
++        return [READ_SCOPE, YOLO_SCOPE] if self.config.allow_yolo else [READ_SCOPE]
++
++    def validate_resource_indicator(self, resource: str | None) -> str:
++        """Validate optional RFC 8707 resource parameter and return canonical resource URL."""
++        if resource is None or not resource.strip():
++            return canonical_mcp_resource(self.public_issuer)
++        candidate = resource.strip()
++        if candidate not in allowed_resource_audiences(self.public_issuer):
++            raise OAuthFlowError(
++                400,
++                "invalid_target",
++                f"Resource indicator {candidate!r} does not match {self.public_issuer}.",
++            )
++        return canonical_mcp_resource(self.public_issuer)
++
++    def raw_redirect_uris_for(self, client_id: str) -> tuple[str, ...]:
++        """Return exact un-normalized registered redirect URIs for byte-exact matching."""
++        cached = self._raw_redirect_cache.get(client_id)
++        if cached is not None:
++            return cached
++        row = self.state_db.get_oauth_client(client_id)
++        if row is None or not row.get("redirect_uris"):
++            return ()
++        uris = tuple(json.loads(str(row["redirect_uris"])))
++        self._raw_redirect_cache[client_id] = uris
++        return uris
++
++    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
++        row = self.state_db.get_oauth_client(client_id)
++        if row is not None:
++            raw_uris = json.loads(str(row["redirect_uris"] or "[]"))
++            self._raw_redirect_cache[client_id] = tuple(raw_uris)
++            auth_method = str(row.get("token_endpoint_auth_method") or "client_secret_post")
++            return OAuthClientInformationFull(
++                client_id=client_id,
++                client_name=str(row.get("client_name") or client_id),
++                redirect_uris=[AnyUrl(u) for u in raw_uris],
++                token_endpoint_auth_method=auth_method,  # type: ignore[arg-type]
++                grant_types=["authorization_code", "refresh_token"],
++                response_types=["code"],
++                scope=str(row.get("scopes") or READ_SCOPE),
++                client_id_issued_at=int(row.get("client_id_issued_at") or 0),
++            )
++        if client_id.startswith("https://"):
++            if not self.state_db.has_active_pairing_session():
++                return None
++            info = await fetch_cimd_client(
++                client_id,
++                public_issuer=self.public_issuer,
++                resolver=self._cimd_resolver,
++                transport=self._cimd_transport,
++            )
++            raw_list = [str(u) for u in info.redirect_uris] if info.redirect_uris else []
++            # Persist validated CIMD metadata so refresh_token exchanges work after pairing closes
++            self.state_db.upsert_oauth_client(
++                client_id=client_id,
++                client_name=info.client_name or client_id,
++                redirect_uris=json.dumps(raw_list),
++                scopes=info.scope or READ_SCOPE,
++                client_secret_digest=None,
++                token_endpoint_auth_method="none",  # noqa: S106
++                client_id_issued_at=int(time.time()),
++            )
++            self._raw_redirect_cache[client_id] = tuple(raw_list)
++            return info
++        return None
++
++    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
++        if not client_info.client_id:
++            raise RegistrationError("invalid_client_metadata", "Missing client_id")
++        raw_uris = [str(u) for u in (client_info.redirect_uris or [])]
++        checked = validate_redirect_uri_list(raw_uris, public_issuer=self.public_issuer)
++        secret_digest = (
++            hash_token(client_info.client_secret, key=self.state_db.hmac_key)
++            if client_info.client_secret
++            else None
++        )
++        issued_at = client_info.client_id_issued_at or int(time.time())
++        auth_method = client_info.token_endpoint_auth_method or (
++            "client_secret_post" if secret_digest else "none"
++        )
++        allowed = set(self.supported_scopes())
++        req_scopes = (client_info.scope or " ".join(self.supported_scopes())).split()
++        filtered_scopes = [s for s in req_scopes if s in allowed] or [READ_SCOPE]
++        self.state_db.upsert_oauth_client(
++            client_id=client_info.client_id,
++            client_name=client_info.client_name or client_info.client_id,
++            redirect_uris=json.dumps(checked),
++            scopes=" ".join(filtered_scopes),
++            client_secret_digest=secret_digest,
++            token_endpoint_auth_method=auth_method,
++            client_id_issued_at=issued_at,
++        )
++        self._raw_redirect_cache[client_info.client_id] = tuple(checked)
++
++    def verify_client_secret(self, client_id: str, presented_secret: str | None) -> bool:
++        """Constant-time check of client_secret against StateDB HMAC digest."""
++        row = self.state_db.get_oauth_client(client_id)
++        if row is None:
++            return False
++        auth_method = str(row.get("token_endpoint_auth_method") or "client_secret_post")
++        stored_digest = row.get("client_secret_digest")
++        if auth_method == "none" or not stored_digest:
++            return True
++        if not presented_secret:
++            return False
++        cand = hash_token(presented_secret, key=self.state_db.hmac_key)
++        return hmac.compare_digest(str(stored_digest), cand)
++
++    def issue_authorization_code(
++        self,
++        *,
++        client_id: str,
++        raw_redirect_uri: str,
++        code_challenge: str,
++        scopes: Sequence[str],
++        resource_aud: str,
++    ) -> str:
++        """Mint a single-use 256-bit authorization code stored only as an HMAC digest."""
++        raw_code = secrets.token_urlsafe(32)
++        code_digest = hash_token(raw_code, key=self.state_db.hmac_key)
++        exp_iso = (datetime.now(UTC) + timedelta(seconds=_AUTH_CODE_TTL_SECONDS)).isoformat()
++        allowed = set(self.supported_scopes())
++        granted = [s for s in scopes if s in allowed] or [READ_SCOPE]
++        self.state_db.store_oauth_auth_code(
++            code_digest=code_digest,
++            client_id=client_id,
++            redirect_uri=raw_redirect_uri,
++            code_challenge=code_challenge,
++            scopes=" ".join(granted),
++            resource_aud=resource_aud,
++            expires_at=exp_iso,
++        )
++        return raw_code
++
++    async def authorize(
++        self,
++        client: OAuthClientInformationFull,
++        params: AuthorizationParams,
++    ) -> str:
++        if not client.client_id:
++            raise OAuthFlowError(400, "invalid_client", "Missing client_id")
++        aud = self.validate_resource_indicator(params.resource)
++        code = self.issue_authorization_code(
++            client_id=client.client_id,
++            raw_redirect_uri=str(params.redirect_uri),
++            code_challenge=params.code_challenge,
++            scopes=params.scopes or self.supported_scopes(),
++            resource_aud=aud,
++        )
++        q: list[tuple[str, str]] = [("code", code)]
++        if params.state is not None:
++            q.append(("state", params.state))
++        return append_query_params_verbatim(str(params.redirect_uri), q)
++
++    async def load_authorization_code(
++        self,
++        client: OAuthClientInformationFull,
++        authorization_code: str,
++    ) -> AgyAuthorizationCode | None:
++        if not client.client_id or not authorization_code:
++            return None
++        digest = hash_token(authorization_code, key=self.state_db.hmac_key)
++        row = self.state_db.consume_oauth_auth_code(digest)
++        if row is None or row.get("client_id") != client.client_id:
++            return None
++        raw_redir = str(row["redirect_uri"] or "")
++        exp_ts = datetime.fromisoformat(str(row["expires_at"])).timestamp()
++        scopes = str(row["scopes"] or READ_SCOPE).split()
++        return AgyAuthorizationCode(
++            code=authorization_code,
++            scopes=scopes,
++            expires_at=exp_ts,
++            client_id=client.client_id,
++            code_challenge=str(row["code_challenge"]),
++            redirect_uri=AnyUrl(raw_redir),
++            redirect_uri_provided_explicitly=True,
++            resource=str(row["resource_aud"] or canonical_mcp_resource(self.public_issuer)),
++            raw_redirect_uri=raw_redir,
++        )
++
++    async def exchange_authorization_code(
++        self,
++        client: OAuthClientInformationFull,
++        authorization_code: AgyAuthorizationCode,
++    ) -> OAuthToken:
++        if not client.client_id:
++            raise TokenError("invalid_client", "Missing client_id")
++        now = datetime.now(UTC)
++        grant_id = f"grant-{secrets.token_hex(16)}"
++        raw_access = secrets.token_urlsafe(32)
++        raw_refresh = secrets.token_urlsafe(32)
++        allowed = set(self.supported_scopes())
++        scopes = [s for s in authorization_code.scopes if s in allowed] or [READ_SCOPE]
++        scope_str = " ".join(scopes)
++        aud = authorization_code.resource or canonical_mcp_resource(self.public_issuer)
++
++        self.state_db.store_oauth_token_digest(
++            token_digest=hash_token(raw_access, key=self.state_db.hmac_key),
++            client_id=client.client_id,
++            scopes=scope_str,
++            token_type="access",  # noqa: S106
++            resource_aud=aud,
++            grant_id=grant_id,
++            expires_at=(now + timedelta(seconds=_ACCESS_TOKEN_TTL_SECONDS)).isoformat(),
++        )
++        self.state_db.store_oauth_token_digest(
++            token_digest=hash_token(raw_refresh, key=self.state_db.hmac_key),
++            client_id=client.client_id,
++            scopes=scope_str,
++            token_type="refresh",  # noqa: S106
++            resource_aud=aud,
++            grant_id=grant_id,
++            expires_at=(now + timedelta(seconds=_REFRESH_TOKEN_TTL_SECONDS)).isoformat(),
++        )
++        return OAuthToken(
++            access_token=raw_access,
++            token_type="Bearer",  # noqa: S106
++            expires_in=_ACCESS_TOKEN_TTL_SECONDS,
++            scope=scope_str,
++            refresh_token=raw_refresh,
++        )
++
++    async def load_refresh_token(
++        self,
++        client: OAuthClientInformationFull,
++        refresh_token: str,
++    ) -> AgyRefreshToken | None:
++        if not client.client_id or not refresh_token:
++            return None
++        digest = hash_token(refresh_token, key=self.state_db.hmac_key)
++        row = self.state_db.get_oauth_token_by_digest(digest)
++        if row is None or row.get("token_type") != "refresh":
++            return None
++        if row.get("client_id") != client.client_id:
++            return None
++        exp_dt = datetime.fromisoformat(str(row["expires_at"]))
++        if exp_dt <= datetime.now(UTC):
++            return None
++        return AgyRefreshToken(
++            token=refresh_token,
++            client_id=client.client_id,
++            scopes=str(row.get("scopes") or READ_SCOPE).split(),
++            expires_at=int(exp_dt.timestamp()),
++            resource=row.get("resource_aud") or canonical_mcp_resource(self.public_issuer),
++            grant_id=row.get("grant_id"),
++        )
++
++    async def exchange_refresh_token(
++        self,
++        client: OAuthClientInformationFull,
++        refresh_token: AgyRefreshToken,
++        scopes: list[str],
++    ) -> OAuthToken:
++        if not client.client_id:
++            raise TokenError("invalid_client", "Missing client_id")
++        granted_set = set(refresh_token.scopes)
++        if scopes and not set(scopes).issubset(granted_set):
++            raise TokenError("invalid_scope", "Requested scope exceeds original grant.")
++        allowed = set(self.supported_scopes())
++        effective_scopes = [
++            s for s in (scopes or refresh_token.scopes) if s in granted_set and s in allowed
++        ]
++        if not effective_scopes:
++            effective_scopes = [READ_SCOPE]
++        scope_str = " ".join(effective_scopes)
++
++        now = datetime.now(UTC)
++        new_access = secrets.token_urlsafe(32)
++        aud = refresh_token.resource or canonical_mcp_resource(self.public_issuer)
++        self.state_db.store_oauth_token_digest(
++            token_digest=hash_token(new_access, key=self.state_db.hmac_key),
++            client_id=client.client_id,
++            scopes=scope_str,
++            token_type="access",  # noqa: S106
++            resource_aud=aud,
++            grant_id=refresh_token.grant_id,
++            expires_at=(now + timedelta(seconds=_ACCESS_TOKEN_TTL_SECONDS)).isoformat(),
++        )
++        # Non-rotating Persistent Linking: extend refresh token sliding TTL & echo identical token
++        refresh_digest = hash_token(refresh_token.token, key=self.state_db.hmac_key)
++        self.state_db.update_oauth_token_expiry(
++            refresh_digest,
++            (now + timedelta(seconds=_REFRESH_TOKEN_TTL_SECONDS)).isoformat(),
++        )
++        return OAuthToken(
++            access_token=new_access,
++            token_type="Bearer",  # noqa: S106
++            expires_in=_ACCESS_TOKEN_TTL_SECONDS,
++            scope=scope_str,
++            refresh_token=refresh_token.token,
++        )
++
++    async def load_access_token(self, token: str) -> AccessToken | None:
++        if not token:
++            return None
++        digest = hash_token(token, key=self.state_db.hmac_key)
++        row = self.state_db.get_oauth_token_by_digest(digest)
++        if row is None or row.get("token_type") != "access":
++            return None
++        exp_dt = datetime.fromisoformat(str(row["expires_at"]))
++        if exp_dt <= datetime.now(UTC):
++            return None
++        aud = row.get("resource_aud") or canonical_mcp_resource(self.public_issuer)
++        if aud not in allowed_resource_audiences(self.public_issuer):
++            return None
++        allowed = set(self.supported_scopes())
++        scopes = [s for s in str(row.get("scopes") or "").split() if s in allowed]
++        return AccessToken(
++            token=token,
++            client_id=str(row["client_id"]),
++            scopes=scopes,
++            expires_at=int(exp_dt.timestamp()),
++            resource=aud,
++        )
++
++    async def revoke_token(self, token: AccessToken | AgyRefreshToken) -> None:
++        digest = hash_token(token.token, key=self.state_db.hmac_key)
++        self.state_db.revoke_oauth_token_digest(digest, expected_client_id=token.client_id)
++
++
++async def _read_bounded_body(request: Request, max_bytes: int = _MAX_OAUTH_BODY_BYTES) -> bytes:
++    """Read request body streamingly, raising 413 if Content-Length or actual bytes > max_bytes."""
++    cl_headers = request.headers.getlist("content-length")
++    if len(cl_headers) > 1:
++        raise OAuthFlowError(400, "invalid_request", "Multiple Content-Length headers.")
++    if cl_headers:
++        try:
++            cl_val = int(cl_headers[0])
++        except ValueError as exc:
++            raise OAuthFlowError(400, "invalid_request", "Malformed Content-Length.") from exc
++        if cl_val < 0:
++            raise OAuthFlowError(400, "invalid_request", "Negative Content-Length.")
++        if cl_val > max_bytes:
++            raise OAuthFlowError(413, "payload_too_large", "OAuth request body exceeds 64 KiB.")
++    chunks: list[bytes] = []
++    total = 0
++    async for chunk in request.stream():
++        total += len(chunk)
++        if total > max_bytes:
++            raise OAuthFlowError(413, "payload_too_large", "OAuth request body exceeds 64 KiB.")
++        chunks.append(chunk)
++    return b"".join(chunks)
++
++
++def _json_no_store(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
++    return JSONResponse(
++        payload,
++        status_code=status_code,
++        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
++    )
++
++
++def _extract_client_credentials(
++    request: Request,
++    form: urllib.parse.ParseResult | dict[str, str],
++) -> tuple[str | None, str | None]:
++    params = form if isinstance(form, dict) else {}
++    auth_hdr = request.headers.get("authorization", "")
++    if auth_hdr.lower().startswith("basic "):
++        raw_b64 = auth_hdr[6:].strip()
++        try:
++            decoded = base64.b64decode(raw_b64, validate=True).decode("utf-8")
++        except Exception as exc:
++            raise OAuthFlowError(401, "invalid_client", "Malformed Basic authorization.") from exc
++        if ":" not in decoded:
++            raise OAuthFlowError(401, "invalid_client", "Malformed Basic credentials.")
++        cid_enc, csec_enc = decoded.split(":", 1)
++        return urllib.parse.unquote_plus(cid_enc), urllib.parse.unquote_plus(csec_enc)
++    return params.get("client_id"), params.get("client_secret")
++
++
++def _csrf_cookie_name(request: Request, issuer: str) -> tuple[str, bool]:
++    is_https = issuer.startswith("https://") or request.url.scheme == "https"
++    if is_https:
++        return "__Host-agy_csrf", True
++    return "agy_csrf", False
++
++
++def _compute_csrf_hmac(
++    key: bytes,
++    *,
++    nonce: str,
++    client_id: str,
++    redirect_uri: str,
++    code_challenge: str,
++    state: str,
++    resource: str,
++) -> str:
++    msg = f"csrf:v1:{nonce}|{client_id}|{redirect_uri}|{code_challenge}|{state}|{resource}"
++    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
++
++
++def _render_consent_html(
++    *,
++    client_name: str,
++    client_id: str,
++    redirect_uri: str,
++    code_challenge: str,
++    state: str | None,
++    resource: str,
++    csrf_token: str,
++    allow_yolo: bool,
++) -> str:
++    esc_name = html.escape(client_name, quote=True)
++    esc_cid = html.escape(client_id, quote=True)
++    esc_redir = html.escape(redirect_uri, quote=True)
++    esc_cc = html.escape(code_challenge, quote=True)
++    esc_res = html.escape(resource, quote=True)
++    esc_csrf = html.escape(csrf_token, quote=True)
++    state_input = (
++        f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
++        if state is not None
++        else ""
++    )
++    yolo_box = (
++        '<label><input type="checkbox" name="scope_yolo" value="agy:yolo" checked> '
++        "Enable Pathway 2: YOLO Mode (agy:yolo - Re-Approved Every Launch)</label><br>"
++        if allow_yolo
++        else ""
++    )
++    return (
++        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
++        '<meta name="viewport" content="width=device-width,initial-scale=1">'
++        f"<title>Link {esc_name} - mcp-agy-link</title></head><body>"
++        f"<h1>Authorize {esc_name}</h1>"
++        '<form method="post" action="/oauth/authorize">'
++        f'<input type="hidden" name="csrf_token" value="{esc_csrf}">'
++        f'<input type="hidden" name="client_id" value="{esc_cid}">'
++        f'<input type="hidden" name="redirect_uri" value="{esc_redir}">'
++        f'<input type="hidden" name="code_challenge" value="{esc_cc}">'
++        '<input type="hidden" name="code_challenge_method" value="S256">'
++        f'<input type="hidden" name="resource" value="{esc_res}">'
++        f"{state_input}"
++        '<label>Pairing Code: <input type="text" name="pairing_code" required></label><br>'
++        '<label><input type="checkbox" name="scope_read" value="agy:read" checked disabled>'
++        " Pathway 1: Low Permissions (agy:read)</label><br>"
++        f"{yolo_box}"
++        '<button type="submit" name="decision" value="approve">Approve</button>'
++        '<button type="submit" name="decision" value="deny">Deny</button>'
++        "</form></body></html>"
++    )
++
++
++def build_oauth_routes(
++    provider: AgyOAuthProvider,
++    rate_limiter: SlidingWindowRateLimiter,
++    *,
++    client_ip_getter: Callable[[Request], str],
++    consent_renderer: Callable[..., str] | None = None,
++) -> list[Route]:
++    """Create Starlette Routes for RFC 9728 / RFC 8414 / OIDC discovery and /oauth/*."""
++    render_html = consent_renderer or _render_consent_html
++    issuer = provider.public_issuer
++
++    async def protected_resource_metadata(_request: Request) -> JSONResponse:
++        return JSONResponse(
++            {
++                "resource": canonical_mcp_resource(issuer),
++                "authorization_servers": [issuer],
++                "scopes_supported": provider.supported_scopes(),
++                "bearer_methods_supported": ["header"],
++                "resource_name": "mcp-agy-link",
++            }
++        )
++
++    async def authorization_server_metadata(_request: Request) -> JSONResponse:
++        return JSONResponse(
++            {
++                "issuer": issuer,
++                "authorization_endpoint": f"{issuer}/oauth/authorize",
++                "token_endpoint": f"{issuer}/oauth/token",
++                "registration_endpoint": f"{issuer}/oauth/register",
++                "revocation_endpoint": f"{issuer}/oauth/revoke",
++                "logo_uri": f"{issuer}/assets/icon.svg",
++                "scopes_supported": provider.supported_scopes(),
++                "response_types_supported": ["code"],
++                "grant_types_supported": ["authorization_code", "refresh_token"],
++                "token_endpoint_auth_methods_supported": [
++                    "client_secret_post",
++                    "client_secret_basic",
++                    "none",
++                ],
++                "revocation_endpoint_auth_methods_supported": [
++                    "client_secret_post",
++                    "client_secret_basic",
++                    "none",
++                ],
++                "code_challenge_methods_supported": ["S256"],
++                "client_id_metadata_document_supported": True,
++            }
++        )
++
++    async def oauth_register(request: Request) -> Response:
++        ip = client_ip_getter(request)
++        if not rate_limiter.allow("register", ip, limit=15):
++            return _json_no_store(
++                {"error": "rate_limit_exceeded", "error_description": "Too many DCR requests."},
++                429,
++            )
++        try:
++            raw_body = await _read_bounded_body(request)
++            if not provider.state_db.has_active_pairing_session():
++                return _json_no_store(
++                    {"error": "access_denied", "error_description": "Pairing Window Closed"},
++                    403,
++                )
++            try:
++                data = json.loads(raw_body.decode("utf-8"))
++            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
++                raise OAuthFlowError(
++                    400, "invalid_client_metadata", f"Malformed JSON: {exc}"
++                ) from exc
++            if not isinstance(data, dict):
++                raise OAuthFlowError(400, "invalid_client_metadata", "JSON object required.")
++
++            raw_uris = data.get("redirect_uris")
++            if not isinstance(raw_uris, list) or not all(isinstance(u, str) for u in raw_uris):
++                raise OAuthFlowError(
++                    400, "invalid_redirect_uri", "redirect_uris must be a non-empty string list."
++                )
++            checked_uris = validate_redirect_uri_list(raw_uris, public_issuer=issuer)
++            auth_method = str(data.get("token_endpoint_auth_method") or "client_secret_post")
++            if auth_method not in ("client_secret_post", "client_secret_basic", "none"):
++                raise OAuthFlowError(
++                    400, "invalid_client_metadata", "Unsupported token_endpoint_auth_method."
++                )
++
++            client_id = f"agy-client-{secrets.token_hex(16)}"
++            client_secret = None if auth_method == "none" else secrets.token_urlsafe(32)
++            issued_at = int(time.time())
++            client_name = str(data.get("client_name") or "MCP Client")[:120]
++            scope_raw = str(data.get("scope") or " ".join(provider.supported_scopes()))
++
++            info = OAuthClientInformationFull(
++                client_id=client_id,
++                client_secret=client_secret,
++                client_id_issued_at=issued_at,
++                client_secret_expires_at=0 if client_secret else None,
++                client_name=client_name,
++                redirect_uris=[AnyUrl(u) for u in checked_uris],
++                token_endpoint_auth_method=auth_method,  # type: ignore[arg-type]
++                grant_types=["authorization_code", "refresh_token"],
++                response_types=["code"],
++                scope=scope_raw,
++            )
++            await provider.register_client(info)
++            resp_payload: dict[str, Any] = {
++                "client_id": client_id,
++                "client_name": client_name,
++                "client_id_issued_at": issued_at,
++                "redirect_uris": checked_uris,
++                "token_endpoint_auth_method": auth_method,
++                "grant_types": ["authorization_code", "refresh_token"],
++                "response_types": ["code"],
++                "scope": " ".join(
++                    [s for s in scope_raw.split() if s in provider.supported_scopes()]
++                    or [READ_SCOPE]
++                ),
++            }
++            if client_secret is not None:
++                resp_payload["client_secret"] = client_secret
++                resp_payload["client_secret_expires_at"] = 0
++            return _json_no_store(resp_payload, 201)
++        except OAuthFlowError as exc:
++            return _json_no_store(
++                {"error": exc.error, "error_description": exc.description},
++                exc.status_code,
++            )
++
++    async def oauth_authorize(request: Request) -> Response:
++        ip = client_ip_getter(request)
++        limit = 15 if request.method == "POST" else 30
++        if not rate_limiter.allow(f"authorize:{request.method}", ip, limit=limit):
++            return _json_no_store(
++                {"error": "rate_limit_exceeded", "error_description": "Too many requests."},
++                429,
++            )
++        if not provider.state_db.has_active_pairing_session():
++            return _json_no_store(
++                {"error": "access_denied", "error_description": "Pairing Window Closed"},
++                403,
++            )
++
++        try:
++            if request.method == "GET":
++                qp = request.query_params
++                if qp.get("response_type") != "code":
++                    raise OAuthFlowError(
++                        400, "unsupported_response_type", "response_type must be 'code'."
++                    )
++                client_id = qp.get("client_id") or ""
++                redirect_uri = qp.get("redirect_uri") or ""
++                code_challenge = qp.get("code_challenge") or ""
++                cc_method = qp.get("code_challenge_method") or ""
++                state = qp.get("state") if "state" in qp else None
++                resource_raw = qp.get("resource")
++
++                if cc_method != "S256" or not _PKCE_CHALLENGE_RE.fullmatch(code_challenge):
++                    raise OAuthFlowError(
++                        400, "invalid_request", "Valid S256 PKCE code_challenge is required."
++                    )
++                if state is not None:
++                    if "\r" in state or "\n" in state:
++                        raise OAuthFlowError(400, "invalid_request", "Illegal CRLF in state.")
++                    if len(state.encode("utf-8")) > _MAX_STATE_BYTES:
++                        raise OAuthFlowError(
++                            400, "invalid_request", "state exceeds 4096-byte maximum."
++                        )
++
++                aud = provider.validate_resource_indicator(resource_raw)
++                client_info = await provider.get_client(client_id)
++                if client_info is None:
++                    raise OAuthFlowError(400, "invalid_client", "Unknown client_id.")
++                registered_raw = provider.raw_redirect_uris_for(client_id)
++                if not redirect_uri:
++                    if len(registered_raw) == 1:
++                        redirect_uri = registered_raw[0]
++                    else:
++                        raise OAuthFlowError(400, "invalid_request", "redirect_uri is required.")
++                elif redirect_uri not in registered_raw:
++                    raise OAuthFlowError(
++                        400, "invalid_redirect_uri", "redirect_uri does not match client."
++                    )
++
++                csrf_nonce = secrets.token_urlsafe(32)
++                csrf_token = _compute_csrf_hmac(
++                    provider.state_db.hmac_key,
++                    nonce=csrf_nonce,
++                    client_id=client_id,
++                    redirect_uri=redirect_uri,
++                    code_challenge=code_challenge,
++                    state=state if state is not None else "<NONE>",
++                    resource=aud,
++                )
++                cookie_name, secure_flag = _csrf_cookie_name(request, issuer)
++                body_html = render_html(
++                    client_name=client_info.client_name or client_id,
++                    client_id=client_id,
++                    redirect_uri=redirect_uri,
++                    code_challenge=code_challenge,
++                    state=state,
++                    resource=aud,
++                    csrf_token=csrf_token,
++                    allow_yolo=provider.config.allow_yolo,
++                )
++                resp = HTMLResponse(
++                    body_html,
++                    status_code=200,
++                    headers={
++                        "Cache-Control": "no-store",
++                        "X-Frame-Options": "DENY",
++                        "Content-Security-Policy": (
++                            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
++                            "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
++                        ),
++                    },
++                )
++                resp.set_cookie(
++                    key=cookie_name,
++                    value=csrf_nonce,
++                    max_age=600,
++                    path="/",
++                    secure=secure_flag,
++                    httponly=True,
++                    samesite="lax",
++                )
++                return resp
++
++            # POST /oauth/authorize
++            raw_post = await _read_bounded_body(request)
++            parsed_pairs = urllib.parse.parse_qsl(raw_post.decode("utf-8"), keep_blank_values=True)
++            form_map: dict[str, str] = dict(parsed_pairs)
++            has_state = any(k == "state" for k, _ in parsed_pairs)
++            state_val = form_map["state"] if has_state else None
++
++            cookie_name, _ = _csrf_cookie_name(request, issuer)
++            cookie_nonce = request.cookies.get(cookie_name) or ""
++            submitted_csrf = form_map.get("csrf_token") or ""
++            client_id = form_map.get("client_id") or ""
++            redirect_uri = form_map.get("redirect_uri") or ""
++            code_challenge = form_map.get("code_challenge") or ""
++            cc_method = form_map.get("code_challenge_method") or ""
++            resource_raw = form_map.get("resource") or canonical_mcp_resource(issuer)
++
++            if not cookie_nonce or not submitted_csrf:
++                return _json_no_store(
++                    {"error": "access_denied", "error_description": "Missing CSRF token."},
++                    403,
++                )
++            aud = provider.validate_resource_indicator(resource_raw)
++            expected_csrf = _compute_csrf_hmac(
++                provider.state_db.hmac_key,
++                nonce=cookie_nonce,
++                client_id=client_id,
++                redirect_uri=redirect_uri,
++                code_challenge=code_challenge,
++                state=state_val if state_val is not None else "<NONE>",
++                resource=aud,
++            )
++            if not hmac.compare_digest(expected_csrf, submitted_csrf):
++                return _json_no_store(
++                    {"error": "access_denied", "error_description": "CSRF validation failed."},
++                    403,
++                )
++            if cc_method != "S256" or not _PKCE_CHALLENGE_RE.fullmatch(code_challenge):
++                raise OAuthFlowError(400, "invalid_request", "Valid S256 PKCE required.")
++            if state_val is not None and len(state_val.encode("utf-8")) > _MAX_STATE_BYTES:
++                raise OAuthFlowError(400, "invalid_request", "state exceeds 4096 bytes.")
++
++            client_info = await provider.get_client(client_id)
++            registered_raw = provider.raw_redirect_uris_for(client_id)
++            if client_info is None or redirect_uri not in registered_raw:
++                raise OAuthFlowError(400, "invalid_client", "Invalid client or redirect_uri.")
++
++            if form_map.get("decision") == "deny":
++                err_q: list[tuple[str, str]] = [("error", "access_denied")]
++                if state_val is not None:
++                    err_q.append(("state", state_val))
++                return RedirectResponse(
++                    append_query_params_verbatim(redirect_uri, err_q),
++                    status_code=302,
++                    headers={"Cache-Control": "no-store"},
++                )
++
++            pairing_code = form_map.get("pairing_code") or ""
++            if not provider.state_db.verify_and_consume_any_pairing_code(pairing_code):
++                return _json_no_store(
++                    {"error": "access_denied", "error_description": "Invalid pairing code."},
++                    403,
++                )
++
++            scopes = [READ_SCOPE]
++            if provider.config.allow_yolo and form_map.get("scope_yolo") == YOLO_SCOPE:
++                scopes.append(YOLO_SCOPE)
++
++            raw_code = provider.issue_authorization_code(
++                client_id=client_id,
++                raw_redirect_uri=redirect_uri,
++                code_challenge=code_challenge,
++                scopes=scopes,
++                resource_aud=aud,
++            )
++            ok_q: list[tuple[str, str]] = [("code", raw_code)]
++            if state_val is not None:
++                ok_q.append(("state", state_val))
++            return RedirectResponse(
++                append_query_params_verbatim(redirect_uri, ok_q),
++                status_code=302,
++                headers={"Cache-Control": "no-store"},
++            )
++        except OAuthFlowError as exc:
++            return _json_no_store(
++                {"error": exc.error, "error_description": exc.description},
++                exc.status_code,
++            )
++
++    async def oauth_token(request: Request) -> Response:
++        ip = client_ip_getter(request)
++        if not rate_limiter.allow("token", ip, limit=30):
++            return _json_no_store(
++                {"error": "rate_limit_exceeded", "error_description": "Too many token requests."},
++                429,
++            )
++        try:
++            raw_body = await _read_bounded_body(request)
++            form = dict(urllib.parse.parse_qsl(raw_body.decode("utf-8"), keep_blank_values=True))
++            client_id, client_secret = _extract_client_credentials(request, form)
++            if not client_id:
++                raise OAuthFlowError(401, "invalid_client", "Missing client_id.")
++            client_info = await provider.get_client(client_id)
++            if client_info is None or not provider.verify_client_secret(client_id, client_secret):
++                raise OAuthFlowError(401, "invalid_client", "Client authentication failed.")
++
++            if "resource" in form and form["resource"]:
++                provider.validate_resource_indicator(form["resource"])
++
++            grant_type = form.get("grant_type") or ""
++            if grant_type == "authorization_code":
++                code_str = form.get("code") or ""
++                verifier = form.get("code_verifier") or ""
++                redirect_uri = form.get("redirect_uri") or ""
++                if not _PKCE_VERIFIER_RE.fullmatch(verifier):
++                    raise OAuthFlowError(400, "invalid_grant", "Invalid PKCE code_verifier.")
++                auth_code = await provider.load_authorization_code(client_info, code_str)
++                if auth_code is None:
++                    raise OAuthFlowError(400, "invalid_grant", "Invalid or expired code.")
++                if redirect_uri != auth_code.raw_redirect_uri:
++                    raise OAuthFlowError(400, "invalid_grant", "redirect_uri mismatch.")
++                computed_challenge = compute_s256_challenge(verifier)
++                if not hmac.compare_digest(computed_challenge, auth_code.code_challenge):
++                    raise OAuthFlowError(400, "invalid_grant", "PKCE verification failed.")
++                if form.get("resource"):
++                    req_aud = provider.validate_resource_indicator(form["resource"])
++                    if auth_code.resource and req_aud != auth_code.resource:
++                        raise OAuthFlowError(400, "invalid_target", "Resource audience mismatch.")
++                tok = await provider.exchange_authorization_code(client_info, auth_code)
++                return _json_no_store(tok.model_dump(exclude_none=True), 200)
++
++            if grant_type == "refresh_token":
++                raw_rt = form.get("refresh_token") or ""
++                rt_obj = await provider.load_refresh_token(client_info, raw_rt)
++                if rt_obj is None:
++                    raise OAuthFlowError(400, "invalid_grant", "Invalid or expired refresh_token.")
++                req_scopes = form["scope"].split() if form.get("scope") else []
++                try:
++                    tok = await provider.exchange_refresh_token(client_info, rt_obj, req_scopes)
++                except TokenError as exc:
++                    raise OAuthFlowError(
++                        400, exc.error, exc.error_description or exc.error
++                    ) from exc
++                return _json_no_store(tok.model_dump(exclude_none=True), 200)
++
++            raise OAuthFlowError(400, "unsupported_grant_type", f"Unsupported grant: {grant_type}")
++        except OAuthFlowError as exc:
++            return _json_no_store(
++                {"error": exc.error, "error_description": exc.description},
++                exc.status_code,
++            )
++
++    async def oauth_revoke(request: Request) -> Response:
++        ip = client_ip_getter(request)
++        if not rate_limiter.allow("revoke", ip, limit=30):
++            return _json_no_store(
++                {"error": "rate_limit_exceeded", "error_description": "Too many requests."},
++                429,
++            )
++        try:
++            raw_body = await _read_bounded_body(request)
++            form = dict(urllib.parse.parse_qsl(raw_body.decode("utf-8"), keep_blank_values=True))
++            client_id, client_secret = _extract_client_credentials(request, form)
++            if not client_id:
++                raise OAuthFlowError(401, "invalid_client", "Missing client_id.")
++            client_info = await provider.get_client(client_id)
++            if client_info is None or not provider.verify_client_secret(client_id, client_secret):
++                raise OAuthFlowError(401, "invalid_client", "Client authentication failed.")
++
++            raw_tok = form.get("token") or ""
++            if raw_tok:
++                digest = hash_token(raw_tok, key=provider.state_db.hmac_key)
++                provider.state_db.revoke_oauth_token_digest(digest, expected_client_id=client_id)
++            return _json_no_store({}, 200)
++        except OAuthFlowError as exc:
++            return _json_no_store(
++                {"error": exc.error, "error_description": exc.description},
++                exc.status_code,
++            )
++
++    return [
++        Route(
++            "/.well-known/oauth-protected-resource",
++            endpoint=protected_resource_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/.well-known/oauth-protected-resource/{subpath:path}",
++            endpoint=protected_resource_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/{subpath:path}/.well-known/oauth-protected-resource",
++            endpoint=protected_resource_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/.well-known/oauth-authorization-server",
++            endpoint=authorization_server_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/.well-known/oauth-authorization-server/{subpath:path}",
++            endpoint=authorization_server_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/.well-known/openid-configuration",
++            endpoint=authorization_server_metadata,
++            methods=["GET"],
++        ),
++        Route(
++            "/.well-known/openid-configuration/{subpath:path}",
++            endpoint=authorization_server_metadata,
++            methods=["GET"],
++        ),
++        Route("/oauth/register", endpoint=oauth_register, methods=["POST"]),
++        Route("/oauth/authorize", endpoint=oauth_authorize, methods=["GET", "POST"]),
++        Route("/oauth/token", endpoint=oauth_token, methods=["POST"]),
++        Route("/oauth/revoke", endpoint=oauth_revoke, methods=["POST"]),
++    ]
+diff --git a/src/mcp_agy_link/store/state_db.py b/src/mcp_agy_link/store/state_db.py
+index c5823a4..2da507f 100644
+--- a/src/mcp_agy_link/store/state_db.py
++++ b/src/mcp_agy_link/store/state_db.py
+@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
+     client_name TEXT NOT NULL,
+     redirect_uris TEXT NOT NULL,
+     scopes TEXT NOT NULL,
++    client_secret_digest TEXT,
++    token_endpoint_auth_method TEXT NOT NULL DEFAULT 'client_secret_post',
++    client_id_issued_at INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL
+ );
+ 
+@@ -56,10 +59,25 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
+     token_digest TEXT PRIMARY KEY,
+     client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
+     scopes TEXT NOT NULL,
++    token_type TEXT NOT NULL DEFAULT 'access',
++    resource_aud TEXT,
++    grant_id TEXT,
+     expires_at TEXT NOT NULL,
+     created_at TEXT NOT NULL
+ );
+ 
++CREATE TABLE IF NOT EXISTS oauth_auth_codes (
++    code_digest TEXT PRIMARY KEY,
++    client_id TEXT NOT NULL REFERENCES oauth_clients(client_id) ON DELETE CASCADE,
++    redirect_uri TEXT NOT NULL,
++    code_challenge TEXT NOT NULL,
++    scopes TEXT NOT NULL,
++    resource_aud TEXT NOT NULL,
++    expires_at TEXT NOT NULL,
++    consumed INTEGER NOT NULL DEFAULT 0,
++    created_at TEXT NOT NULL
++);
++
+ CREATE TABLE IF NOT EXISTS pairing_sessions (
+     session_id TEXT PRIMARY KEY,
+     code_digest TEXT NOT NULL,
+@@ -105,6 +123,7 @@ class StateDB:
+             self._conn.execute("PRAGMA secure_delete = ON;")
+             self._conn.executescript(_SCHEMA_SQL)
+             self._migrate_queued_turns_columns()
++            self._migrate_oauth_columns()
+             self._commit_locked()
+         except Exception:
+             self._conn.close()
+@@ -207,6 +226,36 @@ class StateDB:
+         if "slash_command" not in cols:
+             self._conn.execute("ALTER TABLE queued_turns ADD COLUMN slash_command TEXT")
+ 
++    def _migrate_oauth_columns(self) -> None:
++        client_cols = {
++            str(r["name"])
++            for r in self._conn.execute("PRAGMA table_info(oauth_clients)").fetchall()
++        }
++        if "client_secret_digest" not in client_cols:
++            self._conn.execute("ALTER TABLE oauth_clients ADD COLUMN client_secret_digest TEXT")
++        if "token_endpoint_auth_method" not in client_cols:
++            self._conn.execute(
++                "ALTER TABLE oauth_clients ADD COLUMN token_endpoint_auth_method "
++                "TEXT NOT NULL DEFAULT 'client_secret_post'"
++            )
++        if "client_id_issued_at" not in client_cols:
++            self._conn.execute(
++                "ALTER TABLE oauth_clients ADD COLUMN client_id_issued_at "
++                "INTEGER NOT NULL DEFAULT 0"
++            )
++
++        tok_cols = {
++            str(r["name"]) for r in self._conn.execute("PRAGMA table_info(oauth_tokens)").fetchall()
++        }
++        if "token_type" not in tok_cols:
++            self._conn.execute(
++                "ALTER TABLE oauth_tokens ADD COLUMN token_type TEXT NOT NULL DEFAULT 'access'"
++            )
++        if "resource_aud" not in tok_cols:
++            self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN resource_aud TEXT")
++        if "grant_id" not in tok_cols:
++            self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN grant_id TEXT")
++
+     def _commit_locked(self) -> None:
+         self._secure_wal_sidecars(self.db_path)
+         self._conn.commit()
+@@ -415,21 +464,39 @@ class StateDB:
+         client_name: str,
+         redirect_uris: str,
+         scopes: str,
++        client_secret_digest: str | None = None,
++        token_endpoint_auth_method: str = "client_secret_post",  # noqa: S107
++        client_id_issued_at: int = 0,
+     ) -> None:
+         """Insert or update an OAuth 2.1 client registration."""
+         with self._lock:
+             self._conn.execute(
+                 """
+                 INSERT INTO oauth_clients (
+-                    client_id, client_name, redirect_uris, scopes, created_at
++                    client_id, client_name, redirect_uris, scopes,
++                    client_secret_digest, token_endpoint_auth_method,
++                    client_id_issued_at, created_at
+                 )
+-                VALUES (?, ?, ?, ?, ?)
++                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(client_id) DO UPDATE SET
+                     client_name = excluded.client_name,
+                     redirect_uris = excluded.redirect_uris,
+-                    scopes = excluded.scopes
++                    scopes = excluded.scopes,
++                    client_secret_digest = COALESCE(
++                        excluded.client_secret_digest, oauth_clients.client_secret_digest
++                    ),
++                    token_endpoint_auth_method = excluded.token_endpoint_auth_method
+                 """,
+-                (client_id, client_name, redirect_uris, scopes, _utc_now_iso()),
++                (
++                    client_id,
++                    client_name,
++                    redirect_uris,
++                    scopes,
++                    client_secret_digest,
++                    token_endpoint_auth_method,
++                    client_id_issued_at,
++                    _utc_now_iso(),
++                ),
+             )
+             self._commit_locked()
+ 
+@@ -444,6 +511,97 @@ class StateDB:
+             return None
+         return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
+ 
++    def list_oauth_clients(self) -> list[dict[str, object]]:
++        """List registered OAuth 2.1 clients and active token counts (zero secrets/digests)."""
++        now_iso = _utc_now_iso()
++        with self._lock:
++            rows = self._conn.execute(
++                """
++                SELECT c.client_id,
++                       c.client_name,
++                       c.scopes,
++                       c.token_endpoint_auth_method,
++                       c.created_at,
++                       (
++                           SELECT COUNT(*) FROM oauth_tokens t
++                            WHERE t.client_id = c.client_id
++                              AND t.token_type = 'access'
++                              AND t.expires_at > ?
++                       ) AS active_access_tokens,
++                       (
++                           SELECT COUNT(*) FROM oauth_tokens t
++                            WHERE t.client_id = c.client_id
++                              AND t.token_type = 'refresh'
++                              AND t.expires_at > ?
++                       ) AS active_refresh_tokens
++                  FROM oauth_clients c
++                 ORDER BY c.created_at DESC
++                """,
++                (now_iso, now_iso),
++            ).fetchall()
++        return [dict(r) for r in rows]
++
++    def store_oauth_auth_code(
++        self,
++        *,
++        code_digest: str,
++        client_id: str,
++        redirect_uri: str,
++        code_challenge: str,
++        scopes: str,
++        resource_aud: str,
++        expires_at: str,
++    ) -> None:
++        """Store an HMAC-SHA256 authorization code digest."""
++        with self._lock:
++            self._conn.execute(
++                """
++                INSERT INTO oauth_auth_codes (
++                    code_digest, client_id, redirect_uri, code_challenge,
++                    scopes, resource_aud, expires_at, consumed, created_at
++                )
++                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
++                """,
++                (
++                    code_digest,
++                    client_id,
++                    redirect_uri,
++                    code_challenge,
++                    scopes,
++                    resource_aud,
++                    expires_at,
++                    _utc_now_iso(),
++                ),
++            )
++            self._commit_locked()
++
++    def consume_oauth_auth_code(
++        self,
++        code_digest: str,
++        *,
++        now_iso: str | None = None,
++    ) -> dict[str, str | None] | None:
++        """Atomically consume an unexpired, unconsumed auth code digest; None otherwise."""
++        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT * FROM oauth_auth_codes WHERE code_digest = ?",
++                (code_digest,),
++            ).fetchone()
++            if row is None or int(row["consumed"]) != 0:
++                return None
++            exp_dt = datetime.fromisoformat(str(row["expires_at"]))
++            if exp_dt <= now_dt:
++                return None
++            cur = self._conn.execute(
++                "UPDATE oauth_auth_codes SET consumed = 1 WHERE code_digest = ? AND consumed = 0",
++                (code_digest,),
++            )
++            self._commit_locked()
++            if cur.rowcount != 1:
++                return None
++        return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
++
+     def store_oauth_token_digest(
+         self,
+         *,
+@@ -451,18 +609,43 @@ class StateDB:
+         client_id: str,
+         scopes: str,
+         expires_at: str,
++        token_type: str = "access",  # noqa: S107
++        resource_aud: str | None = None,
++        grant_id: str | None = None,
+     ) -> None:
+         """Store an HMAC-SHA256 OAuth token digest (never plaintext)."""
+         with self._lock:
+             self._conn.execute(
+                 """
+-                INSERT INTO oauth_tokens (token_digest, client_id, scopes, expires_at, created_at)
+-                VALUES (?, ?, ?, ?, ?)
++                INSERT INTO oauth_tokens (
++                    token_digest, client_id, scopes, token_type,
++                    resource_aud, grant_id, expires_at, created_at
++                )
++                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 """,
+-                (token_digest, client_id, scopes, expires_at, _utc_now_iso()),
++                (
++                    token_digest,
++                    client_id,
++                    scopes,
++                    token_type,
++                    resource_aud,
++                    grant_id,
++                    expires_at,
++                    _utc_now_iso(),
++                ),
+             )
+             self._commit_locked()
+ 
++    def update_oauth_token_expiry(self, token_digest: str, expires_at: str) -> bool:
++        """Extend sliding TTL on an existing refresh token digest."""
++        with self._lock:
++            cur = self._conn.execute(
++                "UPDATE oauth_tokens SET expires_at = ? WHERE token_digest = ?",
++                (expires_at, token_digest),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
++
+     def get_oauth_token_by_digest(self, token_digest: str) -> dict[str, str | None] | None:
+         """Look up an OAuth token record by its HMAC-SHA256 digest."""
+         with self._lock:
+@@ -474,16 +657,105 @@ class StateDB:
+             return None
+         return {str(k): (str(v) if v is not None else None) for k, v in dict(row).items()}
+ 
+-    def revoke_oauth_token_digest(self, token_digest: str) -> bool:
+-        """Revoke an OAuth token by its digest."""
++    def revoke_oauth_token_digest(
++        self,
++        token_digest: str,
++        *,
++        expected_client_id: str | None = None,
++    ) -> bool:
++        """Revoke an OAuth token digest (and sibling tokens sharing its grant_id)."""
+         with self._lock:
+-            cur = self._conn.execute(
+-                "DELETE FROM oauth_tokens WHERE token_digest = ?",
++            row = self._conn.execute(
++                "SELECT client_id, grant_id FROM oauth_tokens WHERE token_digest = ?",
+                 (token_digest,),
+-            )
++            ).fetchone()
++            if row is None:
++                return False
++            if expected_client_id is not None and str(row["client_id"]) != expected_client_id:
++                return False
++            grant_id = row["grant_id"]
++            if grant_id:
++                cur = self._conn.execute(
++                    "DELETE FROM oauth_tokens WHERE grant_id = ?",
++                    (str(grant_id),),
++                )
++            else:
++                cur = self._conn.execute(
++                    "DELETE FROM oauth_tokens WHERE token_digest = ?",
++                    (token_digest,),
++                )
+             self._commit_locked()
+             return cur.rowcount > 0
+ 
++    def revoke_oauth_client(self, client_id_or_all: str) -> int:
++        """Revoke all tokens and remove client registration(s) for CLI `auth revoke`."""
++        with self._lock:
++            if client_id_or_all == "--all" or client_id_or_all.lower() == "all":
++                self._conn.execute("DELETE FROM oauth_tokens")
++                self._conn.execute("DELETE FROM oauth_auth_codes")
++                cur = self._conn.execute("DELETE FROM oauth_clients")
++                self._commit_locked()
++                return int(cur.rowcount)
++            self._conn.execute("DELETE FROM oauth_tokens WHERE client_id = ?", (client_id_or_all,))
++            self._conn.execute(
++                "DELETE FROM oauth_auth_codes WHERE client_id = ?", (client_id_or_all,)
++            )
++            cur = self._conn.execute(
++                "DELETE FROM oauth_clients WHERE client_id = ?", (client_id_or_all,)
++            )
++            self._commit_locked()
++            return int(cur.rowcount)
++
++    def has_active_pairing_session(self, *, now_iso: str | None = None) -> bool:
++        """Return True iff at least one unconsumed, unexpired pairing session exists."""
++        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
++        with self._lock:
++            rows = self._conn.execute(
++                "SELECT expires_at FROM pairing_sessions WHERE consumed = 0"
++            ).fetchall()
++        for row in rows:
++            try:
++                if datetime.fromisoformat(str(row["expires_at"])) > now_dt:
++                    return True
++            except ValueError:
++                continue
++        return False
++
++    def verify_and_consume_any_pairing_code(
++        self,
++        code: str,
++        *,
++        now_iso: str | None = None,
++    ) -> bool:
++        """Constant-time verify *code* against active pairing sessions and consume it."""
++        clean_code = code.strip().upper()
++        digest = hash_token(clean_code or "EMPTY", key=self._hmac_key)
++        now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
++        matched_session_id: str | None = None
++        with self._lock:
++            rows = self._conn.execute(
++                "SELECT session_id, code_digest, expires_at "
++                "FROM pairing_sessions WHERE consumed = 0"
++            ).fetchall()
++            for row in rows:
++                try:
++                    exp_dt = datetime.fromisoformat(str(row["expires_at"]))
++                except ValueError:
++                    continue
++                if exp_dt <= now_dt:
++                    continue
++                is_match = hmac.compare_digest(str(row["code_digest"]), digest) and bool(clean_code)
++                if is_match and matched_session_id is None:
++                    matched_session_id = str(row["session_id"])
++            if matched_session_id is None:
++                return False
++            cur = self._conn.execute(
++                "UPDATE pairing_sessions SET consumed = 1 WHERE session_id = ? AND consumed = 0",
++                (matched_session_id,),
++            )
++            self._commit_locked()
++            return cur.rowcount == 1
++
+     # --- Pairing Sessions CRUD ---
+ 
+     def create_pairing_session(
+diff --git a/tests/integration/test_http_mcp_and_oauth21.py b/tests/integration/test_http_mcp_and_oauth21.py
+new file mode 100644
+index 0000000..30113d9
+--- /dev/null
++++ b/tests/integration/test_http_mcp_and_oauth21.py
+@@ -0,0 +1,1428 @@
++"""Integration tests for Streamable HTTP /mcp and OAuth 2.1 Persistent Linking (AGYLINK-9)."""
++
++from __future__ import annotations
++
++import base64
++import json
++import re
++import secrets
++import socket
++import sys
++import tempfile
++import urllib.parse
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++from starlette.types import ASGIApp
++
++from mcp_agy_link import cli
++from mcp_agy_link.agy.quota import clear_quota_cache
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.http_app import create_http_app
++from mcp_agy_link.oauth.endpoints import (
++    OAuthFlowError,
++    SlidingWindowRateLimiter,
++    compute_s256_challenge,
++    fetch_cimd_client,
++    normalize_public_issuer,
++    validate_redirect_uri,
++    validate_redirect_uri_list,
++)
++from mcp_agy_link.runner.client import RunnerClient
++from mcp_agy_link.runner.daemon import RunnerDaemon
++from mcp_agy_link.store.state_db import StateDB, hash_token
++
++_FAKE_AGY = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
++_GEMINI_6_REDIRECT_URIS = [
++    "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-1?keep=1&blank=",
++    "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-2",
++    "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-3",
++    "https://oauth-redirect.googleusercontent.com/a/gemini-app-1",
++    "https://gemini.google.com/oauth/callback",
++    "https://vertexaisearch.cloud.google.com/oauth-redirect",
++]
++
++
++@asynccontextmanager
++async def _lifespan_context(app: ASGIApp) -> AsyncIterator[None]:
++    """Drive ASGI lifespan startup/shutdown cleanly around httpx.ASGITransport."""
++    started = False
++    done_q: list[dict[str, Any]] = []
++    in_events = [{"type": "lifespan.startup"}]
++    import asyncio
++
++    startup_ev = asyncio.Event()
++    shutdown_ev = asyncio.Event()
++    trigger_shutdown = asyncio.Event()
++
++    async def _receive() -> dict[str, Any]:
++        if in_events:
++            return in_events.pop(0)
++        await trigger_shutdown.wait()
++        return {"type": "lifespan.shutdown"}
++
++    async def _send(msg: dict[str, Any]) -> None:
++        done_q.append(msg)
++        if msg["type"] == "lifespan.startup.complete":
++            startup_ev.set()
++        elif msg["type"] == "lifespan.shutdown.complete":
++            shutdown_ev.set()
++
++    # Unwrap outer firewall to reach Starlette's lifespan handler directly
++    inner: Any = getattr(app, "app", app)
++    task = asyncio.create_task(
++        inner({"type": "lifespan", "asgi": {"version": "3.0"}}, _receive, _send)
++    )
++    await startup_ev.wait()
++    started = True
++    try:
++        yield
++    finally:
++        if started:
++            trigger_shutdown.set()
++            await shutdown_ev.wait()
++        await task
++
++
++def _open_pairing_window(state_db: StateDB, code: str = "ABCD-1234", ttl_seconds: int = 600) -> str:
++    sid = f"pair-{secrets.token_hex(8)}"
++    exp = (datetime.now(UTC) + timedelta(seconds=ttl_seconds)).isoformat()
++    state_db.create_pairing_session(
++        session_id=sid,
++        code_digest=hash_token(code, key=state_db.hmac_key),
++        expires_at=exp,
++    )
++    return code
++
++
++def _extract_csrf_token(html_body: str) -> str:
++    m = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_body)
++    assert m is not None, f"csrf_token missing in HTML: {html_body}"
++    return m.group(1)
++
++
++def _decode_mcp_body(resp: httpx.Response) -> dict[str, Any]:
++    ct = resp.headers.get("content-type", "")
++    if "text/event-stream" in ct:
++        for line in resp.text.splitlines():
++            if line.startswith("data:"):
++                payload = line[5:].strip()
++                if payload:
++                    obj = json.loads(payload)
++                    if isinstance(obj, dict) and ("result" in obj or "error" in obj):
++                        return obj
++        raise AssertionError(f"No JSON-RPC payload in SSE stream: {resp.text}")
++    obj2 = resp.json()
++    assert isinstance(obj2, dict)
++    return obj2
++
++
++@pytest.mark.asyncio
++async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    clear_quota_cache()
++    home = tmp_path / "home"
++    app_data = home / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    ws = tmp_path / "MeatloafBot"
++    ws.mkdir()
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("HOME", str(home))
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++
++    cfg = AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=True,
++        wait_seconds=8,
++        public_url="https://agy.hackedyour.info",
++        trusted_proxies=("127.0.0.1", "::1", "192.168.1.115"),
++    )
++
++    with tempfile.TemporaryDirectory(prefix="agyhttp-") as sdir:
++        sock = Path(sdir) / "http.sock"
++        daemon = RunnerDaemon(
++            cfg,
++            socket_path=sock,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=cli_db,
++            app_data_dir=app_data,
++            home_dir=home,
++            presence_dir=app_data / "presence",
++            skip_uid_check=True,
++        )
++        await daemon.start()
++        try:
++            rc = RunnerClient(sock)
++            app = create_http_app(
++                cfg,
++                public_url="https://agy.hackedyour.info",
++                trusted_proxies=("127.0.0.1", "::1", "192.168.1.115"),
++                runner_client=rc,
++                state_db=daemon.state_db,
++                agy_bin=(sys.executable, str(_FAKE_AGY)),
++                app_data_dir=app_data,
++            )
++            async with (
++                _lifespan_context(app),
++                httpx.AsyncClient(
++                    transport=httpx.ASGITransport(app=app, client=("192.168.1.115", 54321)),
++                    base_url="http://agy.hackedyour.info",
++                    headers={"X-Forwarded-Proto": "https", "X-Forwarded-For": "203.0.113.10"},
++                ) as client,
++            ):
++                # 1. Unauthenticated HEAD/GET/POST/DELETE/OPTIONS on /, /mcp, /sse
++                for path in ("/", "/mcp", "/sse"):
++                    opt = await client.options(
++                        path, headers={"Origin": "https://gemini.google.com"}
++                    )
++                    assert opt.status_code == 204
++                    assert "Mcp-Session-Id" in opt.headers["access-control-expose-headers"]
++                    for method in ("HEAD", "GET", "POST", "DELETE"):
++                        unauth = await client.request(method, path)
++                        assert unauth.status_code == 401
++                        assert (
++                            'resource_metadata="https://agy.hackedyour.info/.well-known/oauth-protected-resource"'
++                            in unauth.headers["www-authenticate"]
++                        )
++                        assert (
++                            "<https://agy.hackedyour.info/.well-known/oauth-protected-resource>;"
++                            ' rel="oauth-protected-resource"' in unauth.headers["link"]
++                        )
++
++                # 2. All 7 root + subpath .well-known discovery routes return 200 (zero 404s)
++                for prm_path in (
++                    "/.well-known/oauth-protected-resource",
++                    "/.well-known/oauth-protected-resource/mcp",
++                    "/mcp/.well-known/oauth-protected-resource",
++                ):
++                    prm = await client.get(prm_path)
++                    assert prm.status_code == 200
++                    assert prm.json()["resource"] == "https://agy.hackedyour.info/mcp"
++                    assert prm.json()["scopes_supported"] == ["agy:read", "agy:yolo"]
++
++                for as_path in (
++                    "/.well-known/oauth-authorization-server",
++                    "/.well-known/oauth-authorization-server/mcp",
++                    "/.well-known/openid-configuration",
++                    "/.well-known/openid-configuration/mcp",
++                ):
++                    asm = await client.get(as_path)
++                    assert asm.status_code == 200
++                    assert asm.json()["issuer"] == "https://agy.hackedyour.info"
++                    assert asm.json()["code_challenge_methods_supported"] == ["S256"]
++
++                # 3. Closed pairing window -> 403 on BOTH /oauth/register and /oauth/authorize
++                closed_dcr = await client.post(
++                    "/oauth/register",
++                    json={"client_name": "Gemini", "redirect_uris": _GEMINI_6_REDIRECT_URIS},
++                )
++                assert closed_dcr.status_code == 403
++                closed_auth = await client.get("/oauth/authorize?response_type=code&client_id=x")
++                assert closed_auth.status_code == 403
++
++                # 4. Open pairing window -> 6-URI Gemini DCR returns 201 Created
++                pair_code = _open_pairing_window(daemon.state_db, "PAIR-9999")
++                dcr = await client.post(
++                    "/oauth/register",
++                    json={
++                        "client_name": "Google Gemini Connected App",
++                        "redirect_uris": _GEMINI_6_REDIRECT_URIS,
++                    },
++                )
++                assert dcr.status_code == 201
++                dcr_json = dcr.json()
++                client_id = dcr_json["client_id"]
++                client_secret = dcr_json["client_secret"]
++                assert dcr_json["client_secret_expires_at"] == 0
++
++                # 5. GET -> POST /oauth/authorize with 1,500-byte state & S256 PKCE
++                # Use https:// base_url client so httpx cookie jar sends Secure __Host-agy_csrf
++                verifier = "v" * 64
++                challenge = compute_s256_challenge(verifier)
++                big_state = ("st+/%=" + ("A1b2_" * 300))[:1500]
++                assert len(big_state.encode("utf-8")) == 1500
++                redir_target = _GEMINI_6_REDIRECT_URIS[0]  # has ?keep=1&blank=
++
++                async with httpx.AsyncClient(
++                    transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 54322)),
++                    base_url="https://agy.hackedyour.info",
++                ) as tls_client:
++                    auth_get = await tls_client.get(
++                        "/oauth/authorize",
++                        params={
++                            "response_type": "code",
++                            "client_id": client_id,
++                            "redirect_uri": redir_target,
++                            "code_challenge": challenge,
++                            "code_challenge_method": "S256",
++                            "state": big_state,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                        },
++                    )
++                    assert auth_get.status_code == 200
++                    assert "__Host-agy_csrf" in auth_get.cookies
++                    csrf_tok = _extract_csrf_token(auth_get.text)
++
++                    # Missing/mismatched CSRF token returns 403 without consuming pairing session
++                    bad_csrf = await tls_client.post(
++                        "/oauth/authorize",
++                        data={
++                            "csrf_token": "wrong",
++                            "client_id": client_id,
++                            "redirect_uri": redir_target,
++                            "code_challenge": challenge,
++                            "code_challenge_method": "S256",
++                            "state": big_state,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                            "pairing_code": pair_code,
++                            "scope_yolo": "agy:yolo",
++                            "decision": "approve",
++                        },
++                    )
++                    assert bad_csrf.status_code == 403
++
++                    # Wrong pairing code returns 403 without consuming pairing session
++                    bad_pair = await tls_client.post(
++                        "/oauth/authorize",
++                        data={
++                            "csrf_token": csrf_tok,
++                            "client_id": client_id,
++                            "redirect_uri": redir_target,
++                            "code_challenge": challenge,
++                            "code_challenge_method": "S256",
++                            "state": big_state,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                            "pairing_code": "WRONG-0000",
++                            "scope_yolo": "agy:yolo",
++                            "decision": "approve",
++                        },
++                    )
++                    assert bad_pair.status_code == 403
++
++                    # Valid approval issues 302 with verbatim 1500-byte state & ?keep=1&blank=
++                    auth_post = await tls_client.post(
++                        "/oauth/authorize",
++                        data={
++                            "csrf_token": csrf_tok,
++                            "client_id": client_id,
++                            "redirect_uri": redir_target,
++                            "code_challenge": challenge,
++                            "code_challenge_method": "S256",
++                            "state": big_state,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                            "pairing_code": pair_code,
++                            "scope_yolo": "agy:yolo",
++                            "decision": "approve",
++                        },
++                    )
++                    assert auth_post.status_code == 302
++                    loc = auth_post.headers["location"]
++                    assert "?keep=1&blank=&code=" in loc
++                    loc_qs = dict(
++                        urllib.parse.parse_qsl(
++                            urllib.parse.urlsplit(loc).query, keep_blank_values=True
++                        )
++                    )
++                    assert loc_qs["keep"] == "1"
++                    assert loc_qs["blank"] == ""
++                    assert loc_qs["state"] == big_state
++                    auth_code = loc_qs["code"]
++
++                    # Pairing window is now automatically closed (consumed)
++                    assert (
++                        await tls_client.get(
++                            "/oauth/authorize",
++                            params={"response_type": "code", "client_id": client_id},
++                        )
++                    ).status_code == 403
++
++                    # 6. POST /oauth/token with S256 PKCE
++                    tok_resp = await tls_client.post(
++                        "/oauth/token",
++                        data={
++                            "grant_type": "authorization_code",
++                            "code": auth_code,
++                            "redirect_uri": redir_target,
++                            "client_id": client_id,
++                            "client_secret": client_secret,
++                            "code_verifier": verifier,
++                            "resource": "https://agy.hackedyour.info/mcp",
++                        },
++                    )
++                    assert tok_resp.status_code == 200
++                    tok_json = tok_resp.json()
++                    access_1 = tok_json["access_token"]
++                    refresh_1 = tok_json["refresh_token"]
++                    assert "agy:read" in tok_json["scope"] and "agy:yolo" in tok_json["scope"]
++
++                    # Replay of single-use auth_code fails closed with 400
++                    replay = await tls_client.post(
++                        "/oauth/token",
++                        data={
++                            "grant_type": "authorization_code",
++                            "code": auth_code,
++                            "redirect_uri": redir_target,
++                            "client_id": client_id,
++                            "client_secret": client_secret,
++                            "code_verifier": verifier,
++                        },
++                    )
++                    assert replay.status_code == 400
++
++                    # 7. Authenticated Streamable HTTP /mcp: HEAD, initialize (2026-07-28!),
++                    #    send_msg (new chat) -> send_msg_yolo (continue chat)
++                    mcp_headers = {
++                        "Authorization": f"Bearer {access_1}",
++                        "Accept": "application/json, text/event-stream",
++                    }
++                    head_ok = await tls_client.head("/mcp", headers=mcp_headers)
++                    assert head_ok.status_code == 200
++
++                    init_rpc = await tls_client.post(
++                        "/mcp",
++                        headers=mcp_headers,
++                        json={
++                            "jsonrpc": "2.0",
++                            "id": 1,
++                            "method": "initialize",
++                            "params": {
++                                "protocolVersion": "2026-07-28",
++                                "capabilities": {},
++                                "clientInfo": {"name": "gemini-app", "version": "1.0"},
++                            },
++                        },
++                    )
++                    assert init_rpc.status_code == 200
++                    mcp_sid = init_rpc.headers["mcp-session-id"]
++                    init_body = _decode_mcp_body(init_rpc)
++                    assert init_body["result"]["protocolVersion"] == "2026-07-28"
++
++                    sess_headers = {
++                        **mcp_headers,
++                        "Mcp-Session-Id": mcp_sid,
++                        "MCP-Protocol-Version": "2026-07-28",
++                    }
++                    notif = await tls_client.post(
++                        "/mcp",
++                        headers=sess_headers,
++                        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
++                    )
++                    assert notif.status_code in (200, 202)
++
++                    call_low = await tls_client.post(
++                        "/mcp",
++                        headers=sess_headers,
++                        json={
++                            "jsonrpc": "2.0",
++                            "id": 2,
++                            "method": "tools/call",
++                            "params": {
++                                "name": "send_msg",
++                                "arguments": {"message": "Plan via HTTP MCP"},
++                            },
++                        },
++                    )
++                    assert call_low.status_code == 200
++                    low_body = _decode_mcp_body(call_low)
++                    low_text = low_body["result"]["content"][0]["text"]
++                    assert "mode=plan" in low_text
++                    conv_m = re.search(r"\(UUID: ([0-9a-f-]{36})\)", low_text)
++                    assert conv_m is not None
++                    shared_uuid = conv_m.group(1)
++
++                    call_yolo = await tls_client.post(
++                        "/mcp",
++                        headers=sess_headers,
++                        json={
++                            "jsonrpc": "2.0",
++                            "id": 3,
++                            "method": "tools/call",
++                            "params": {
++                                "name": "send_msg_yolo",
++                                "arguments": {
++                                    "conversation_id": shared_uuid,
++                                    "message": "Execute via HTTP YOLO",
++                                },
++                            },
++                        },
++                    )
++                    assert call_yolo.status_code == 200
++                    yolo_body = _decode_mcp_body(call_yolo)
++                    assert "skip_perms=True" in yolo_body["result"]["content"][0]["text"]
++
++                    # 8. Persistent Linking refresh_token preserves IDENTICAL refresh_token string
++                    basic_b64 = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode(
++                        "ascii"
++                    )
++                    ref_resp = await tls_client.post(
++                        "/oauth/token",
++                        headers={"Authorization": f"Basic {basic_b64}"},
++                        data={"grant_type": "refresh_token", "refresh_token": refresh_1},
++                    )
++                    assert ref_resp.status_code == 200
++                    ref_json = ref_resp.json()
++                    assert ref_json["refresh_token"] == refresh_1
++                    access_2 = ref_json["access_token"]
++                    assert access_2 != access_1
++
++                    # CLI `auth list` shows active client without leaking secrets
++                    assert cli.main(["auth", "list"]) == 0
++
++                    # 9. RFC 7009 /oauth/revoke revokes refresh_token AND sibling access tokens
++                    rev = await tls_client.post(
++                        "/oauth/revoke",
++                        data={
++                            "token": refresh_1,
++                            "client_id": client_id,
++                            "client_secret": client_secret,
++                        },
++                    )
++                    assert rev.status_code == 200
++                    assert (
++                        await tls_client.head(
++                            "/mcp", headers={"Authorization": f"Bearer {access_2}"}
++                        )
++                    ).status_code == 401
++        finally:
++            await daemon.stop()
++
++
++@pytest.mark.asyncio
++async def test_oauth21_adversarial_security_boundaries_and_cimd_ssrf(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    cfg = AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=False,  # Also verify --no-yolo scope filtering in discovery & tokens!
++        public_url="https://agy.example.com",
++        trusted_proxies=("127.0.0.1",),
++    )
++
++    # 1. DCR redirect_uri allowlist negative tests (spoofed domains, fragments, userinfo, traversal)
++    valid_extra = [
++        "https://claude.ai/api/mcp/auth_callback",
++        "https://webui.example.com/oauth/clients/agy/callback",
++        "https://webui.example.com/api/v1/auths/oauth/callback",
++        "http://localhost:3000/callback",
++        "http://127.0.0.1:8080/cb",
++    ]
++    assert len(validate_redirect_uri_list(valid_extra)) == 5
++    for bad_uri in [
++        " https://claude.ai/api/mcp/auth_callback ",
++        "https://claude.ai/api/mcp/auth_callback#frag",
++        "https://user:pw@claude.ai/api/mcp/auth_callback",
++        "https://claude.ai/api/mcp/..\\evil",
++        "https://claude.ai/api/mcp/../evil",
++        "https://evilgoogleusercontent.com/r/1",
++        "https://oauth-redirect.googleusercontent.com.evil.com/r/1",
++        "http://127.0.0.1.evil.com/cb",
++        "http://claude.ai/api/mcp/auth_callback",
++        "https://claude.ai:8443/api/mcp/auth_callback",
++        "javascript:alert(1)",
++        "ftp://localhost/cb",
++        "https:///nohost",
++    ]:
++        with pytest.raises(OAuthFlowError):
++            validate_redirect_uri(bad_uri, public_issuer="https://agy.example.com")
++    with pytest.raises(OAuthFlowError):
++        validate_redirect_uri_list([])
++    with pytest.raises(OAuthFlowError):
++        validate_redirect_uri_list([f"http://localhost:{8000 + i}/cb" for i in range(17)])
++    with pytest.raises(ValueError, match="Invalid public_url"):
++        normalize_public_issuer("ftp://bad")
++
++    # 2. DNS-pinned CIMD SSRF defenses (loopback, 169.254.169.254, IPv4-mapped IPv6, RFC1918,
++    #    multi-record poisoning, 302 redirect, >64 KiB body, mismatched client_id, http://)
++    def _res(ips: list[str]) -> Any:
++        def _fn(host: str, port: int, type: int = 0) -> list[Any]:
++            del host, type
++            return [
++                (
++                    socket.AF_INET6 if ":" in ip else socket.AF_INET,
++                    socket.SOCK_STREAM,
++                    6,
++                    "",
++                    (ip, port),
++                )
++                for ip in ips
++            ]
++
++        return _fn
++
++    for bad_cimd_url, ips in [
++        ("http://client.example/meta.json", ["93.184.216.34"]),
++        ("https://client.example/meta.json#f", ["93.184.216.34"]),
++        ("https://u:p@client.example/meta.json", ["93.184.216.34"]),
++        ("https://loop.example/meta.json", ["127.0.0.1"]),
++        ("https://meta.example/meta.json", ["169.254.169.254"]),
++        ("https://v6meta.example/meta.json", ["fd00:ec2::254"]),
++        ("https://mapped.example/meta.json", ["::ffff:169.254.169.254"]),
++        ("https://rfc1918.example/meta.json", ["192.168.1.50"]),
++        ("https://multi.example/meta.json", ["93.184.216.34", "10.0.0.1"]),
++        ("https://empty.example/meta.json", []),
++    ]:
++        with pytest.raises(OAuthFlowError):
++            await fetch_cimd_client(bad_cimd_url, resolver=_res(ips))
++
++    # 302 redirect, >64 KiB body, and mismatched client_id rejected; valid public CIMD succeeds
++    cimd_url = "https://app.example.org/oauth/client-metadata.json"
++
++    def _cimd_handler(req: httpx.Request) -> httpx.Response:
++        if req.url.path.endswith("redir.json"):
++            return httpx.Response(302, headers={"Location": "http://127.0.0.1/x"})
++        if req.url.path.endswith("huge.json"):
++            return httpx.Response(200, content=b"x" * 70_000)
++        if req.url.path.endswith("mismatch.json"):
++            return httpx.Response(
++                200,
++                json={"client_id": "https://other.example/x", "redirect_uris": valid_extra[:1]},
++            )
++        return httpx.Response(
++            200,
++            json={
++                "client_id": cimd_url,
++                "client_name": "CIMD App",
++                "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
++            },
++        )
++
++    mock_tr = httpx.MockTransport(_cimd_handler)
++    for bad_path in ("redir.json", "huge.json", "mismatch.json"):
++        with pytest.raises(OAuthFlowError):
++            await fetch_cimd_client(
++                f"https://app.example.org/{bad_path}",
++                resolver=_res(["93.184.216.34"]),
++                transport=mock_tr,
++            )
++    cimd_ok = await fetch_cimd_client(
++        cimd_url,
++        resolver=_res(["93.184.216.34"]),
++        transport=mock_tr,
++    )
++    assert cimd_ok.client_id == cimd_url
++
++    # 3. Host spoofing, untrusted X-Forwarded-Proto, bad Origin, plain PKCE, >4096 state,
++    #    >64 KiB chunked body, wrong RFC 8707 resource, deny button, rate limiter, CLI auth revoke
++    limiter = SlidingWindowRateLimiter(max_keys=2)
++    assert limiter.allow("b", "1.1.1.1", limit=1) is True
++    assert limiter.allow("b", "1.1.1.1", limit=1) is False
++    assert limiter.allow("b", "2.2.2.2", limit=1) is True
++    assert limiter.allow("b", "3.3.3.3", limit=1) is True  # Evicts oldest LRU key cleanly
++
++    with StateDB(cfg.state_db_path) as sdb, tempfile.TemporaryDirectory(prefix="agys2-") as sdir:
++        app = create_http_app(
++            cfg,
++            public_url="https://agy.example.com",
++            trusted_proxies=("127.0.0.1",),
++            runner_client=RunnerClient(Path(sdir) / "dead.sock"),
++            state_db=sdb,
++            cimd_resolver=_res(["93.184.216.34"]),
++            cimd_transport=mock_tr,
++        )
++        async with _lifespan_context(app):
++            # Untrusted peer sending X-Forwarded-Proto -> 400
++            async with httpx.AsyncClient(
++                transport=httpx.ASGITransport(app=app, client=("198.51.100.9", 40000)),
++                base_url="https://agy.example.com",
++            ) as untrusted_cl:
++                r_xfp = await untrusted_cl.get(
++                    "/.well-known/oauth-protected-resource",
++                    headers={"X-Forwarded-Proto": "https"},
++                )
++                assert r_xfp.status_code == 400
++
++                # Host spoofing -> 421
++                r_host = await untrusted_cl.get(
++                    "/.well-known/oauth-protected-resource",
++                    headers={"Host": "evil-rebind.attacker.tld"},
++                )
++                assert r_host.status_code == 421
++
++                # Bad browser Origin -> 403
++                r_orig = await untrusted_cl.get(
++                    "/.well-known/oauth-protected-resource",
++                    headers={"Origin": "https://evil.attacker.tld"},
++                )
++                assert r_orig.status_code == 403
++
++            async with httpx.AsyncClient(
++                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 40001)),
++                base_url="https://agy.example.com",
++            ) as cl:
++                # --no-yolo omits agy:yolo from discovery metadata
++                prm = await cl.get("/.well-known/oauth-protected-resource")
++                assert prm.json()["scopes_supported"] == ["agy:read"]
++
++                _open_pairing_window(sdb, "CODE-1111")
++
++                # > 64 KiB body on /oauth/register -> 413 (both Content-Length and chunked stream)
++                too_big = await cl.post("/oauth/register", content=b"{" + (b"a" * 70_000))
++                assert too_big.status_code == 413
++
++                async def _chunked_gen() -> AsyncIterator[bytes]:
++                    for _ in range(8):
++                        yield b"x" * 10_000
++
++                chunked_big = await cl.post("/oauth/token", content=_chunked_gen())
++                assert chunked_big.status_code == 413
++
++                # CIMD client_id authorization + plain PKCE rejection + >4096 state + bad resource
++                verifier = "w" * 64
++                challenge = compute_s256_challenge(verifier)
++                redir = "https://claude.ai/api/mcp/auth_callback"
++
++                plain_pkce = await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "plain",
++                    },
++                )
++                assert plain_pkce.status_code == 400
++
++                # Boundary: 1,450-byte state passes; 4,097-byte state fails with 400
++                state_1450 = "s" * 1450
++                ok_1450 = await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "state": state_1450,
++                    },
++                )
++                assert ok_1450.status_code == 200
++                csrf_1450 = _extract_csrf_token(ok_1450.text)
++
++                # User clicks Deny -> 302 error=access_denied without consuming pairing session
++                deny_resp = await cl.post(
++                    "/oauth/authorize",
++                    data={
++                        "csrf_token": csrf_1450,
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "state": state_1450,
++                        "resource": "https://agy.example.com/mcp",
++                        "decision": "deny",
++                    },
++                )
++                assert deny_resp.status_code == 302
++                assert "error=access_denied" in deny_resp.headers["location"]
++
++                oversized_state = await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "state": "s" * 4097,
++                    },
++                )
++                assert oversized_state.status_code == 400
++
++                bad_aud = await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "resource": "https://foreign.example/mcp",
++                    },
++                )
++                assert bad_aud.status_code == 400
++
++                # Approve CIMD client, test wrong code_verifier, then succeed & test CLI auth revoke
++                approve = await cl.post(
++                    "/oauth/authorize",
++                    headers={"Origin": "https://agy.example.com"},
++                    data={
++                        "csrf_token": csrf_1450,
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "state": state_1450,
++                        "resource": "https://agy.example.com/mcp",
++                        "pairing_code": "CODE-1111",
++                        "decision": "approve",
++                    },
++                )
++                assert approve.status_code == 302
++                code_cimd = dict(
++                    urllib.parse.parse_qsl(urllib.parse.urlsplit(approve.headers["location"]).query)
++                )["code"]
++
++                # Wrong verifier fails (and consumes single-use code!)
++                wrong_ver = await cl.post(
++                    "/oauth/token",
++                    data={
++                        "grant_type": "authorization_code",
++                        "code": code_cimd,
++                        "redirect_uri": redir,
++                        "client_id": cimd_url,
++                        "code_verifier": "z" * 64,
++                    },
++                )
++                assert wrong_ver.status_code == 400
++
++                # Mint fresh code via second pairing session, exchange, and revoke via CLI
++                _open_pairing_window(sdb, "CODE-2222")
++                g2 = await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                    },
++                )
++                p2 = await cl.post(
++                    "/oauth/authorize",
++                    data={
++                        "csrf_token": _extract_csrf_token(g2.text),
++                        "client_id": cimd_url,
++                        "redirect_uri": redir,
++                        "code_challenge": challenge,
++                        "code_challenge_method": "S256",
++                        "resource": "https://agy.example.com/mcp",
++                        "pairing_code": "CODE-2222",
++                        "decision": "approve",
++                    },
++                )
++                code2 = dict(
++                    urllib.parse.parse_qsl(urllib.parse.urlsplit(p2.headers["location"]).query)
++                )["code"]
++                tok2 = await cl.post(
++                    "/oauth/token",
++                    data={
++                        "grant_type": "authorization_code",
++                        "code": code2,
++                        "redirect_uri": redir,
++                        "client_id": cimd_url,
++                        "code_verifier": verifier,
++                    },
++                )
++                assert tok2.status_code == 200
++                cimd_access = tok2.json()["access_token"]
++                assert (
++                    await cl.head("/mcp", headers={"Authorization": f"Bearer {cimd_access}"})
++                ).status_code == 200
++
++                # CLI `mcp-agy-link auth revoke <client_id>` revokes immediately on live app
++                assert cli.main(["auth", "revoke", cimd_url]) == 0
++                assert (
++                    await cl.head("/mcp", headers={"Authorization": f"Bearer {cimd_access}"})
++                ).status_code == 401
++
++
++@pytest.mark.asyncio
++async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    """Exercise remaining error, edge, migration, and security branches."""
++    import sqlite3
++
++    from mcp.server.auth.provider import AuthorizationParams, RegistrationError, TokenError
++    from mcp.shared.auth import OAuthClientInformationFull
++    from pydantic import AnyUrl
++
++    from mcp_agy_link.mcp_server.http_app import (
++        _host_matches_issuer,
++        _ip_is_trusted,
++        _origin_is_allowed,
++        _parse_trusted_networks,
++    )
++    from mcp_agy_link.oauth.endpoints import AgyOAuthProvider
++
++    # 1. Helper branch checks in http_app.py
++    nets = _parse_trusted_networks(["", "  ", "10.0.0.0/8", "::ffff:127.0.0.1", "::1"])
++    assert len(nets) == 3
++    assert _ip_is_trusted("not-an-ip", nets) is False
++    assert _ip_is_trusted("::ffff:127.0.0.1", nets) is True
++    assert _host_matches_issuer("", "https://agy.example.com") is False
++    assert _host_matches_issuer("agy.example.com:443", "https://agy.example.com") is True
++    assert _host_matches_issuer("agy.example.com", "https://agy.example.com:443") is True
++    assert _origin_is_allowed("", "http://127.0.0.1:8787") is False
++    assert _origin_is_allowed("null", "http://127.0.0.1:8787") is False
++    assert _origin_is_allowed("http://localhost:3000", "http://127.0.0.1:8787") is True
++    assert _origin_is_allowed("ftp://localhost:3000", "http://127.0.0.1:8787") is False
++
++    # 2. Legacy StateDB schema migration & OAuth/pairing edge cases
++    legacy_db_path = tmp_path / "legacy" / "state.db"
++    legacy_db_path.parent.mkdir(parents=True)
++    raw_conn = sqlite3.connect(legacy_db_path)
++    raw_conn.executescript(
++        """
++        CREATE TABLE jobs (
++            job_id TEXT PRIMARY KEY, conversation_uuid TEXT, title TEXT NOT NULL,
++            pathway TEXT NOT NULL, status TEXT NOT NULL, project TEXT,
++            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error_message TEXT
++        );
++        CREATE TABLE queued_turns (
++            turn_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, conversation_uuid TEXT,
++            message TEXT NOT NULL, pathway TEXT NOT NULL, project TEXT, created_at TEXT NOT NULL
++        );
++        CREATE TABLE oauth_clients (
++            client_id TEXT PRIMARY KEY, client_name TEXT NOT NULL,
++            redirect_uris TEXT NOT NULL, scopes TEXT NOT NULL, created_at TEXT NOT NULL
++        );
++        CREATE TABLE oauth_tokens (
++            token_digest TEXT PRIMARY KEY, client_id TEXT NOT NULL,
++            scopes TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT NOT NULL
++        );
++        """
++    )
++    raw_conn.commit()
++    raw_conn.close()
++
++    with StateDB(legacy_db_path) as mdb:
++        # Columns migrated cleanly
++        mdb.upsert_oauth_client(
++            client_id="c1",
++            client_name="Client 1",
++            redirect_uris='["http://127.0.0.1:9000/cb"]',
++            scopes="agy:read",
++        )
++        assert mdb.list_oauth_clients()[0]["client_id"] == "c1"
++        past_iso = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
++        fut_iso = (datetime.now(UTC) + timedelta(seconds=600)).isoformat()
++        mdb.store_oauth_auth_code(
++            code_digest="exp-code",
++            client_id="c1",
++            redirect_uri="http://127.0.0.1:9000/cb",
++            code_challenge="a" * 43,
++            scopes="agy:read",
++            resource_aud="http://127.0.0.1:8787/mcp",
++            expires_at=past_iso,
++        )
++        assert mdb.consume_oauth_auth_code("exp-code") is None
++        assert mdb.consume_oauth_auth_code("missing-code") is None
++
++        mdb.store_oauth_token_digest(
++            token_digest="single-tok",
++            client_id="c1",
++            scopes="agy:read",
++            expires_at=fut_iso,
++            grant_id=None,
++        )
++        assert mdb.revoke_oauth_token_digest("unknown-tok") is False
++        assert mdb.revoke_oauth_token_digest("single-tok", expected_client_id="other") is False
++        assert mdb.revoke_oauth_token_digest("single-tok", expected_client_id="c1") is True
++
++        mdb.create_pairing_session(session_id="bad-exp", code_digest="d1", expires_at="not-iso")
++        mdb.create_pairing_session(session_id="old-exp", code_digest="d2", expires_at=past_iso)
++        assert mdb.has_active_pairing_session() is False
++        assert mdb.verify_and_consume_any_pairing_code("ANY") is False
++        assert mdb.revoke_oauth_client("--all") == 1
++
++    # 3. Direct AgyOAuthProvider & validate_redirect_uri / fetch_cimd_client edge branches
++    with pytest.raises(OAuthFlowError):
++        validate_redirect_uri("https://claude.ai/api/mcp/auth_callback\x00")
++    with pytest.raises(OAuthFlowError):
++        validate_redirect_uri("https://claude.ai:99999/api/mcp/auth_callback")
++    assert (
++        validate_redirect_uri(
++            "https://agy.example.com:8443/oauth/callback",
++            public_issuer="https://agy.example.com:8443",
++        )
++        == "https://agy.example.com:8443/oauth/callback"
++    )
++    deduped = validate_redirect_uri_list(["http://127.0.0.1:8080/cb", "http://127.0.0.1:8080/cb"])
++    assert deduped == ["http://127.0.0.1:8080/cb"]
++
++    def _oserr_res(host: str, port: int, type: int = 0) -> list[Any]:
++        del host, port, type
++        raise socket.gaierror("boom")
++
++    def _sixtofour_res(host: str, port: int, type: int = 0) -> list[Any]:
++        del host, type
++        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2002:7f00:1::1", port))]
++
++    with pytest.raises(OAuthFlowError):
++        await fetch_cimd_client("https://x.example/c.json", resolver=_oserr_res)
++    with pytest.raises(OAuthFlowError):
++        await fetch_cimd_client("https://x.example/c.json", resolver=_sixtofour_res)
++    with pytest.raises(OAuthFlowError):
++        await fetch_cimd_client("https:///c.json", resolver=_sixtofour_res)
++
++    def _bad_cimd_tr(req: httpx.Request) -> httpx.Response:
++        if req.url.path.endswith("badjson"):
++            return httpx.Response(200, content=b"{not-json")
++        return httpx.Response(
++            200,
++            json={"client_id": "https://x.example/baduris", "redirect_uris": "not-a-list"},
++        )
++
++    def _pub_v6_res(host: str, port: int, type: int = 0) -> list[Any]:
++        del host, type
++        return [
++            (
++                socket.AF_INET6,
++                socket.SOCK_STREAM,
++                6,
++                "",
++                ("2606:2800:220:1:248:1893:25c8:1946", port),
++            )
++        ]
++
++    for p in ("badjson", "baduris"):
++        with pytest.raises(OAuthFlowError):
++            await fetch_cimd_client(
++                f"https://x.example/{p}",
++                resolver=_pub_v6_res,
++                transport=httpx.MockTransport(_bad_cimd_tr),
++            )
++
++    ws = tmp_path / "ws2"
++    ws.mkdir()
++    state_dir = tmp_path / "state2" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache2" / "mcp-agy-link" / "acp-logs"
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state2"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache2"))
++    home = tmp_path / "home2"
++    app_data = home / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    monkeypatch.setenv("HOME", str(home))
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(app_data / "conversation_summaries.db"))
++
++    cfg = AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=True,
++        public_url="http://127.0.0.1:8787",
++        trusted_proxies=("127.0.0.1",),
++    )
++
++    with StateDB(cfg.state_db_path) as db2:
++        prov = AgyOAuthProvider(cfg, db2, public_issuer="http://127.0.0.1:8787")
++        assert prov.raw_redirect_uris_for("unknown") == ()
++        assert await prov.get_client("unknown") is None
++        assert await prov.get_client("https://closed.example/c.json") is None
++        assert prov.verify_client_secret("unknown", "sec") is False
++
++        with pytest.raises(RegistrationError):
++            await prov.register_client(
++                OAuthClientInformationFull(
++                    client_id=None,
++                    redirect_uris=[AnyUrl("http://127.0.0.1:9000/cb")],
++                )
++            )
++
++        c_sec = OAuthClientInformationFull(
++            client_id="sec-client",
++            client_secret="top-secret",  # noqa: S106
++            client_name="Sec",
++            redirect_uris=[AnyUrl("http://127.0.0.1:9000/cb")],
++        )
++        await prov.register_client(c_sec)
++        prov._raw_redirect_cache.clear()
++        assert prov.raw_redirect_uris_for("sec-client") == ("http://127.0.0.1:9000/cb",)
++        assert prov.verify_client_secret("sec-client", None) is False
++        assert prov.verify_client_secret("sec-client", "wrong") is False
++        assert prov.verify_client_secret("sec-client", "top-secret") is True
++
++        # Direct provider.authorize, load/exchange errors, expired tokens, revoke_token
++        no_id_client = OAuthClientInformationFull(
++            client_id=None,
++            redirect_uris=[AnyUrl("http://127.0.0.1:9000/cb")],
++        )
++        params = AuthorizationParams(
++            state="st1",
++            scopes=["agy:read"],
++            code_challenge="c" * 43,
++            redirect_uri=AnyUrl("http://127.0.0.1:9000/cb"),
++            redirect_uri_provided_explicitly=True,
++        )
++        with pytest.raises(OAuthFlowError):
++            await prov.authorize(no_id_client, params)
++        redir_url = await prov.authorize(c_sec, params)
++        assert "state=st1" in redir_url
++        assert await prov.load_authorization_code(c_sec, "") is None
++        with pytest.raises(TokenError):
++            code_obj = await prov.load_authorization_code(
++                c_sec,
++                dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(redir_url).query))["code"],
++            )
++            assert code_obj is not None
++            await prov.exchange_authorization_code(no_id_client, code_obj)
++
++        # Mint real token pair, then test refresh & access token edge branches
++        redir_url2 = await prov.authorize(
++            c_sec,
++            AuthorizationParams(
++                state=None,
++                scopes=["agy:read"],
++                code_challenge="c" * 43,
++                redirect_uri=AnyUrl("http://127.0.0.1:9000/cb"),
++                redirect_uri_provided_explicitly=True,
++            ),
++        )
++        c2_obj = await prov.load_authorization_code(
++            c_sec,
++            dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(redir_url2).query))["code"],
++        )
++        assert c2_obj is not None
++        tok_pair = await prov.exchange_authorization_code(c_sec, c2_obj)
++        assert tok_pair.refresh_token is not None
++        assert await prov.load_refresh_token(c_sec, "") is None
++        assert await prov.load_refresh_token(c_sec, tok_pair.access_token) is None
++        other_client = OAuthClientInformationFull(
++            client_id="other-id",
++            redirect_uris=[AnyUrl("http://127.0.0.1:9000/cb")],
++        )
++        assert await prov.load_refresh_token(other_client, tok_pair.refresh_token) is None
++        rt_loaded = await prov.load_refresh_token(c_sec, tok_pair.refresh_token)
++        assert rt_loaded is not None
++        with pytest.raises(TokenError):
++            await prov.exchange_refresh_token(no_id_client, rt_loaded, [])
++        with pytest.raises(TokenError):
++            await prov.exchange_refresh_token(c_sec, rt_loaded, ["agy:yolo"])
++
++        # Expired & mismatched-audience access/refresh tokens + token lacking agy:read scope
++        past = (datetime.now(UTC) - timedelta(seconds=10)).isoformat()
++        fut = (datetime.now(UTC) + timedelta(seconds=600)).isoformat()
++        db2.store_oauth_token_digest(
++            token_digest=hash_token("exp-rt", key=db2.hmac_key),
++            client_id="sec-client",
++            scopes="agy:read",
++            token_type="refresh",  # noqa: S106
++            expires_at=past,
++        )
++        assert await prov.load_refresh_token(c_sec, "exp-rt") is None
++        db2.store_oauth_token_digest(
++            token_digest=hash_token("exp-at", key=db2.hmac_key),
++            client_id="sec-client",
++            scopes="agy:read",
++            token_type="access",  # noqa: S106
++            expires_at=past,
++        )
++        assert await prov.load_access_token("") is None
++        assert await prov.load_access_token("exp-at") is None
++        db2.store_oauth_token_digest(
++            token_digest=hash_token("bad-aud-at", key=db2.hmac_key),
++            client_id="sec-client",
++            scopes="agy:read",
++            token_type="access",  # noqa: S106
++            resource_aud="https://other.example/mcp",
++            expires_at=fut,
++        )
++        assert await prov.load_access_token("bad-aud-at") is None
++        db2.store_oauth_token_digest(
++            token_digest=hash_token("yolo-only-at", key=db2.hmac_key),
++            client_id="sec-client",
++            scopes="agy:yolo",
++            token_type="access",  # noqa: S106
++            resource_aud="http://127.0.0.1:8787/mcp",
++            expires_at=fut,
++        )
++        at_loaded = await prov.load_access_token(tok_pair.access_token)
++        assert at_loaded is not None
++        await prov.revoke_token(at_loaded)
++
++    # 4. Managed create_http_app (runner_client=None, state_db=None) + HTTP error branches
++    with tempfile.TemporaryDirectory(prefix="agymgd-") as sdir:
++        managed_app = create_http_app(
++            cfg,
++            bind_host="127.0.0.1",
++            bind_port=8787,
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            app_data_dir=app_data,
++            socket_path=Path(sdir) / "mgd.sock",
++            skip_uid_check=True,
++        )
++        async with (
++            _lifespan_context(managed_app),
++            httpx.AsyncClient(
++                transport=httpx.ASGITransport(app=managed_app, client=("127.0.0.1", 41000)),
++                base_url="http://127.0.0.1:8787",
++            ) as cl,
++        ):
++            # Proxy firewall branches: invalid X-Forwarded-Proto, X-Forwarded-Host, all-trusted XFF,
++            # cross-origin POST /oauth/authorize, OPTIONS without Origin, 403 insufficient_scope
++            assert (
++                await cl.get(
++                    "/.well-known/oauth-protected-resource",
++                    headers={"X-Forwarded-Proto": "gopher"},
++                )
++            ).status_code == 400
++            assert (
++                await cl.get(
++                    "/.well-known/oauth-protected-resource",
++                    headers={
++                        "X-Forwarded-Host": "127.0.0.1:8787",
++                        "X-Forwarded-For": "127.0.0.1",
++                    },
++                )
++            ).status_code == 200
++            assert (await cl.options("/mcp")).status_code == 204
++            assert (
++                await cl.post(
++                    "/oauth/authorize",
++                    headers={"Origin": "https://gemini.google.com"},
++                )
++            ).status_code == 403
++            assert (
++                await cl.head("/mcp", headers={"Authorization": "Bearer yolo-only-at"})
++            ).status_code == 403
++            assert (
++                await cl.get("/mcp", headers={"Authorization": "Bearer yolo-only-at"})
++            ).status_code == 403
++
++            # Open pairing window for route-level validation branches
++            with StateDB(cfg.state_db_path) as sdb3:
++                _open_pairing_window(sdb3, "PAIR-3333")
++                _open_pairing_window(sdb3, "PAIR-4444")
++
++            # Content-Length validation errors (malformed & negative)
++            assert (
++                await cl.post(
++                    "/oauth/register",
++                    content=b"{}",
++                    headers={"Content-Length": "not-int"},
++                )
++            ).status_code == 400
++
++            # /oauth/register malformed JSON, non-dict, bad URIs, bad auth_method, none auth
++            assert (await cl.post("/oauth/register", content=b"{bad")).status_code == 400
++            assert (await cl.post("/oauth/register", json=[1, 2])).status_code == 400
++            assert (
++                await cl.post("/oauth/register", json={"redirect_uris": "bad"})
++            ).status_code == 400
++            assert (
++                await cl.post(
++                    "/oauth/register",
++                    json={
++                        "redirect_uris": ["http://127.0.0.1:9001/cb"],
++                        "token_endpoint_auth_method": "private_key_jwt",
++                    },
++                )
++            ).status_code == 400
++            pub_reg = await cl.post(
++                "/oauth/register",
++                json={
++                    "client_name": "Public CLI",
++                    "redirect_uris": ["http://127.0.0.1:9001/cb"],
++                    "token_endpoint_auth_method": "none",
++                },
++            )
++            assert pub_reg.status_code == 201
++            pub_cid = pub_reg.json()["client_id"]
++            assert "client_secret" not in pub_reg.json()
++
++            multi_reg = await cl.post(
++                "/oauth/register",
++                json={
++                    "client_name": "Multi URI",
++                    "redirect_uris": [
++                        "http://127.0.0.1:9001/cb",
++                        "http://127.0.0.1:9002/cb",
++                    ],
++                },
++            )
++            multi_cid = multi_reg.json()["client_id"]
++
++            # GET /oauth/authorize errors & omitted single redirect_uri + http agy_csrf cookie
++            verifier = "k" * 64
++            cc = compute_s256_challenge(verifier)
++            assert (
++                await cl.get("/oauth/authorize", params={"response_type": "token"})
++            ).status_code == 400
++            assert (
++                await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": pub_cid,
++                        "code_challenge": cc,
++                        "code_challenge_method": "S256",
++                        "state": "bad\r\nstate",
++                    },
++                )
++            ).status_code == 400
++            assert (
++                await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": "unknown-cid",
++                        "code_challenge": cc,
++                        "code_challenge_method": "S256",
++                    },
++                )
++            ).status_code == 400
++            assert (
++                await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": multi_cid,
++                        "code_challenge": cc,
++                        "code_challenge_method": "S256",
++                    },
++                )
++            ).status_code == 400
++            assert (
++                await cl.get(
++                    "/oauth/authorize",
++                    params={
++                        "response_type": "code",
++                        "client_id": pub_cid,
++                        "redirect_uri": "http://127.0.0.1:9999/wrong",
++                        "code_challenge": cc,
++                        "code_challenge_method": "S256",
++                    },
++                )
++            ).status_code == 400
++
++            g_ok = await cl.get(
++                "/oauth/authorize",
++                params={
++                    "response_type": "code",
++                    "client_id": pub_cid,
++                    "code_challenge": cc,
++                    "code_challenge_method": "S256",
++                },
++            )
++            assert g_ok.status_code == 200
++            assert "agy_csrf" in g_ok.cookies
++            csrf_pub = _extract_csrf_token(g_ok.text)
++
++            # POST /oauth/authorize without cookie -> 403
++            async with httpx.AsyncClient(
++                transport=httpx.ASGITransport(app=managed_app, client=("127.0.0.1", 41001)),
++                base_url="http://127.0.0.1:8787",
++            ) as nocookie_cl:
++                assert (
++                    await nocookie_cl.post("/oauth/authorize", data={"csrf_token": csrf_pub})
++                ).status_code == 403
++
++            p_ok = await cl.post(
++                "/oauth/authorize",
++                data={
++                    "csrf_token": csrf_pub,
++                    "client_id": pub_cid,
++                    "redirect_uri": "http://127.0.0.1:9001/cb",
++                    "code_challenge": cc,
++                    "code_challenge_method": "S256",
++                    "resource": "http://127.0.0.1:8787/mcp",
++                    "pairing_code": "PAIR-3333",
++                    "decision": "approve",
++                },
++            )
++            assert p_ok.status_code == 302
++            pub_code = dict(
++                urllib.parse.parse_qsl(urllib.parse.urlsplit(p_ok.headers["location"]).query)
++            )["code"]
++
++            # /oauth/token & /oauth/revoke credential and grant validation errors
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    headers={"Authorization": "Basic ***invalid***"},
++                    data={"grant_type": "authorization_code"},
++                )
++            ).status_code == 401
++            nocolon = base64.b64encode(b"justid").decode("ascii")
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    headers={"Authorization": f"Basic {nocolon}"},
++                    data={"grant_type": "authorization_code"},
++                )
++            ).status_code == 401
++            assert (await cl.post("/oauth/token", data={})).status_code == 401
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    data={"client_id": "sec-client", "client_secret": "wrong"},
++                )
++            ).status_code == 401
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    data={
++                        "client_id": pub_cid,
++                        "grant_type": "authorization_code",
++                        "code": pub_code,
++                        "code_verifier": "short",
++                    },
++                )
++            ).status_code == 400
++            # Mismatched redirect_uri consumes pub_code and returns 400
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    data={
++                        "client_id": pub_cid,
++                        "grant_type": "authorization_code",
++                        "code": pub_code,
++                        "redirect_uri": "http://127.0.0.1:9999/other",
++                        "code_verifier": verifier,
++                    },
++                )
++            ).status_code == 400
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    data={
++                        "client_id": pub_cid,
++                        "grant_type": "refresh_token",
++                        "refresh_token": "missing-rt",
++                    },
++                )
++            ).status_code == 400
++            assert (
++                await cl.post(
++                    "/oauth/token",
++                    data={"client_id": pub_cid, "grant_type": "client_credentials"},
++                )
++            ).status_code == 400
++
++            # /oauth/revoke auth failures & empty token 200
++            assert (await cl.post("/oauth/revoke", data={})).status_code == 401
++            assert (
++                await cl.post(
++                    "/oauth/revoke",
++                    data={"client_id": "sec-client", "client_secret": "wrong"},
++                )
++            ).status_code == 401
++            assert (await cl.post("/oauth/revoke", data={"client_id": pub_cid})).status_code == 200
++            assert cli.main(["auth", "revoke", "--all"]) == 0
++            assert cli.main(["auth", "list"]) == 0
+diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
+index dfc7e92..5c8489a 100644
+--- a/tests/unit/test_config_and_models.py
++++ b/tests/unit/test_config_and_models.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++import json
+ import subprocess
+ import sys
+ from pathlib import Path
+@@ -114,12 +115,51 @@ def test_cli_version_and_subcommand_stubs(
+     assert f"mcp-agy-link {__version__}" in captured.out
+ 
+     assert cli.main([]) == 2
+-    for sub in ("up", "pair", "auth"):
++    for sub in ("pair",):
+         rc = cli.main([sub])
+         assert rc == 1
+         err = capsys.readouterr().err
+         assert f"{sub}: not yet implemented" in err
+ 
++    # Verify `cli.main(["auth", ...])` and `cli.main(["up", ...])`
++    assert cli.main(["auth"]) == 2
++    capsys.readouterr()
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    assert cli.main(["auth", "list"]) == 0
++    assert "No registered" in capsys.readouterr().out
++    assert cli.main(["auth", "list", "--json"]) == 0
++    assert json.loads(capsys.readouterr().out) == []
++    assert cli.main(["auth", "revoke", "missing-id"]) == 1
++    capsys.readouterr()
++    assert cli.main(["auth", "revoke", "all"]) == 0
++    capsys.readouterr()
++
++    up_calls: list[tuple[str, int]] = []
++    monkeypatch.setattr(
++        "uvicorn.run",
++        lambda app, host, port, **_kw: up_calls.append((host, port)),
++    )
++    assert (
++        cli.main(
++            [
++                "up",
++                "--default-dir",
++                str(tmp_path),
++                "--public-url",
++                "https://agy.example.com",
++                "--bind",
++                "127.0.0.1",
++                "--port",
++                "8787",
++                "--trusted-proxy",
++                "127.0.0.1,192.168.1.115",
++            ]
++        )
++        == 0
++    )
++    assert up_calls == [("127.0.0.1", 8787)]
++
+     # Verify `cli.main(["stdio", ...])` wires run_stdio_server cleanly
+     stdio_calls: list[Path | None] = []
+ 
+diff --git a/tests/unit/test_doctor_cli.py b/tests/unit/test_doctor_cli.py
+index 0cfe068..c8a3820 100644
+--- a/tests/unit/test_doctor_cli.py
++++ b/tests/unit/test_doctor_cli.py
+@@ -160,7 +160,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
+     tmp_path: Path, capsys: pytest.CaptureFixture[str]
+ ) -> None:
+     assert main([]) == 2
+-    assert main(["up"]) == 1
++    assert main(["pair"]) == 1
+     _ = capsys.readouterr()
+ 
+     # 1. Real spawn OSError (non-executable file exists on disk -> PermissionError)
+diff --git a/tests/unit/test_mcp_tools_and_yolo_gate.py b/tests/unit/test_mcp_tools_and_yolo_gate.py
+index 6029e59..db8c042 100644
+--- a/tests/unit/test_mcp_tools_and_yolo_gate.py
++++ b/tests/unit/test_mcp_tools_and_yolo_gate.py
+@@ -574,11 +574,15 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
+                     {"message": "slow background turn", "wait_seconds": 0},
+                 )
+                 assert started.isError is False
+-                # Wait briefly for session_bound to bind UUID
+-                await asyncio.sleep(0.1)
++                # Deterministically wait until runnerd binds conversation_uuid to the RUNNING job
++                for _ in range(60):
++                    if sdb_emb.get_runner_telemetry().active_turns:
++                        break
++                    await asyncio.sleep(0.05)
++                assert len(sdb_emb.get_runner_telemetry().active_turns) == 1
+                 polled_conv = await cl.call_tool(
+                     "get_conversation",
+-                    {"conversation_id": "latest", "wait_seconds": 2},
++                    {"conversation_id": "latest", "wait_seconds": 5},
+                 )
+                 assert polled_conv.isError is False
+                 assert "prompt=slow background turn" in _extract_text(polled_conv)
+diff --git a/tests/unit/test_overlay_and_hook_guard.py b/tests/unit/test_overlay_and_hook_guard.py
+index 1d17574..807f491 100644
+--- a/tests/unit/test_overlay_and_hook_guard.py
++++ b/tests/unit/test_overlay_and_hook_guard.py
+@@ -402,7 +402,7 @@ def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture
+     capsys.readouterr()
+ 
+     # Unimplemented stub -> exit 1
+-    assert main(["auth"]) == 1
++    assert main(["pair"]) == 1
+     capsys.readouterr()
+ 
+     # Doctor subcommand

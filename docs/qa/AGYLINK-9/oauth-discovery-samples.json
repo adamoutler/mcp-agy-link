@@ -1,0 +1,76 @@
+{
+  "unauthenticated_mcp_head_401": {
+    "status_code": 401,
+    "www_authenticate": "Bearer error=\"invalid_token\", error_description=\"The access token is missing or invalid.\", resource_metadata=\"https://agy.hackedyour.info/.well-known/oauth-protected-resource\"",
+    "link": "<https://agy.hackedyour.info/.well-known/oauth-protected-resource>; rel=\"oauth-protected-resource\""
+  },
+  "rfc9728_oauth_protected_resource": {
+    "resource": "https://agy.hackedyour.info/mcp",
+    "authorization_servers": [
+      "https://agy.hackedyour.info"
+    ],
+    "scopes_supported": [
+      "agy:read",
+      "agy:yolo"
+    ],
+    "bearer_methods_supported": [
+      "header"
+    ],
+    "resource_name": "mcp-agy-link"
+  },
+  "rfc8414_oauth_authorization_server": {
+    "issuer": "https://agy.hackedyour.info",
+    "authorization_endpoint": "https://agy.hackedyour.info/oauth/authorize",
+    "token_endpoint": "https://agy.hackedyour.info/oauth/token",
+    "registration_endpoint": "https://agy.hackedyour.info/oauth/register",
+    "revocation_endpoint": "https://agy.hackedyour.info/oauth/revoke",
+    "logo_uri": "https://agy.hackedyour.info/assets/icon.svg",
+    "scopes_supported": [
+      "agy:read",
+      "agy:yolo"
+    ],
+    "response_types_supported": [
+      "code"
+    ],
+    "grant_types_supported": [
+      "authorization_code",
+      "refresh_token"
+    ],
+    "token_endpoint_auth_methods_supported": [
+      "client_secret_post",
+      "client_secret_basic",
+      "none"
+    ],
+    "revocation_endpoint_auth_methods_supported": [
+      "client_secret_post",
+      "client_secret_basic",
+      "none"
+    ],
+    "code_challenge_methods_supported": [
+      "S256"
+    ],
+    "client_id_metadata_document_supported": true
+  },
+  "persistent_linking_trace_redacted": {
+    "dcr_status": 201,
+    "client_id": "agy-client-e7fb46b50e78ed21294f792998f0e012",
+    "client_secret": "[REDACTED]",
+    "client_secret_expires_at": 0,
+    "redirect_uris_registered": 6,
+    "initial_token_grant": {
+      "token_type": "Bearer",
+      "expires_in": 3600,
+      "scope": "agy:read agy:yolo",
+      "access_token": "[REDACTED]",
+      "refresh_token_digest_prefix": "6c4eb8e198f22f2a"
+    },
+    "refresh_token_grant": {
+      "token_type": "Bearer",
+      "expires_in": 3600,
+      "scope": "agy:read agy:yolo",
+      "access_token": "[REDACTED-ROTATED-ACCESS]",
+      "refresh_token_digest_prefix": "6c4eb8e198f22f2a",
+      "refresh_token_non_rotating_identical": true
+    }
+  }
+}

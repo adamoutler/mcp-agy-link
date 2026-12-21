@@ -1,0 +1,212 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/gemini-agy-link/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/gemini-agy-link
+configfile: pyproject.toml
+testpaths: tests
+plugins: anyio-4.16.0, cov-7.1.0, asyncio-1.5.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 156 items
+
+tests/integration/test_http_mcp_and_oauth21.py::test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp PASSED [  0%]
+tests/integration/test_http_mcp_and_oauth21.py::test_oauth21_adversarial_security_boundaries_and_cimd_ssrf PASSED [  1%]
+tests/integration/test_http_mcp_and_oauth21.py::test_http_oauth_and_statedb_exhaustive_branch_matrix PASSED [  1%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_slash_command_escaping_and_prompt_prep PASSED [  2%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_spool_security_and_stale_socket_guard PASSED [  3%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_runnerd_shared_history_low_new_then_yolo_continue_and_webhook PASSED [  3%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision PASSED [  4%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_runnerd_wait_seconds_ack_cancel_active_and_queued PASSED [  5%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_acp_worker_and_daemon_branch_coverage PASSED [  5%]
+tests/integration/test_runnerd_lifecycle_and_locks.py::test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_reconcile PASSED [  6%]
+tests/unit/test_brain_fts5.py::test_sanitize_fts5_query_blocks_hostile_syntax_and_executes_on_live_sqlite PASSED [  7%]
+tests/unit/test_brain_fts5.py::test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref PASSED [  7%]
+tests/unit/test_brain_fts5.py::test_search_brain_real_161_and_1530_fallback_and_symlink_defenses PASSED [  8%]
+tests/unit/test_brain_fts5.py::test_brain_edge_cases_and_helpers PASSED  [  8%]
+tests/unit/test_catalog_and_resolver.py::test_discover_projects_extracts_flat_nested_active_and_skips_unsafe PASSED [  9%]
+tests/unit/test_catalog_and_resolver.py::test_resolve_workspace_normalization_fuzzy_and_errors PASSED [ 10%]
+tests/unit/test_catalog_and_resolver.py::test_open_readonly_summary_db_enforces_pragmas_symlink_rejection_and_wal PASSED [ 10%]
+tests/unit/test_catalog_and_resolver.py::test_list_conversations_161_and_1530_dedup_filters_and_state_overlay PASSED [ 11%]
+tests/unit/test_catalog_and_resolver.py::test_resolve_conversation_precedence_ambiguity_and_mismatch PASSED [ 12%]
+tests/unit/test_catalog_and_resolver.py::test_discover_projects_edge_cases_and_fuzzy_ambiguity PASSED [ 12%]
+tests/unit/test_catalog_and_resolver.py::test_catalog_edge_branches_for_coverage PASSED [ 13%]
+tests/unit/test_check_licenses.py::test_spdx_expressions_strict PASSED   [ 14%]
+tests/unit/test_check_licenses.py::test_missing_root_metadata_fails_closed PASSED [ 14%]
+tests/unit/test_check_licenses.py::test_pyjwt_crypto_extra_resolves_cryptography PASSED [ 15%]
+tests/unit/test_check_licenses.py::test_disallowed_classifier_and_license_header_rejected PASSED [ 16%]
+tests/unit/test_check_licenses.py::test_main_include_dev_and_exit_codes PASSED [ 16%]
+tests/unit/test_check_licenses.py::test_spdx_and_marker_and_missing_transitive_edge_cases PASSED [ 17%]
+tests/unit/test_config_and_models.py::test_app_config_from_env_defaults_and_clamping PASSED [ 17%]
+tests/unit/test_config_and_models.py::test_app_config_no_yolo_env_and_negative_wait_clamp[true] PASSED [ 18%]
+tests/unit/test_config_and_models.py::test_app_config_no_yolo_env_and_negative_wait_clamp[1] PASSED [ 19%]
+tests/unit/test_config_and_models.py::test_app_config_no_yolo_env_and_negative_wait_clamp[yes] PASSED [ 19%]
+tests/unit/test_config_and_models.py::test_app_config_no_yolo_env_and_negative_wait_clamp[TRUE] PASSED [ 20%]
+tests/unit/test_config_and_models.py::test_app_config_rejects_non_directory_default_dir PASSED [ 21%]
+tests/unit/test_config_and_models.py::test_app_config_rejects_invalid_wait_seconds_env PASSED [ 21%]
+tests/unit/test_config_and_models.py::test_models_conversation_ref_and_provisional_slug PASSED [ 22%]
+tests/unit/test_config_and_models.py::test_models_dataclasses PASSED     [ 23%]
+tests/unit/test_config_and_models.py::test_cli_version_and_subcommand_stubs PASSED [ 23%]
+tests/unit/test_config_and_models.py::test_python_module_entrypoint PASSED [ 24%]
+tests/unit/test_config_and_models.py::test_python_module_inprocess_entrypoint PASSED [ 25%]
+tests/unit/test_config_and_models.py::test_app_config_xdg_and_prefix_and_bounds PASSED [ 25%]
+tests/unit/test_config_and_models.py::test_provisional_slug_edge_cases_and_scopes PASSED [ 26%]
+tests/unit/test_config_and_models.py::test_python_module_import_only PASSED [ 26%]
+tests/unit/test_config_and_models.py::test_cli_runtime_subparsers_accept_default_dir_and_no_yolo PASSED [ 27%]
+tests/unit/test_doctor_cli.py::test_doctor_cli_json_and_human PASSED     [ 28%]
+tests/unit/test_doctor_cli.py::test_doctor_missing_and_empty_binary PASSED [ 28%]
+tests/unit/test_doctor_cli.py::test_doctor_uid_and_root_checks PASSED    [ 29%]
+tests/unit/test_doctor_cli.py::test_doctor_real_subprocess_timeout_and_protocol_errors PASSED [ 30%]
+tests/unit/test_landlock_and_sandbox.py::test_handled_fs_mask_clamping PASSED [ 30%]
+tests/unit/test_landlock_and_sandbox.py::test_probe_landlock_non_linux PASSED [ 31%]
+tests/unit/test_landlock_and_sandbox.py::test_apply_landlock_fails_closed_when_unsupported PASSED [ 32%]
+tests/unit/test_landlock_and_sandbox.py::test_probe_bwrap_variants PASSED [ 32%]
+tests/unit/test_landlock_and_sandbox.py::test_build_seatbelt_profile PASSED [ 33%]
+tests/unit/test_landlock_and_sandbox.py::test_build_default_sandbox_spec_excludes_secrets PASSED [ 33%]
+tests/unit/test_landlock_and_sandbox.py::test_apply_landlock_in_child_mocked PASSED [ 34%]
+tests/unit/test_landlock_and_sandbox.py::test_real_landlock_child_enforcement PASSED [ 35%]
+tests/unit/test_landlock_and_sandbox.py::test_fake_agy_acp_under_real_landlock PASSED [ 35%]
+tests/unit/test_locks_and_uid_guard.py::test_verify_uid_and_db_inode_passes PASSED [ 36%]
+tests/unit/test_locks_and_uid_guard.py::test_verify_uid_and_db_inode_failures PASSED [ 37%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_acquire_contention_and_release PASSED [ 37%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_symlink PASSED [ 38%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[] PASSED [ 39%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[../escape] PASSED [ 39%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[a/b] PASSED [ 40%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[.hidden] PASSED [ 41%]
+tests/unit/test_locks_and_uid_guard.py::test_presence_lock_rejects_unsafe_uuid[bad space] PASSED [ 41%]
+tests/unit/test_mcp_tools_and_yolo_gate.py::test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitation PASSED [ 42%]
+tests/unit/test_mcp_tools_and_yolo_gate.py::test_no_yolo_scope_restrictions_truthiness_traps_and_redaction PASSED [ 42%]
+tests/unit/test_mcp_tools_and_yolo_gate.py::test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transport PASSED [ 43%]
+tests/unit/test_no_sigkill_gate.py::test_conftest_runtime_firewall_blocks_banned_signal_apis PASSED [ 44%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[import signal\nx = signal.SIGKILL\n-SIGKILL reference] PASSED [ 44%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[from signal import SIGKILL\n-banned import] PASSED [ 45%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[from os import killpg\n-banned import] PASSED [ 46%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[from os import kill\n-banned import 'os.kill'] PASSED [ 46%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[import os\nos.killpg(123, 15)\n-killpg reference] PASSED [ 47%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[import os\nos.kill(123, 15)\n-os.kill reference] PASSED [ 48%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[proc.kill()\n-'.kill()' method call] PASSED [ 48%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[import signal\ngetattr(signal, 'SIGKILL')\n-signal evasion] PASSED [ 49%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[proc.send_signal(9)\n-send_signal(9)] PASSED [ 50%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[from unittest.mock import patch\nwith patch('pkg.subprocess.Popen', return_value=m):\n    pass\n-mocking Popen/create_subprocess without side_effect] PASSED [ 50%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[from unittest.mock import patch\nwith patch.object(subprocess, 'Popen'):\n    pass\n-mocking Popen/create_subprocess without side_effect] PASSED [ 51%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_rejects_all_banned_patterns[def broken(:\n-syntax error while scanning] PASSED [ 51%]
+tests/unit/test_no_sigkill_gate.py::test_scan_source_allows_safe_terminate_and_side_effect_patch PASSED [ 52%]
+tests/unit/test_no_sigkill_gate.py::test_scan_paths_and_cli_main PASSED  [ 53%]
+tests/unit/test_overlay_and_hook_guard.py::test_stage_overlay_low_creates_ephemeral_dir_and_cleans_safely PASSED [ 53%]
+tests/unit/test_overlay_and_hook_guard.py::test_stage_overlay_context_manager_and_yolo PASSED [ 54%]
+tests/unit/test_overlay_and_hook_guard.py::test_build_sanitized_child_env_low_and_yolo PASSED [ 55%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_allows_normal_workspace_reads_and_safe_git PASSED [ 55%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_blocks_state_db_in_both_low_and_yolo PASSED [ 56%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_blocks_symlinks_and_secrets_in_low PASSED [ 57%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_git_scrubber_blocks_all_attack_vectors PASSED [ 57%]
+tests/unit/test_overlay_and_hook_guard.py::test_cli_hook_guard_and_doctor PASSED [ 58%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_additional_edge_cases PASSED [ 58%]
+tests/unit/test_overlay_and_hook_guard.py::test_hook_guard_adversarial_bypasses_closed PASSED [ 59%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[None] PASSED [ 60%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[True] PASSED [ 60%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[False] PASSED [ 61%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[0] PASSED [ 62%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[1] PASSED [ 62%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[-1] PASSED [ 63%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[-99] PASSED [ 64%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[1234] PASSED [ 64%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[123.0] PASSED [ 65%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[bad_pid9] PASSED [ 66%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_non_int_and_low_pids[bad_pid10] PASSED [ 66%]
+tests/unit/test_proc_safety.py::test_validate_live_child_pid_rejects_self_and_parent PASSED [ 67%]
+tests/unit/test_proc_safety.py::test_safe_terminate_rejects_fake_handles PASSED [ 67%]
+tests/unit/test_proc_safety.py::test_safe_terminate_async_rejects_fake_handles PASSED [ 68%]
+tests/unit/test_proc_safety.py::test_safe_terminate_sync_eof_and_sigterm_and_ignored_sigterm PASSED [ 69%]
+tests/unit/test_proc_safety.py::test_safe_terminate_async_eof_sigterm_and_ignored_sigterm PASSED [ 69%]
+tests/unit/test_quota_telemetry.py::test_get_quota_status_pro_and_cache PASSED [ 70%]
+tests/unit/test_quota_telemetry.py::test_get_quota_status_modes_and_timeout PASSED [ 71%]
+tests/unit/test_quota_telemetry.py::test_parse_quota_payload_malformed_entries PASSED [ 71%]
+tests/unit/test_redactor_and_spotlight.py::test_empty_and_clean_text PASSED [ 72%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Authorization: Bearer [REDACTED]] PASSED [ 73%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Cookie: [REDACTED]] PASSED [ 73%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-Set-Cookie: [REDACTED]] PASSED [ 74%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]0] PASSED [ 75%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]1] PASSED [ 75%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]2] PASSED [ 76%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]3] PASSED [ 76%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]4] PASSED [ 77%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]5] PASSED [ 78%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]6] PASSED [ 78%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]7] PASSED [ 79%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]8] PASSED [ 80%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]9] PASSED [ 80%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]10] PASSED [ 81%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]11] PASSED [ 82%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]12] PASSED [ 82%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]13] PASSED [ 83%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]14] PASSED [ 83%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]15] PASSED [ 84%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]16] PASSED [ 85%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_headers_and_known_prefixes[<lambda>-[REDACTED]17] PASSED [ 85%]
+tests/unit/test_redactor_and_spotlight.py::test_stage1_url_userinfo_and_query_credentials PASSED [ 86%]
+tests/unit/test_redactor_and_spotlight.py::test_stage2_pem_json_urlencoded_and_base64 PASSED [ 87%]
+tests/unit/test_redactor_and_spotlight.py::test_stage3_entropy_and_preservations PASSED [ 87%]
+tests/unit/test_redactor_and_spotlight.py::test_redactor_1mib_performance_linear_time PASSED [ 88%]
+tests/unit/test_redactor_and_spotlight.py::test_spotlight_wrap_untrusted_nonce_and_breakout_neutralization PASSED [ 89%]
+tests/unit/test_state_db.py::test_state_db_permissions_and_reopen PASSED [ 89%]
+tests/unit/test_state_db.py::test_state_db_rejects_symlink PASSED        [ 90%]
+tests/unit/test_state_db.py::test_state_db_crud_and_sql_injection_safety PASSED [ 91%]
+tests/unit/test_state_db.py::test_state_db_oauth_and_pairing PASSED      [ 91%]
+tests/unit/test_state_db.py::test_state_db_security_pragmas_telemetry_and_sqli PASSED [ 92%]
+tests/unit/test_state_db.py::test_state_db_rejects_fifo_and_symlink_parent PASSED [ 92%]
+tests/unit/test_state_db.py::test_state_db_explicit_hmac_key_validation PASSED [ 93%]
+tests/unit/test_state_db.py::test_state_db_multithreaded_rlock_and_post_reopen_wal_hardening PASSED [ 94%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_basic_and_canonical_ref PASSED [ 94%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_sanitizes_dashes_tables_fences_and_caps_lead PASSED [ 95%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_caps_long_lead_at_280_chars_and_empty_lead PASSED [ 96%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_redacts_and_spotlights_untrusted_body PASSED [ 96%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_drops_table_rows_and_fenced_code_bodies PASSED [ 97%]
+tests/unit/test_tts_formatting.py::test_format_tts_reply_redos_immunity_and_midline_code_fence PASSED [ 98%]
+tests/unit/test_webhook_and_scheduler.py::test_webhook_ssrf_blocking_and_dns_pinning PASSED [ 98%]
+tests/unit/test_webhook_and_scheduler.py::test_send_completion_webhook_redacts_and_caps_and_no_redirects PASSED [ 99%]
+tests/unit/test_webhook_and_scheduler.py::test_quota_scheduler_dispatches_on_available_quota PASSED [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Required test coverage of 95.0% reached. Total coverage: 96.55%
+============================= 156 passed in 16.52s =============================
+Name                                        Stmts   Miss Branch BrPart   Cover   Missing
+----------------------------------------------------------------------------------------
+scripts/check_licenses.py                     156      4     66      5  95.95%   82, 106, 159, 170->165, 224
+scripts/check_no_sigkill.py                   115      3     54      4  95.86%   104->112, 130, 157, 206
+src/mcp_agy_link/__init__.py                    2      0      0      0 100.00%
+src/mcp_agy_link/__main__.py                    5      0      2      0 100.00%
+src/mcp_agy_link/agy/__init__.py               10      0      0      0 100.00%
+src/mcp_agy_link/agy/acp_worker.py            315      7    138     14  95.36%   101->103, 181, 193, 242->245, 256-257, 296->317, 355->358, 373, 412->445, 418->445, 420->445, 422->445, 450, 495, 508->512
+src/mcp_agy_link/agy/brain.py                 290     12    130      6  95.71%   130->127, 145-146, 161, 187-188, 195, 264, 285, 373-374, 418-419, 535->524
+src/mcp_agy_link/agy/catalog.py               312      8    142     14  95.15%   120, 146, 156, 163, 170->161, 222, 309, 312, 316->320, 325, 416->414, 466->470, 468->470, 546->549
+src/mcp_agy_link/agy/doctor.py                256     11     88      6  95.06%   77, 80-83, 92-93, 109, 118, 139->115, 157->168, 165-166, 303->305
+src/mcp_agy_link/agy/locks.py                  76      1     28      1  98.08%   87
+src/mcp_agy_link/agy/overlay.py                71      0     12      0 100.00%
+src/mcp_agy_link/agy/proc_safety.py            73      2     40      3  95.58%   72-73, 75->83, 77->83
+src/mcp_agy_link/agy/quota.py                 104      0     30      1  99.25%   149->153
+src/mcp_agy_link/agy/sandbox.py               246      6     78      3  97.22%   145-146, 369->361, 393-394, 450, 464
+src/mcp_agy_link/cli.py                       149      2     56      4  97.07%   121->38, 231->234, 277->291, 280-284
+src/mcp_agy_link/config.py                     55      0      8      0 100.00%
+src/mcp_agy_link/mcp_server/__init__.py         4      0      0      0 100.00%
+src/mcp_agy_link/mcp_server/formatting.py      54      0     22      0 100.00%
+src/mcp_agy_link/mcp_server/http_app.py       240      3     80      4  97.81%   36->39, 111->113, 148-149, 403
+src/mcp_agy_link/mcp_server/server.py         380     12    126      6  96.44%   376-377, 405-406, 412->427, 425->413, 433->431, 458->456, 462->441, 550-551, 750-751, 945-946, 994-995
+src/mcp_agy_link/mcp_server/yolo_gate.py       88      0     28      0 100.00%
+src/mcp_agy_link/models.py                     54      0      6      0 100.00%
+src/mcp_agy_link/oauth/__init__.py              2      0      0      0 100.00%
+src/mcp_agy_link/oauth/endpoints.py           627     15    246     15  96.56%   110, 289->285, 292, 656, 717, 724, 888, 966, 1098, 1100, 1105, 1109->1111, 1152, 1187, 1199-1200, 1215
+src/mcp_agy_link/runner/__init__.py             6      0      0      0 100.00%
+src/mcp_agy_link/runner/client.py              53      2      6      0  96.61%   47-48
+src/mcp_agy_link/runner/daemon.py             344      3    100     11  96.85%   90, 178->180, 180->exit, 277->279, 509->522, 523, 537->536, 558->560, 560->563, 618->622, 702
+src/mcp_agy_link/runner/scheduler.py           64      0     26      1  98.89%   71->exit
+src/mcp_agy_link/runner/spool.py               86      2     24      2  96.36%   47, 73
+src/mcp_agy_link/runner/webhook.py            101      2     38      4  95.68%   54, 98->93, 101, 177->175
+src/mcp_agy_link/security/__init__.py           4      0      0      0 100.00%
+src/mcp_agy_link/security/hook_guard.py       540     20    330     21  95.29%   293, 297, 333, 365->358, 422->424, 436, 467->477, 481->489, 502->510, 523->533, 539->548, 557-559, 585-586, 603-604, 632, 648, 688, 758, 774, 860, 913, 969, 973
+src/mcp_agy_link/security/redactor.py         163      3     76      1  98.33%   224-225, 242
+src/mcp_agy_link/security/spotlight.py         15      0      0      0 100.00%
+src/mcp_agy_link/store/__init__.py              2      0      0      0 100.00%
+src/mcp_agy_link/store/state_db.py            349     10     90      4  96.81%   128-130, 168, 170-172, 212, 602, 811
+----------------------------------------------------------------------------------------
+TOTAL                                        5411    128   2070    130  96.55%
