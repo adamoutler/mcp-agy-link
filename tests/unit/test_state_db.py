@@ -268,6 +268,11 @@ def test_state_db_multithreaded_rlock_and_post_reopen_wal_hardening(tmp_path: Pa
                 expires_at="2099-01-01T00:00:00+00:00",
             )
             _ = db.get_runner_telemetry()
+            assert any(r["turn_id"] == f"turn-{idx}" for r in db.list_queued_turns())
+            assert db.update_job_title(jid, f"Updated {idx}") is True
+            found_active = db.find_active_or_queued_job_for_conversation(f"conv-{idx}")
+            assert found_active is not None and found_active.job_id == jid
+            assert db.find_active_or_queued_job_for_conversation("no-such-conv") is None
             assert db.dequeue_turn(f"turn-{idx}") is True
             assert db.revoke_oauth_token_digest(tok_dig) is True
             assert db.update_job_status(jid, JobStatus.COMPLETED) is True

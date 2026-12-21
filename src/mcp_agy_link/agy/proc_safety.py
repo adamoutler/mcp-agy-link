@@ -62,11 +62,36 @@ def safe_terminate_sync(
                     stream.close()
 
 
+def _sever_async_pipe_transports(proc: asyncio.subprocess.Process) -> None:
+    """Close stdio pipe sub-transports and feed EOF without calling BaseSubprocessTransport.close().
+
+    CPython's ``BaseSubprocessTransport.close()`` internally calls ``self.kill()`` (SIGKILL),
+    so only individual pipe sub-transports and StreamReader EOFs are triggered here.
+    """
+    if proc.stdin is not None and not proc.stdin.is_closing():
+        with contextlib.suppress(OSError, ValueError, RuntimeError):
+            proc.stdin.close()
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        get_pipe = getattr(transport, "get_pipe_transport", None)
+        if callable(get_pipe):
+            for fd in (0, 1, 2):
+                pipe = get_pipe(fd)
+                if pipe is not None:
+                    with contextlib.suppress(OSError, ValueError, RuntimeError):
+                        pipe.close()
+    for reader in (proc.stdout, proc.stderr):
+        if reader is not None and not reader.at_eof():
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                reader.feed_eof()
+
+
 async def safe_terminate_async(
     proc: asyncio.subprocess.Process,
     *,
     eof_wait_seconds: float = 2.0,
     term_wait_seconds: float = 3.0,
+    stdin_close_timeout: float = 0.5,
 ) -> bool:
     """Async counterpart for asyncio.subprocess.Process (stdin EOF -> SIGTERM only)."""
     if not isinstance(proc, asyncio.subprocess.Process):
@@ -78,8 +103,8 @@ async def safe_terminate_async(
     try:
         if proc.stdin is not None and not proc.stdin.is_closing():
             proc.stdin.close()
-            with contextlib.suppress(OSError, ConnectionError):
-                await proc.stdin.wait_closed()
+            with contextlib.suppress(TimeoutError, OSError, ConnectionError):
+                await asyncio.wait_for(proc.stdin.wait_closed(), timeout=stdin_close_timeout)
         if proc.returncode is None and eof_wait_seconds > 0:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=eof_wait_seconds)
@@ -92,5 +117,4 @@ async def safe_terminate_async(
                     await asyncio.wait_for(proc.wait(), timeout=term_wait_seconds)
         return proc.returncode is not None
     finally:
-        if proc.stdin is not None and not proc.stdin.is_closing():
-            proc.stdin.close()
+        _sever_async_pipe_transports(proc)

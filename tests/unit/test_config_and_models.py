@@ -104,7 +104,9 @@ def test_models_dataclasses() -> None:
     assert telemetry.queued_count == 1
 
 
-def test_cli_version_and_subcommand_stubs(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_version_and_subcommand_stubs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
@@ -112,11 +114,58 @@ def test_cli_version_and_subcommand_stubs(capsys: pytest.CaptureFixture[str]) ->
     assert f"mcp-agy-link {__version__}" in captured.out
 
     assert cli.main([]) == 2
-    for sub in ("runnerd", "stdio", "up", "pair", "auth"):
+    for sub in ("stdio", "up", "pair", "auth"):
         rc = cli.main([sub])
         assert rc == 1
         err = capsys.readouterr().err
         assert f"{sub}: not yet implemented" in err
+
+    # Verify `cli.main(["runnerd", ...])` wires RunnerDaemon.serve_forever cleanly
+    from mcp_agy_link.runner.daemon import RunnerDaemon
+
+    called_sock: list[Path] = []
+
+    async def _fake_serve_forever(self: RunnerDaemon) -> None:
+        called_sock.append(self.socket_path)
+        self.state_db.close()
+
+    monkeypatch.setattr(RunnerDaemon, "serve_forever", _fake_serve_forever)
+    sock_path = tmp_path / "runnerd.sock"
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    assert (
+        cli.main(
+            [
+                "runnerd",
+                "--default-dir",
+                str(tmp_path),
+                "--socket-path",
+                str(sock_path),
+                "--agy-bin",
+                "/bin/true",
+            ]
+        )
+        == 0
+    )
+    assert called_sock == [sock_path]
+
+    async def _fake_kb_interrupt(self: RunnerDaemon) -> None:
+        self.state_db.close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(RunnerDaemon, "serve_forever", _fake_kb_interrupt)
+    assert (
+        cli.main(
+            [
+                "runnerd",
+                "--default-dir",
+                str(tmp_path),
+                "--socket-path",
+                str(tmp_path / "runnerd2.sock"),
+            ]
+        )
+        == 0
+    )
 
 
 def test_python_module_entrypoint() -> None:

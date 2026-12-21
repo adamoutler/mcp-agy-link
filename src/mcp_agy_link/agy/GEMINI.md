@@ -10,6 +10,7 @@
 - `brain.py`: Dual-home read-only SQLite FTS5 search (`search_brain`, `sanitize_fts5_query`) with `LIKE` + `O_NOFOLLOW` `brain/<uuid>/*.md` fallback and `transcript.jsonl` excerpt hydration passed through `redact()` + `wrap_untrusted()`.
 - `quota.py`: Zero-token `agy usage --json` telemetry (`get_quota_status`, 20s timeout via `safe_terminate_async`, 30s TTL cache) merged with `StateDB.get_runner_telemetry()`.
 - `overlay.py`: Shared-history two-pathway overlay stager (`stage_overlay`, `build_sanitized_child_env`) that never overrides `--gemini-dir` or `--app-data-dir` (`--cli_dir_name` only for `"low"`, `--dangerously-skip-permissions` for `"yolo"`).
+- `acp_worker.py`: Ephemeral per-turn JSON-RPC ACP client (`run_acp_turn`, `AcpTurnRequest`, `AcpTurnResult`) implementing `session/new` (post-return `PresenceLock`) vs `session/load` (pre-spawn `PresenceLock`), Pathway 1 Landlock/`bwrap`/Seatbelt RO VFS + `session/set_mode("plan")` + 3-strike `session/request_permission` abort, Pathway 2 native `--dangerously-skip-permissions` + `/browser` prefixing, `session/cancel` JSON-RPC notifications, and zero-`SIGKILL` `safe_terminate_async` teardown with detached quarantine support.
 
 ## What It Depends On
 - Python stdlib (`asyncio`, `ctypes`, `difflib`, `fcntl`, `json`, `os`, `pathlib`, `shlex`, `sqlite3`, `stat`, `subprocess`, `urllib.parse`).

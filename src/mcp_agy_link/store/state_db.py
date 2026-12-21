@@ -329,6 +329,55 @@ class StateDB:
             self._commit_locked()
             return cur.rowcount > 0
 
+    def list_queued_turns(self) -> list[dict[str, str | None]]:
+        """Return all queued turns ordered FIFO by creation time."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM queued_turns ORDER BY created_at ASC"
+            ).fetchall()
+        return [
+            {str(k): (str(v) if v is not None else None) for k, v in dict(r).items()} for r in rows
+        ]
+
+    def update_job_title(self, job_id: str, title: str) -> bool:
+        """Update a job's title and timestamp."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET title = ?, updated_at = ? WHERE job_id = ?",
+                (title, _utc_now_iso(), job_id),
+            )
+            self._commit_locked()
+            return cur.rowcount > 0
+
+    def find_active_or_queued_job_for_conversation(
+        self, conversation_uuid: str
+    ) -> JobRecord | None:
+        """Return the newest RUNNING or QUEUED job matching *conversation_uuid*."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                 WHERE conversation_uuid = ?
+                   AND status IN (?, ?)
+                 ORDER BY updated_at DESC
+                 LIMIT 1
+                """,
+                (conversation_uuid, JobStatus.RUNNING.value, JobStatus.QUEUED.value),
+            ).fetchone()
+        if row is None:
+            return None
+        return JobRecord(
+            job_id=str(row["job_id"]),
+            conversation_uuid=row["conversation_uuid"],
+            title=str(row["title"]),
+            pathway=cast(Pathway, row["pathway"]),
+            status=JobStatus(row["status"]),
+            project=row["project"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            error_message=row["error_message"],
+        )
+
     # --- OAuth Clients & Tokens CRUD ---
 
     def upsert_oauth_client(

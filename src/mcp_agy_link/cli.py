@@ -81,6 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Disable the send_msg_yolo pathway.",
             )
+            if name == "runnerd":
+                sub.add_argument(
+                    "--agy-bin",
+                    default=None,
+                    help="Path or command for the agy CLI binary.",
+                )
+                sub.add_argument(
+                    "--socket-path",
+                    type=str,
+                    default=None,
+                    help="Override path for the 0600 Unix domain socket.",
+                )
     return parser
 
 
@@ -130,6 +142,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             pathway=args.pathway,
         )
         print(json.dumps(decision))
+        return 0
+    if args.command == "runnerd":
+        import asyncio
+
+        from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.runner.daemon import RunnerDaemon
+
+        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
+        sock = Path(args.socket_path) if args.socket_path else None
+        daemon = RunnerDaemon(cfg, socket_path=sock, agy_bin=agy_bin)
+        try:
+            asyncio.run(daemon.serve_forever())
+        except KeyboardInterrupt:
+            return 0
         return 0
     print(f"{args.command}: not yet implemented", file=sys.stderr)
     return 1

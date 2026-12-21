@@ -157,3 +157,47 @@ async def test_safe_terminate_async_eof_sigterm_and_ignored_sigterm() -> None:
     assert exited is False
     await asyncio.wait_for(ign_proc.wait(), timeout=3.0)
     assert ign_proc.returncode == 0
+
+    # Case 4: Immediate terminate path (eof_wait=0, term_wait=0) & already-exited proc
+    done_proc = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    done_proc.wait(timeout=2.0)
+    assert safe_terminate_sync(done_proc, eof_wait_seconds=0.0, term_wait_seconds=0.0) is True
+
+    async_done = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "pass",
+    )
+    await async_done.wait()
+    assert (
+        await safe_terminate_async(async_done, eof_wait_seconds=0.0, term_wait_seconds=0.0) is True
+    )
+
+    # Case 5: Live child terminated with eof_wait_seconds=0, term_wait_seconds=0 & pre-closed stdin
+    live_sync = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert live_sync.stdin is not None
+    live_sync.stdin.close()
+    safe_terminate_sync(live_sync, eof_wait_seconds=0.0, term_wait_seconds=0.0)
+    live_sync.wait(timeout=2.0)
+
+    live_async = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(5)",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    assert live_async.stdin is not None
+    live_async.stdin.close()
+    await safe_terminate_async(live_async, eof_wait_seconds=0.0, term_wait_seconds=0.0)
+    await asyncio.wait_for(live_async.wait(), timeout=2.0)

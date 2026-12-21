@@ -448,3 +448,80 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
     assert prep_db.is_file()
     assert _stat.S_IMODE(prep_db.stat().st_mode) == 0o600
     assert (prep_dir / "acp-logs").is_dir()
+
+    from mcp_agy_link.agy.sandbox import SandboxError, build_bwrap_argv
+
+    with pytest.raises(SandboxError, match="symlinked write_path"):
+        build_bwrap_argv(prep_spec, ["agy", "acp"])
+
+    ro_spec = SandboxSpec(
+        workspace_root=ws,
+        read_paths=(ws / "does_not_exist", ws, ws),
+        write_paths=(sym_db,),
+        allow_network=True,
+    )
+    with pytest.raises(SandboxError, match="symlinked write_path"):
+        build_bwrap_argv(ro_spec, ["agy", "acp"])
+
+    nonsym_spec = SandboxSpec(
+        workspace_root=ws,
+        read_paths=(),
+        write_paths=(prep_db, prep_wal, prep_dir / "acp-logs"),
+    )
+    bwrap_argv = build_bwrap_argv(nonsym_spec, ["agy", "acp"])
+    assert bwrap_argv[0] == "bwrap"
+    assert "--die-with-parent" in bwrap_argv
+    assert "--unshare-net" in bwrap_argv
+    assert bwrap_argv[-3:] == ["--", "agy", "acp"]
+
+    clean_spec = SandboxSpec(
+        workspace_root=ws,
+        read_paths=(ws / "does_not_exist", ws, ws),
+        write_paths=(prep_dir / "missing_rw", prep_db, prep_db),
+        allow_network=True,
+    )
+    clean_argv = build_bwrap_argv(clean_spec, ["true"])
+    assert "--unshare-net" not in clean_argv
+    assert clean_argv.count("--ro-bind") == 1
+    assert clean_argv.count("--bind") == 1
+
+    # Cover probe_bwrap error branches safely with side_effect (never unconfigured Popen)
+    from unittest.mock import patch
+
+    from mcp_agy_link.agy.sandbox import probe_bwrap
+
+    with patch("mcp_agy_link.agy.sandbox.subprocess.run", side_effect=FileNotFoundError):
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "apparmor" in msg.lower() or "bwrap" in msg.lower()
+
+    with patch(
+        "mcp_agy_link.agy.sandbox.subprocess.run",
+        side_effect=subprocess.TimeoutExpired(cmd="bwrap", timeout=5),
+    ):
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "timed out" in msg
+
+    with patch(
+        "mcp_agy_link.agy.sandbox.subprocess.run",
+        side_effect=lambda *a, **k: subprocess.CompletedProcess(
+            args=["bwrap"],
+            returncode=1,
+            stdout="",
+            stderr="bwrap: uid map failed: Permission denied",
+        ),
+    ):
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "Permission denied" in msg
+
+    with patch(
+        "mcp_agy_link.agy.sandbox.subprocess.run",
+        side_effect=lambda *a, **k: subprocess.CompletedProcess(
+            args=["bwrap"], returncode=2, stdout="", stderr=""
+        ),
+    ):
+        ok, msg = probe_bwrap()
+        assert ok is False
+        assert "status 2" in msg

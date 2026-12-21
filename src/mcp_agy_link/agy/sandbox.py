@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -192,6 +193,38 @@ def build_seatbelt_profile(spec: SandboxSpec) -> str:
         escaped = str(path).replace('"', '\\"')
         lines.append(f'(allow file-read* file-write* (subpath "{escaped}"))')
     return "\n".join(lines) + "\n"
+
+
+def build_bwrap_argv(spec: SandboxSpec, inner_cmd: Sequence[str]) -> list[str]:
+    """Build a bubblewrap command line with kernel-enforced ``--die-with-parent`` teardown."""
+    argv: list[str] = ["bwrap", "--die-with-parent", "--proc", "/proc", "--dev", "/dev"]
+    if not spec.allow_network:
+        argv.append("--unshare-net")
+    seen_ro: set[Path] = set()
+    for path in spec.read_paths:
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen_ro:
+            continue
+        seen_ro.add(resolved)
+        argv.extend(["--ro-bind", str(resolved), str(resolved)])
+    seen_rw: set[Path] = set()
+    for path in spec.write_paths:
+        if path.is_symlink():
+            raise SandboxError(f"Refusing symlinked write_path: {path}")
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            continue
+        if resolved in seen_rw:
+            continue
+        seen_rw.add(resolved)
+        argv.extend(["--bind", str(resolved), str(resolved)])
+    argv.append("--")
+    argv.extend(inner_cmd)
+    return argv
 
 
 def build_default_sandbox_spec(
