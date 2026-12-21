@@ -140,6 +140,7 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
     monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(ws))
 
     cfg = AppConfig(
         default_dir=ws,
@@ -563,6 +564,7 @@ async def test_oauth21_adversarial_security_boundaries_and_cimd_ssrf(
     cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(ws))
     cfg = AppConfig(
         default_dir=ws,
         state_dir=state_dir,
@@ -1066,6 +1068,7 @@ async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
     cache_dir = tmp_path / "cache2" / "mcp-agy-link" / "acp-logs"
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state2"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache2"))
+    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(ws))
     home = tmp_path / "home2"
     app_data = home / ".gemini" / "antigravity-cli"
     app_data.mkdir(parents=True)

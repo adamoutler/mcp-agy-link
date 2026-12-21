@@ -108,6 +108,10 @@ def test_models_dataclasses() -> None:
 def test_cli_version_and_subcommand_stubs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(tmp_path))
+
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
     assert exc_info.value.code == 0
@@ -121,8 +125,6 @@ def test_cli_version_and_subcommand_stubs(
     # Verify `cli.main(["auth", ...])` and `cli.main(["up", ...])`
     assert cli.main(["auth"]) == 2
     capsys.readouterr()
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     assert cli.main(["auth", "list"]) == 0
     assert "No registered" in capsys.readouterr().out
     assert cli.main(["auth", "list", "--json"]) == 0

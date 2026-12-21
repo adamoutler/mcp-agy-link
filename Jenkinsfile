@@ -23,7 +23,7 @@ pipeline {
         AGY_UID                  = '1000'
         AGY_GID                  = '1000'
         AGY_HOST_HOME            = '/home/adamoutler'
-        MCP_AGY_DEFAULT_DIR      = '/home/adamoutler/MeatloafBot'
+        TARGET_DEFAULT_DIR       = '/home/adamoutler/MeatloafBot'
         MCP_AGY_PUBLIC_URL       = 'https://agylink.hackedyour.info'
         MCP_AGY_PORT             = '8787'
         HEALTH_CHECK_RETRIES     = '20'
@@ -41,7 +41,7 @@ pipeline {
                     export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
                     echo "[CI] 1. Validating Docker Compose manifest..."
-                    docker compose config --quiet
+                    MCP_AGY_DEFAULT_DIR="${WORKSPACE}" docker compose config --quiet
 
                     echo "[CI] 2. Enforcing static zero-SIGKILL AST gate..."
                     python3 scripts/check_no_sigkill.py
@@ -53,6 +53,7 @@ pipeline {
                         uv run ruff check src tests scripts
                         uv run ruff format --check src tests scripts
                         uv run mypy --strict src tests scripts
+                        unset MCP_AGY_DEFAULT_DIR
                         timeout --foreground 90 uv run pytest -W error --cov=mcp_agy_link --cov-branch --cov-fail-under=95 </dev/null
                     fi
                 '''
@@ -80,7 +81,7 @@ pipeline {
                             mkdir -p -m 0700 "${AGY_HOST_HOME}/.local/state/mcp-agy-link" "${AGY_HOST_HOME}/.cache/mcp-agy-link"
 
                             echo "[DEPLOY] Building and recreating mcp-agy-link container (--restart unless-stopped)..."
-                            docker compose up -d --build --force-recreate --remove-orphans
+                            MCP_AGY_DEFAULT_DIR="${TARGET_DEFAULT_DIR}" docker compose up -d --build --force-recreate --remove-orphans
                             docker compose ps
                         '''
                     }
@@ -125,7 +126,7 @@ pipeline {
                             test "${MCP_CODE}" = "401"
 
                             echo "[VERIFY] 3. Running in-container mcp-agy-link doctor (UID guard + Landlock ABI + agy ACP handshake)..."
-                            docker exec mcp-agy-link mcp-agy-link doctor --json --workspace "${MCP_AGY_DEFAULT_DIR}"
+                            docker exec mcp-agy-link mcp-agy-link doctor --json --workspace "${TARGET_DEFAULT_DIR}"
                         '''
                     }
                 }
