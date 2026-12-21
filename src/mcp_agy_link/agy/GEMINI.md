@@ -2,14 +2,24 @@
 
 ## What This Module Is
 `mcp_agy_link.agy` implements the local Antigravity (`agy`) runtime boundary:
-- `sandbox.py`: Fail-closed Landlock LSM (`ctypes` syscalls 444/445/446 with dynamic ABI bitmask clamping), `bwrap` user-namespace probing with AppArmor remediation, macOS Seatbelt SBPL generation, and `build_default_sandbox_spec` (Pathway 1 additive allowlist).
-- `locks.py`: `$UID` / DB owner / `st_ino` split-brain verification (`verify_uid_and_db_inode`) and non-blocking exclusive BSD `flock` presence locks (`PresenceLock`).
-- `doctor.py`: Runtime diagnostics (`run_doctor`, `DoctorReport`) executing UID/inode checks, Landlock & bwrap probes, and a Landlock-confined `acp` JSON-RPC handshake + `PreToolUse` dry-run.
+- `proc_safety.py`: Centralized Zero-`SIGKILL`, Zero-`os.killpg` direct-child process termination (`validate_live_child_pid`, `safe_terminate_sync`, `safe_terminate_async`) requiring real `subprocess.Popen` / `asyncio.subprocess.Process` handles with `type(pid) is int and pid > 1 and pid not in (os.getpid(), os.getppid())` and executing `stdin.close()` (EOF) followed by direct-child `proc.terminate()` (`SIGTERM` only).
+- `sandbox.py`: Fail-closed Landlock LSM (`ctypes` syscalls 444/445/446 with dynamic ABI bitmask clamping and `O_NOFOLLOW`), `bwrap` user-namespace probing with AppArmor remediation, macOS Seatbelt SBPL generation, and `build_default_sandbox_spec` (Pathway 1 additive allowlist).
+- `locks.py`: `$UID` / DB owner / `st_ino` split-brain verification (`verify_uid_and_db_inode`) and non-blocking exclusive BSD `flock` presence locks (`PresenceLock`, `0o700` dir, `0o600` lockfile, `O_NOFOLLOW | O_CLOEXEC`).
+- `doctor.py`: Runtime diagnostics (`run_doctor`, `DoctorReport`) executing UID/inode checks, Landlock & bwrap probes, and a Landlock-confined `acp` JSON-RPC handshake + verified `PreToolUse` sentinel probe with `safe_terminate_sync` timeout handling.
+- `catalog.py`: Default-folder + STT-tolerant project discovery (`discover_projects`, `resolve_workspace`), dual-home read-only `conversation_summaries.db` catalog (`open_readonly_summary_db`, `list_conversations`), and shared deterministic new-vs-existing conversation resolver (`resolve_conversation`).
+- `brain.py`: Dual-home read-only SQLite FTS5 search (`search_brain`, `sanitize_fts5_query`) with `LIKE` + `O_NOFOLLOW` `brain/<uuid>/*.md` fallback and `transcript.jsonl` excerpt hydration passed through `redact()` + `wrap_untrusted()`.
+- `quota.py`: Zero-token `agy usage --json` telemetry (`get_quota_status`, 20s timeout via `safe_terminate_async`, 30s TTL cache) merged with `StateDB.get_runner_telemetry()`.
+- `overlay.py`: Shared-history two-pathway overlay stager (`stage_overlay`, `build_sanitized_child_env`) that never overrides `--gemini-dir` or `--app-data-dir` (`--cli_dir_name` only for `"low"`, `--dangerously-skip-permissions` for `"yolo"`).
 
 ## What It Depends On
-- Python stdlib (`ctypes`, `fcntl`, `os`, `subprocess`, `dataclasses`, `pathlib`, `json`, `shlex`).
-- Local Linux kernel Landlock LSM (or `bwrap` / macOS `sandbox-exec`) and `agy` (or `tests.fake_agy.cli` in hermetic tests).
+- Python stdlib (`asyncio`, `ctypes`, `difflib`, `fcntl`, `json`, `os`, `pathlib`, `shlex`, `sqlite3`, `stat`, `subprocess`, `urllib.parse`).
+- `mcp_agy_link.config`, `mcp_agy_link.models`, `mcp_agy_link.security` (`redact`, `wrap_untrusted`), and `mcp_agy_link.store.state_db` (`StateDB`).
+
+## Security & Sandbox Contracts
+- **Zero-`SIGKILL` & Zero-`os.killpg` Invariant:** No code in `mcp_agy_link.agy` may ever invoke `SIGKILL`, `os.killpg`, `os.kill`, or `.kill()`. All child timeouts route through `proc_safety.py` (`stdin` EOF -> `proc.terminate()` `SIGTERM`).
+- **OAuth Token (`antigravity-oauth-token`):** Landlock permits the `agy` binary itself to access `antigravity-oauth-token` for OAuth refresh, while `overlay.py` `settings.json` + `PreToolUse` `hook_guard.py` block the LLM agent's tools from reading it.
+- **Native Shared History:** `--gemini-dir` and `--app-data-dir` are never passed, keeping all sessions visible in `agy` CLI and `agy remote-control`.
 
 ## What Depends On It
-- `mcp_agy_link.cli` (`doctor` subcommand).
-- Future `runnerd` and Pathway 1 (`send_msg`) execution layers.
+- `mcp_agy_link.cli` (`doctor`, `hook-guard`, and downstream `runnerd`/`stdio`/`up` subcommands).
+- `mcp_agy_link.mcp_server` tools and `runnerd` ACP worker.

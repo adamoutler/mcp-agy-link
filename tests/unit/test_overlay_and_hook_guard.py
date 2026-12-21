@@ -1,0 +1,435 @@
+"""Unit tests for agy.overlay, security.hook_guard, and cli hook-guard/doctor."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from mcp_agy_link.agy.overlay import build_sanitized_child_env, stage_overlay
+from mcp_agy_link.cli import main
+from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
+
+FORBIDDEN_DIR_FLAGS = ("--gemini-dir", "--gemini_dir", "--app-data-dir", "--app_data_dir")
+
+
+def test_stage_overlay_low_creates_ephemeral_dir_and_cleans_safely(tmp_path: Path) -> None:
+    app_data = tmp_path / "antigravity-cli"
+    convs = app_data / "conversations"
+    convs.mkdir(parents=True)
+    (convs / "existing.json").write_text("{}", encoding="utf-8")
+    summary_db = app_data / "conversation_summaries.db"
+    summary_db.write_text("sqlite-data", encoding="utf-8")
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+
+    ctx = stage_overlay("low", ws, app_data_dir=app_data, hook_command="mcp-agy-link hook-guard")
+    try:
+        assert ctx.pathway == "low"
+        assert len(ctx.agy_flags) == 2
+        assert ctx.agy_flags[0] == "--cli_dir_name"
+        assert ctx.agy_flags[1].startswith(".mcp-agy-link-low-")
+        for flag in ctx.agy_flags:
+            assert flag not in FORBIDDEN_DIR_FLAGS
+
+        assert ctx.overlay_dir is not None
+        assert ctx.overlay_dir.exists()
+        assert stat.S_IMODE(ctx.overlay_dir.stat().st_mode) == 0o700
+
+        settings_path = ctx.overlay_dir / "settings.json"
+        hooks_path = ctx.overlay_dir / "hooks.json"
+        assert stat.S_IMODE(settings_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(hooks_path.stat().st_mode) == 0o600
+
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        assert settings["allowNonWorkspaceAccess"] is False
+        assert settings["toolPermission"] == "strict"
+        assert "command(git *)" in settings["permissions"]["allow"]
+        assert "write_file(*)" in settings["permissions"]["deny"]
+
+        hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
+        assert hooks["hooks"]["PreToolUse"][0]["matcher"] == "*"
+        assert hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "mcp-agy-link hook-guard"
+    finally:
+        ctx.cleanup()
+
+    assert ctx.overlay_dir is not None
+    assert not ctx.overlay_dir.exists()
+    assert (convs / "existing.json").exists()
+    assert summary_db.exists()
+
+
+def test_stage_overlay_context_manager_and_yolo(tmp_path: Path) -> None:
+    app_data = tmp_path / "antigravity-cli"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    with stage_overlay("low", ws, app_data_dir=app_data) as ctx:
+        overlay_dir = ctx.overlay_dir
+        assert overlay_dir is not None and overlay_dir.exists()
+    assert not overlay_dir.exists()
+
+    yolo_ctx = stage_overlay("yolo", ws, app_data_dir=app_data)
+    with yolo_ctx as yctx:
+        assert yctx.pathway == "yolo"
+        assert yctx.agy_flags == ("--dangerously-skip-permissions",)
+        assert yctx.overlay_dir is None
+        for flag in yctx.agy_flags:
+            assert flag not in FORBIDDEN_DIR_FLAGS
+
+    with pytest.raises(ValueError, match="Unsupported pathway"):
+        stage_overlay("invalid", ws)  # type: ignore[arg-type]
+
+
+def test_build_sanitized_child_env_low_and_yolo() -> None:
+    base = {
+        "PATH": "/usr/bin",
+        "GIT_EXTERNAL_DIFF": "/tmp/evil",
+        "GIT_CONFIG_PARAMETERS": "x",
+        "GIT_EXEC_PATH": "/tmp/exec",
+        "GIT_TEMPLATE_DIR": "/tmp/tpl",
+        "GIT_SSH_COMMAND": "ssh -o ProxyCommand=evil",
+        "GIT_SSH": "/tmp/ssh",
+        "GIT_ASKPASS": "/tmp/ask",
+        "SSH_ASKPASS": "/tmp/ssh_ask",
+        "GIT_EDITOR": "vim",
+        "VISUAL": "nano",
+        "EDITOR": "ed",
+        "LESSOPEN": "|evil",
+        "LESSCLOSE": "evil",
+        "KEEP_ME": "yes",
+    }
+    low_env = build_sanitized_child_env(base, pathway="low")
+    assert "GIT_EXTERNAL_DIFF" not in low_env
+    assert "GIT_SSH_COMMAND" not in low_env
+    assert low_env["KEEP_ME"] == "yes"
+    assert low_env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert low_env["GIT_CONFIG_GLOBAL"] == "/dev/null"
+    assert low_env["GIT_PAGER"] == "cat"
+    assert low_env["PAGER"] == "cat"
+    assert low_env["GIT_TERMINAL_PROMPT"] == "0"
+    assert low_env["GIT_OPTIONAL_LOCKS"] == "0"
+    assert low_env["GIT_CONFIG_COUNT"] == "3"
+    assert low_env["GIT_CONFIG_KEY_0"] == "core.fsmonitor"
+    assert low_env["GIT_CONFIG_VALUE_0"] == "false"
+    assert low_env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
+    assert low_env["GIT_CONFIG_VALUE_1"] == "/dev/null"
+    assert low_env["GIT_CONFIG_KEY_2"] == "protocol.allow"
+    assert low_env["GIT_CONFIG_VALUE_2"] == "never"
+
+    yolo_env = build_sanitized_child_env(base, pathway="yolo")
+    assert yolo_env["GIT_EXTERNAL_DIFF"] == "/tmp/evil"
+    assert yolo_env is not base
+
+    with pytest.raises(ValueError, match="Unsupported pathway"):
+        build_sanitized_child_env(base, pathway="bad")  # type: ignore[arg-type]
+
+
+def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "active-projects").mkdir(parents=True)
+    (ws / "docs" / "qa").mkdir(parents=True)
+    (ws / "AGENTS.md").write_text("# agents", encoding="utf-8")
+    (ws / "SOUL.md").write_text("# soul", encoding="utf-8")
+    (ws / "MEMORY.md").write_text("# mem", encoding="utf-8")
+    (ws / "active-projects" / "plan.md").write_text("# plan", encoding="utf-8")
+    (ws / "docs" / "qa" / "proof.txt").write_text("ok", encoding="utf-8")
+
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+
+    for rel in (
+        "AGENTS.md",
+        "SOUL.md",
+        "MEMORY.md",
+        "active-projects/plan.md",
+        "docs/qa/proof.txt",
+    ):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": rel}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res == {"decision": "allow"}
+
+    for cmd in (
+        "git status",
+        "git diff --stat",
+        "git log -n 5 --oneline",
+        "git show --max-count=1",
+    ):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": cmd}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res == {"decision": "allow"}
+
+
+def test_hook_guard_blocks_state_db_in_both_low_and_yolo(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+    state_db = state_dir / "state.db"
+    state_db.write_text("secret", encoding="utf-8")
+
+    for pathway in ("low", "yolo"):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": str(state_db)}},
+            ws,
+            pathway,
+            state_dir=state_dir,
+            home_dir=tmp_path,
+        )
+        assert res["decision"] == "deny"
+
+
+def test_hook_guard_blocks_symlinks_and_secrets_in_low(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    home_dir = tmp_path / "home"
+    gemini_dir = home_dir / ".gemini"
+    gemini_dir.mkdir(parents=True)
+    oauth = gemini_dir / "antigravity-oauth-token"
+    oauth.write_text("tok", encoding="utf-8")
+
+    pw_store = home_dir / ".password-store"
+    pw_store.mkdir()
+    (pw_store / "x").write_text("pw", encoding="utf-8")
+
+    outside_key = tmp_path / "meatloaf_key"
+    outside_key.write_text("k", encoding="utf-8")
+
+    creds = ws / "CREDENTIALS.md"
+    creds.write_text("c", encoding="utf-8")
+
+    # Symlink inside workspace pointing to oauth token
+    link_oauth = ws / "link_oauth.txt"
+    os.symlink(oauth, link_oauth)
+
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+
+    for bad_path in (
+        str(link_oauth),
+        str(creds),
+        str(pw_store / "x"),
+        str(outside_key),
+        str(ws / ".env"),
+        str(ws / "cert.pem"),
+        str(ws / "priv.key"),
+        str(ws / ".git" / "config"),
+    ):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": bad_path}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res["decision"] == "deny", f"Expected deny for {bad_path}"
+
+    # Mutating tools denied in low
+    for tool in ("write_file", "edit_file", "delete_file", "unsandboxed"):
+        res = evaluate_pre_tool_use(
+            {"tool_name": tool, "tool_input": {"path": "AGENTS.md"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res["decision"] == "deny"
+
+
+def test_hook_guard_git_scrubber_blocks_all_attack_vectors(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+
+    bad_cmds = [
+        "git diff --no-index /etc/passwd /etc/hosts",
+        "git show HEAD:.env",
+        "git -C /tmp status",
+        "git -c core.fsmonitor=evil status",
+        "git diff --output=/tmp/out",
+        "git diff --ext-diff",
+        "git status\nwhoami",
+        "git status; id",
+        "git push origin main",
+        "ls -la",
+    ]
+    for cmd in bad_cmds:
+        res = evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": cmd}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=tmp_path,
+        )
+        assert res["decision"] == "deny", f"Expected deny for {cmd!r}"
+
+    # Dirty .git/config with fsmonitor
+    git_dir = ws / ".git"
+    git_dir.mkdir()
+    (git_dir / "config").write_text("[core]\n\tfsmonitor = /tmp/evil.sh\n", encoding="utf-8")
+    res = evaluate_pre_tool_use(
+        {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+        ws,
+        "low",
+        state_dir=state_dir,
+        home_dir=tmp_path,
+    )
+    assert res["decision"] == "deny"
+    assert "fsmonitor" in res["reason"]
+
+
+def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # Valid allow payload
+    payload = json.dumps({"tool_name": "read_file", "tool_input": {"path": "AGENTS.md"}})
+    with patch("sys.stdin", io.StringIO(payload)):
+        rc = main(["hook-guard", "--workspace", str(ws), "--pathway", "low"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"decision": "allow"}
+
+    # Malformed JSON -> fail-closed deny
+    with patch("sys.stdin", io.StringIO("{not-json")):
+        rc = main(["hook-guard", "--workspace", str(ws), "--pathway", "low"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "deny"
+
+    # Non-dict JSON -> fail-closed deny
+    with patch("sys.stdin", io.StringIO("[1, 2, 3]")):
+        rc = main(["hook-guard", "--workspace", str(ws), "--pathway", "low"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["decision"] == "deny"
+
+    # No command -> help + exit 2
+    assert main([]) == 2
+    capsys.readouterr()
+
+    # Unimplemented stub -> exit 1
+    assert main(["stdio"]) == 1
+    capsys.readouterr()
+
+    # Doctor subcommand
+    with patch("mcp_agy_link.agy.doctor.run_doctor") as mock_doc:
+        mock_doc.return_value.healthy = True
+        mock_doc.return_value.to_json.return_value = '{"healthy": true}'
+        mock_doc.return_value.to_human.return_value = "healthy"
+        assert main(["doctor", "--json", "--workspace", str(ws)]) == 0
+        assert json.loads(capsys.readouterr().out) == {"healthy": True}
+        assert main(["doctor"]) == 0
+        assert "healthy" in capsys.readouterr().out
+
+
+def test_hook_guard_additional_edge_cases(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "README.md").write_text("hi", encoding="utf-8")
+    state_dir = tmp_path / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+    home_dir = tmp_path / "home"
+    (home_dir / ".gemini").mkdir(parents=True)
+    (home_dir / ".gemini" / "x.txt").write_text("x", encoding="utf-8")
+
+    # paths list + nested tool_input
+    res = evaluate_pre_tool_use(
+        {"tool_name": "read_many_files", "tool_input": {"paths": ["README.md"], "meta": ["ok"]}},
+        ws,
+        "low",
+        state_dir=state_dir,
+        home_dir=home_dir,
+    )
+    assert res == {"decision": "allow"}
+
+    # .gnupg and ~/.gemini
+    for bad in (str(ws / ".gnupg" / "secring"), str(home_dir / ".gemini" / "x.txt")):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": bad}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res["decision"] == "deny"
+
+    # Git scrubber: -U3, --, empty, unclosed quote, escaping pathspec
+    assert evaluate_pre_tool_use(
+        {"tool_name": "run_command", "tool_input": {"command": "git diff -U3 -- README.md"}},
+        ws,
+        "low",
+        state_dir=state_dir,
+        home_dir=home_dir,
+    ) == {"decision": "allow"}
+    for bad_cmd in (
+        "",
+        'git diff "unclosed',
+        "git diff -- ../outside.txt",
+        "git diff -- .env",
+        "git diff -- CREDENTIALS.md",
+        "git show HEAD:antigravity-oauth-token",
+    ):
+        res = evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": bad_cmd}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )
+        assert res["decision"] == "deny"
+
+    # Symlink .git/config
+    git_dir = ws / ".git"
+    git_dir.mkdir(exist_ok=True)
+    os.symlink("/etc/passwd", git_dir / "config")
+    res = evaluate_pre_tool_use(
+        {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+        ws,
+        "low",
+        state_dir=state_dir,
+        home_dir=home_dir,
+    )
+    assert res["decision"] == "deny"
+
+    # Non-string in paths, empty rev: target, and antigravity-oauth-token in workspace
+    (git_dir / "config").unlink()
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"path": str(ws / "antigravity-oauth-token")}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": "git show HEAD:"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )

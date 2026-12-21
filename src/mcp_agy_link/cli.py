@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from mcp_agy_link import __version__
 
@@ -51,6 +53,19 @@ def build_parser() -> argparse.ArgumentParser:
                 default=None,
                 help="Workspace root to use for the sandboxed ACP probe.",
             )
+        elif name == "hook-guard":
+            sub.add_argument(
+                "--workspace",
+                type=str,
+                default=".",
+                help="Workspace root directory for path validation.",
+            )
+            sub.add_argument(
+                "--pathway",
+                choices=("low", "yolo"),
+                default="low",
+                help="Execution pathway policy (low or yolo).",
+            )
     return parser
 
 
@@ -62,13 +77,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 2
     if args.command == "doctor":
-        from pathlib import Path
-
         from mcp_agy_link.agy.doctor import run_doctor
 
         ws = Path(args.workspace) if args.workspace else None
         report = run_doctor(agy_bin=args.agy_bin, workspace_root=ws)
         print(report.to_json() if args.json_output else report.to_human())
         return 0 if report.healthy else 1
+    if args.command == "hook-guard":
+        from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
+
+        raw_stdin = sys.stdin.read()
+        try:
+            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+        except json.JSONDecodeError as exc:
+            print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
+            return 0
+        if not isinstance(payload, dict):
+            print(json.dumps({"decision": "deny", "reason": "Hook payload must be a JSON object."}))
+            return 0
+        decision = evaluate_pre_tool_use(
+            payload,
+            workspace_root=Path(args.workspace),
+            pathway=args.pathway,
+        )
+        print(json.dumps(decision))
+        return 0
     print(f"{args.command}: not yet implemented", file=sys.stderr)
     return 1
