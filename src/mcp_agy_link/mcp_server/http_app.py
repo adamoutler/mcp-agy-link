@@ -513,6 +513,7 @@ def create_http_app(
             else:
                 async with ensure_runner_client(
                     config,
+                    state_db=db_inst,
                     socket_path=socket_path,
                     agy_bin=agy_bin,
                     app_data_dir=app_data_dir,

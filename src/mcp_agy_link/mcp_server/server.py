@@ -963,6 +963,7 @@ def create_mcp_server(
 async def ensure_runner_client(
     config: AppConfig,
     *,
+    state_db: StateDB | None = None,
     socket_path: Path | None = None,
     agy_bin: tuple[str, ...] = ("agy",),
     app_data_dir: Path | None = None,
@@ -972,15 +973,17 @@ async def ensure_runner_client(
     sock = socket_path or (config.state_dir / "runnerd.sock")
     client = RunnerClient(sock)
     if await client.ping():
-        ext_db = StateDB(config.state_db_path)
+        ext_db = state_db if state_db is not None else StateDB(config.state_db_path)
         try:
             yield client, ext_db
         finally:
-            ext_db.close()
+            if state_db is None:
+                ext_db.close()
         return
 
     daemon = RunnerDaemon(
         config,
+        state_db=state_db,
         socket_path=sock,
         agy_bin=agy_bin,
         app_data_dir=app_data_dir,
@@ -990,14 +993,17 @@ async def ensure_runner_client(
         await daemon.start()
     except RuntimeError:
         if await client.ping():
-            daemon.state_db.close()
-            ext_db = StateDB(config.state_db_path)
+            if state_db is None:
+                daemon.state_db.close()
+            ext_db = state_db if state_db is not None else StateDB(config.state_db_path)
             try:
                 yield client, ext_db
             finally:
-                ext_db.close()
+                if state_db is None:
+                    ext_db.close()
             return
-        daemon.state_db.close()
+        if state_db is None:
+            daemon.state_db.close()
         raise
 
     try:

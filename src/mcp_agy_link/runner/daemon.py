@@ -101,6 +101,7 @@ class RunnerDaemon:
         self,
         config: AppConfig,
         *,
+        state_db: StateDB | None = None,
         socket_path: Path | None = None,
         agy_bin: tuple[str, ...] = ("agy",),
         cli_db_path: Path | None = None,
@@ -126,7 +127,8 @@ class RunnerDaemon:
         self.skip_uid_check = skip_uid_check
         self._webhook_sender = webhook_sender
         self._quota_provider = quota_provider
-        self._state_db = StateDB(config.state_db_path)
+        self._owns_state_db = state_db is None
+        self._state_db = state_db if state_db is not None else StateDB(config.state_db_path)
         ensure_spool_dir(config.state_dir)
 
         self._server: asyncio.AbstractServer | None = None
@@ -693,7 +695,8 @@ class RunnerDaemon:
         if self._quarantine_tasks:
             await asyncio.gather(*list(self._quarantine_tasks), return_exceptions=True)
         self.socket_path.unlink(missing_ok=True)
-        self._state_db.close()
+        if self._owns_state_db:
+            self._state_db.close()
 
     async def serve_forever(self) -> None:
         """Start the daemon and serve until cancelled."""

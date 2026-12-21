@@ -1489,5 +1489,57 @@ async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
                 )
             ).status_code == 401
             assert (await cl.post("/oauth/revoke", data={"client_id": pub_cid})).status_code == 200
+
+            # Managed lifespan regression check: tokens minted inside managed_app MUST persist to
+            # disk across separate CLI connections (no unlinked SQLite WAL split-brain on boot).
+            with StateDB(cfg.state_db_path) as sdb_persist:
+                _open_pairing_window(sdb_persist, "PERS-7777")
+            get_p = await cl.get(
+                "/oauth/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": pub_cid,
+                    "redirect_uri": "http://127.0.0.1:9001/cb",
+                    "code_challenge": cc,
+                    "code_challenge_method": "S256",
+                    "state": "persist-check",
+                },
+            )
+            assert get_p.status_code == 200
+            csrf_p = _extract_csrf_token(get_p.text)
+            post_p = await cl.post(
+                "/oauth/authorize",
+                data={
+                    "csrf_token": csrf_p,
+                    "client_id": pub_cid,
+                    "redirect_uri": "http://127.0.0.1:9001/cb",
+                    "code_challenge": cc,
+                    "code_challenge_method": "S256",
+                    "state": "persist-check",
+                    "pairing_code": "PERS-7777",
+                    "decision": "approve",
+                },
+                follow_redirects=False,
+            )
+            assert post_p.status_code == 302
+            p_code = urllib.parse.parse_qs(urllib.parse.urlsplit(post_p.headers["location"]).query)[
+                "code"
+            ][0]
+            tok_p = await cl.post(
+                "/oauth/token",
+                data={
+                    "client_id": pub_cid,
+                    "grant_type": "authorization_code",
+                    "code": p_code,
+                    "redirect_uri": "http://127.0.0.1:9001/cb",
+                    "code_verifier": verifier,
+                },
+            )
+            assert tok_p.status_code == 200
+            with StateDB(cfg.state_db_path) as sdb_verify:
+                listed = {str(r["client_id"]): r for r in sdb_verify.list_oauth_clients()}
+                assert listed[pub_cid]["active_access_tokens"] == 1
+                assert listed[pub_cid]["active_refresh_tokens"] == 1
+
             assert cli.main(["auth", "revoke", "--all"]) == 0
             assert cli.main(["auth", "list"]) == 0
