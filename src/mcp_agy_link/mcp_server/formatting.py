@@ -22,7 +22,6 @@ _GFM_PIPELESS_TABLE_RE = re.compile(
     r"(?:\n[^\n|]*+\|[^\n]*+)*+$"
 )
 _HRULE_RE = re.compile(r"(?m)^[ \t]*+-{3,}+[ \t]*+$")
-_WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _MAX_LEAD_CHARS = 280
 _MAX_LEAD_SENTENCES = 2
@@ -41,18 +40,24 @@ def _strip_markdown_tables(text: str) -> str:
 def _clean_lead(lead_summary: str) -> str:
     """Redact, normalize dashes, drop fenced code/tables, and cap to <=2 sentences / <=280 chars."""
     cleaned = redact(lead_summary)
-    cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
-    cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
-    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
+    if "```" in cleaned:
+        cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
+    if "~~~" in cleaned:
+        cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
+    if "`" in cleaned:
+        cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
     cleaned = _strip_markdown_tables(cleaned)
-    cleaned = _HRULE_RE.sub(" ", cleaned)
-    cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
-    cleaned = cleaned.replace("|", " ")
-    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if "---" in cleaned:
+        cleaned = _HRULE_RE.sub(" ", cleaned)
+    if "\u2014" in cleaned or "\u2013" in cleaned:
+        cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
+    if "|" in cleaned:
+        cleaned = cleaned.replace("|", " ")
+    cleaned = " ".join(cleaned.split())
     if not cleaned:
         return ""
 
-    sentences = _SENTENCE_SPLIT_RE.split(cleaned)
+    sentences = _SENTENCE_SPLIT_RE.split(cleaned, maxsplit=_MAX_LEAD_SENTENCES)
     capped = " ".join(sentences[:_MAX_LEAD_SENTENCES]).strip()
     if len(capped) > _MAX_LEAD_CHARS:
         capped = capped[: _MAX_LEAD_CHARS - 3].rstrip() + "..."

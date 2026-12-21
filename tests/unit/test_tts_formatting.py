@@ -123,12 +123,16 @@ def test_format_tts_reply_redos_immunity_and_midline_code_fence() -> None:
     out_single = format_tts_reply(single_line_fence, ref)
     assert "inline_fenced_secret" not in out_single
 
-    # 4-backtick GFM outer fence wrapping a 3-backtick inner fence must strip the entire block
-    nested_4tick = "Summary ok. ````md\n```py\nx = 1\n```\n```` Second sentence."
+    # 4-backtick outer fence wrapping 3-backtick fence + ~~~ tilde fence + `inline` + ---
+    nested_4tick = (
+        "Summary `ok` done.\n---\n````md\n```py\nx = 1\n```\n```` "
+        "~~~sh\ny = 2\n~~~ Second sentence."
+    )
     out_4tick = format_tts_reply(nested_4tick, ref)
     lead_4tick = out_4tick.split("\n\n", maxsplit=1)[0]
-    assert lead_4tick == "Summary ok. Second sentence."
+    assert lead_4tick == "Summary ok done. Second sentence."
     assert "x = 1" not in lead_4tick
+    assert "y = 2" not in lead_4tick
     assert "`" not in lead_4tick
 
     for adversarial in (
