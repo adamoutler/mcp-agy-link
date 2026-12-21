@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shlex
 import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -16,6 +17,9 @@ from mcp_agy_link.models import Pathway
 _LOW_DENY_RULES: tuple[str, ...] = (
     "read_file(/home/*/.gemini/**)",
     "read_file(/Users/*/.gemini/**)",
+    "read_file(**/.gemini/**)",
+    "read_file(**/.ssh/**)",
+    "read_file(**/.aws/**)",
     "read_file(**/.gnupg/**)",
     "read_file(**/.password-store/**)",
     "read_file(**/CREDENTIALS*)",
@@ -85,18 +89,18 @@ def stage_overlay(
     workspace_root: Path,
     *,
     app_data_dir: Path | None = None,
-    hook_command: str = "mcp-agy-link hook-guard",
+    hook_command: str | None = None,
 ) -> OverlayContext:
     """Stage an ephemeral ``agy`` CLI overlay for *pathway*.
 
     - ``"low"``: creates ``.mcp-agy-link-low-<hex>`` under *app_data_dir*
       (defaulting to ``~/.gemini/antigravity-cli``), writes ``settings.json``
-      and ``hooks.json`` with ``0o600`` permissions, and emits ONLY
+      and ``hooks.json`` with ``0o600`` permissions (binding ``--workspace``
+      and ``--pathway low`` when *hook_command* is ``None``), and emits ONLY
       ``("--cli_dir_name", rel_name)``.
     - ``"yolo"``: emits ``("--dangerously-skip-permissions",)`` with no
       directory overrides and a no-op cleanup.
     """
-    _ = workspace_root  # Reserved for future workspace-scoped overlay checks.
     if pathway == "yolo":
         return OverlayContext(
             pathway="yolo",
@@ -106,6 +110,13 @@ def stage_overlay(
         )
     if pathway != "low":
         raise ValueError(f"Unsupported pathway: {pathway!r}")
+
+    real_workspace = os.path.realpath(workspace_root)
+    resolved_hook_cmd = (
+        hook_command
+        if hook_command is not None
+        else f"mcp-agy-link hook-guard --workspace {shlex.quote(str(real_workspace))} --pathway low"
+    )
 
     base_dir = (
         app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
@@ -133,7 +144,7 @@ def stage_overlay(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": hook_command,
+                            "command": resolved_hook_cmd,
                         }
                     ],
                 }
@@ -160,12 +171,7 @@ def build_sanitized_child_env(
     *,
     pathway: Pathway = "low",
 ) -> dict[str, str]:
-    """Return a child process environment dictionary for *pathway*.
-
-    In ``"low"``, strips dangerous git/editor/pager override variables and
-    pins safe git configuration. In ``"yolo"``, returns a clean copy
-    preserving user environment for MCP servers, skills, and ``/browser``.
-    """
+    """Return a child process environment dictionary for *pathway*."""
     env = dict(os.environ if base_env is None else base_env)
     if pathway == "yolo":
         return env

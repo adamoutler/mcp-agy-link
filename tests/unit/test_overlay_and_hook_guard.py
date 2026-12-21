@@ -431,5 +431,238 @@ def test_hook_guard_additional_edge_cases(tmp_path: Path) -> None:
             state_dir=state_dir,
             home_dir=home_dir,
         )["decision"]
+        == "deny"
+    )
+
+
+def test_hook_guard_adversarial_bypasses_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression suite for all Reality Checker AGYLINK-6 adversarial bypasses."""
+    from mcp_agy_link.agy.overlay import stage_overlay
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "README.md").write_text("safe", encoding="utf-8")
+    (ws / "Credentials.md").write_text("secret", encoding="utf-8")
+    (ws / ".ENV").write_text("secret", encoding="utf-8")
+    (ws / ".ssh").mkdir()
+    (ws / ".ssh" / "id_ed25519").write_text("secret", encoding="utf-8")
+    (ws / ".aws").mkdir()
+    (ws / ".aws" / "credentials").write_text("secret", encoding="utf-8")
+
+    home_dir = tmp_path / "home"
+    (home_dir / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    oauth_tok = home_dir / ".gemini" / "antigravity-oauth-token"
+    oauth_tok.write_text("oauth-secret", encoding="utf-8")
+    (ws / "link_oauth.txt").symlink_to(oauth_tok)
+
+    state_dir = home_dir / ".local" / "state" / "mcp-agy-link"
+    state_dir.mkdir(parents=True)
+    state_db = state_dir / "state.db"
+    state_db.write_text("state", encoding="utf-8")
+
+    # Default hooks.json binds --workspace <real_ws> --pathway low
+    with stage_overlay("low", ws, app_data_dir=tmp_path / "appdata") as ctx:
+        assert ctx.overlay_dir is not None
+        hooks_data = json.loads((ctx.overlay_dir / "hooks.json").read_text(encoding="utf-8"))
+        hook_cmd = hooks_data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        assert "--workspace" in hook_cmd
+        assert "--pathway low" in hook_cmd
+
+    # Empty stdin to cli hook-guard fails closed
+    with patch("sys.stdin", io.StringIO("   ")):
+        assert main(["hook-guard", "--workspace", str(ws), "--pathway", "low"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+    # 1. run_shell_command, unlisted mutating/MCP tools, missing tool_name, non-dict tool_input
+    assert (
+        evaluate_pre_tool_use(
+            {
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "cat ~/.gemini/antigravity-oauth-token"},
+            },
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
         == "allow"
+    )
+    for denied_payload in (
+        {"tool_name": "mcp_kanban_create_ticket", "tool_input": {"title": "x"}},
+        {"tool_name": "save_memory", "tool_input": {"fact": "x"}},
+        {"tool_input": {"Path": "README.md"}},
+        {"tool_name": "read_file", "tool_input": "not-a-dict"},
+        {"tool_name": "read_file", "tool_input": {}},
+        {"tool_name": "read_file", "tool_input": {"Path": "bad\x00file"}},
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                denied_payload,
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # 2. Capitalized "Path", ~ expansion, state_dir inside yolo shell command, .ssh/.aws, mixed case
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "read_file", "tool_input": {"Path": "README.md"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+    for bad_path in (
+        str(ws / "link_oauth.txt"),
+        "Credentials.md",
+        ".ENV",
+        ".ssh/id_ed25519",
+        ".aws/credentials",
+        "~/.gemini/antigravity-oauth-token",
+        "~/.local/state/mcp-agy-link/state.db",
+        "~root/.ssh/id_rsa",
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "read_file", "tool_input": {"Path": bad_path}},
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    for yolo_state_payload in (
+        {"tool_name": "read_file", "tool_input": {"Path": "~/.local/state/mcp-agy-link/state.db"}},
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": f"sqlite3 --db={state_db} .dump"},
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "cat $XDG_STATE_HOME/mcp-agy-link/state.db"},
+        },
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                yolo_state_payload,
+                ws,
+                "yolo",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # Unsupported pathway, missing tool_input on list_dir, and --max-count=5 git flag
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "list_dir"},
+            ws,
+            "invalid",  # type: ignore[arg-type]
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "list_dir"},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git log --max-count=5"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+
+    # 3. Git index/magic pathspecs, globs, [include], >256 KiB .git/config, and symlinked .git
+    for bad_git in (
+        "git show :0:.env",
+        "git show :0:CREDENTIALS.md",
+        "git diff -- ::.env",
+        "git diff -- ::link_oauth.txt",
+        "git diff -- [.]env",
+        "git diff -- .e*",
+        "git show HEAD:[C]REDENTIALS.md",
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "run_shell_command", "tool_input": {"command": bad_git}},
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    git_dir = ws / ".git"
+    git_dir.mkdir(exist_ok=True)
+    (git_dir / "config").write_text("[include]\n\tpath = /etc/gitconfig\n", encoding="utf-8")
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+
+    (git_dir / "config").write_text("x" * 270_000, encoding="utf-8")
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+
+    (git_dir / "config").unlink()
+    git_dir.rmdir()
+    outside_git = tmp_path / "outside_git"
+    outside_git.mkdir()
+    (ws / ".git").symlink_to(outside_git)
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_shell_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
     )
