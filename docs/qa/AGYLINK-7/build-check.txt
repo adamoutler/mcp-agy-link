@@ -4,38 +4,38 @@ All checks passed!
 Success: no issues found in 51 source files
 All checked dependency licenses are in the permissive allowlist.
 
-=== GITHUB ACTIONS MULTI-ARCH CI RUN 50811590328 (COMMIT b77eb513bc27c1c55d236c5e51cf572bd6e222f4) ===
+=== GITHUB ACTIONS MULTI-ARCH CI RUN 50812767531 (COMMIT 01cb47f58b5489fd1307b810bdeff0f5c34c3ce9) ===
 
-✓ main CI · 50811590328
+✓ main CI · 50812767531
 Triggered via push about 1 minute ago
 
 JOBS
-✓ ubuntu-latest / Python 3.12 in 36s (ID 156810851096)
-✓ ubuntu-latest / Python 3.11 in 28s (ID 156810851469)
-✓ ubuntu-24.04-arm / Python 3.12 in 30s (ID 156810851506)
-✓ ubuntu-latest / Python 3.13 in 28s (ID 156810851685)
-✓ ubuntu-24.04-arm / Python 3.11 in 26s (ID 156810851797)
-✓ ubuntu-24.04-arm / Python 3.13 in 30s (ID 156810851869)
+✓ ubuntu-latest / Python 3.13 in 32s (ID 156814852433)
+✓ ubuntu-24.04-arm / Python 3.13 in 29s (ID 156814852808)
+✓ ubuntu-latest / Python 3.11 in 28s (ID 156814852871)
+✓ ubuntu-latest / Python 3.12 in 35s (ID 156814852914)
+✓ ubuntu-24.04-arm / Python 3.12 in 29s (ID 156814853037)
+✓ ubuntu-24.04-arm / Python 3.11 in 28s (ID 156814853086)
 
 ANNOTATIONS
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-latest / Python 3.12: .github#2
+ubuntu-latest / Python 3.13: .github#2
+
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+ubuntu-24.04-arm / Python 3.13: .github#2
 
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
 ubuntu-latest / Python 3.11: .github#2
 
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-24.04-arm / Python 3.12: .github#2
+ubuntu-latest / Python 3.12: .github#2
 
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-latest / Python 3.13: .github#2
+ubuntu-24.04-arm / Python 3.12: .github#2
 
 ! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
 ubuntu-24.04-arm / Python 3.11: .github#2
 
-! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4, astral-sh/setup-uv@v6. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
-ubuntu-24.04-arm / Python 3.13: .github#2
-
 
 For more information about a job, try: gh run view --job=<job-id>
-View this run on GitHub: https://github.com/adamoutler/mcp-agy-link/actions/runs/50811590328
+View this run on GitHub: https://github.com/adamoutler/mcp-agy-link/actions/runs/50812767531

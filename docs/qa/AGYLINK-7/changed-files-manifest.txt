@@ -1,6 +1,6 @@
-e13e355f4f67dde5e68a52c490f5177b5894829bcf4801c31fe5cf0bb4c5644d  docs/qa/AGYLINK-7/git-diff.patch
-75e508139155ee85d84bddb8d482f7da553af9702aeea7544340153484f9155f  docs/qa/AGYLINK-7/unit-test-results.txt
-2530ebab14caa4940e5bc5e576fa2c084312d5dbf2488d9983dae5ee57e6f71e  docs/qa/AGYLINK-7/build-check.txt
-03d4d4949ce863baf3010279e336baa3ab10945cbbeba808cb3cc485106485c1  docs/qa/AGYLINK-7/api-specialist-review.md
+45f42684a8ffe9f6273eb9d4cf47eb49c806f30dae7cb399a6caad3a2f2bf38d  docs/qa/AGYLINK-7/git-diff.patch
+772509745ef692bf800ad1626b3fd5319381975d8734cada7ee15395a0820172  docs/qa/AGYLINK-7/unit-test-results.txt
+a2c67acf14598a099ffb1e0023053b231c658873baf29e99ebfb75ecb7cb24a8  docs/qa/AGYLINK-7/build-check.txt
+5dbb0292c9d58894cd9c03cc037925952131aa9e3ff6faea607ba7cf1fd0d1c5  docs/qa/AGYLINK-7/api-specialist-review.md
 776a582d06bd15aa84e9af9e6c3f8ac5f8a7f38d330aa7ed4099fa5bf1eaa46a  docs/qa/AGYLINK-7/ui-specialist-review.md
-69593ae42cc35b2f5a4dd35318c0fdc8cba97662a46a8a394f5e2454700d912b  docs/qa/AGYLINK-7/message-to-reality-checker.md
+43a59fd887eed14207d852afc3b1c7bfdb273e649e11c4c3a3220ca8b476e678  docs/qa/AGYLINK-7/message-to-reality-checker.md

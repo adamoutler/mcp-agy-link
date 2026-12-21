@@ -1,9 +1,3 @@
-commit b77eb513bc27c1c55d236c5e51cf572bd6e222f4
-Author: Adam Outler <adamoutler@gmail.com>
-Date:   Mon Dec 21 08:30:27 2026 -0500
-
-    feat(runner): implement 0600 Unix socket runnerd, zero-SIGKILL ACP worker, and webhooks (AGYLINK-7)
-
 diff --git a/src/mcp_agy_link/agy/GEMINI.md b/src/mcp_agy_link/agy/GEMINI.md
 index 517c43b..26d8678 100644
 --- a/src/mcp_agy_link/agy/GEMINI.md
@@ -18,10 +12,10 @@ index 517c43b..26d8678 100644
  - Python stdlib (`asyncio`, `ctypes`, `difflib`, `fcntl`, `json`, `os`, `pathlib`, `shlex`, `sqlite3`, `stat`, `subprocess`, `urllib.parse`).
 diff --git a/src/mcp_agy_link/agy/acp_worker.py b/src/mcp_agy_link/agy/acp_worker.py
 new file mode 100644
-index 0000000..08b1da1
+index 0000000..35cc468
 --- /dev/null
 +++ b/src/mcp_agy_link/agy/acp_worker.py
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,557 @@
 +"""Single-turn JSON-RPC ACP worker for Antigravity with zero-SIGKILL graceful teardown."""
 +
 +from __future__ import annotations
@@ -238,6 +232,9 @@ index 0000000..08b1da1
 +    inner_cmd: list[str],
 +) -> tuple[list[str], SandboxSpec, bool]:
 +    """Return ``(spawn_argv, sandbox_spec, use_landlock_preexec)`` for Pathway 1."""
++    log_parent = request.log_file.parent
++    if log_parent.is_symlink():
++        raise PermissionError(f"Refusing symlinked ACP log directory: {log_parent}")
 +    extra_reads: list[Path] = []
 +    for tok in _resolve_agy_cmd(request.agy_bin):
 +        if tok.startswith("-"):
@@ -252,6 +249,7 @@ index 0000000..08b1da1
 +        cache_dir=request.cache_dir,
 +        overlay_dir=overlay_ctx.overlay_dir,
 +        extra_read_paths=tuple(extra_reads),
++        extra_write_paths=(log_parent,),
 +    )
 +    if sys.platform == "darwin":
 +        profile = build_seatbelt_profile(spec)
@@ -412,7 +410,10 @@ index 0000000..08b1da1
 +            text = raw.decode("utf-8", errors="replace").strip()
 +            if not text:
 +                return {}
-+            obj = json.loads(text)
++            try:
++                obj = json.loads(text)
++            except json.JSONDecodeError:
++                return {}
 +            return obj if isinstance(obj, dict) else {}
 +
 +        async def _handle_notification_or_request(msg: dict[str, Any]) -> str | None:
@@ -632,7 +633,7 @@ index c2f6a32..0e4c5f5 100644
 -            proc.stdin.close()
 +        _sever_async_pipe_transports(proc)
 diff --git a/src/mcp_agy_link/agy/sandbox.py b/src/mcp_agy_link/agy/sandbox.py
-index bc6b500..cae2f39 100644
+index bc6b500..0a10410 100644
 --- a/src/mcp_agy_link/agy/sandbox.py
 +++ b/src/mcp_agy_link/agy/sandbox.py
 @@ -11,6 +11,7 @@ import stat
@@ -682,6 +683,22 @@ index bc6b500..cae2f39 100644
  def build_default_sandbox_spec(
      workspace_root: Path,
      home_dir: Path | None = None,
+@@ -201,6 +234,7 @@ def build_default_sandbox_spec(
+     cache_dir: Path | None = None,
+     overlay_dir: Path | None = None,
+     extra_read_paths: tuple[Path, ...] = (),
++    extra_write_paths: tuple[Path, ...] = (),
+ ) -> SandboxSpec:
+     """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
+     home = home_dir if home_dir is not None else Path.home()
+@@ -276,6 +310,7 @@ def build_default_sandbox_spec(
+         Path(tempfile.gettempdir()),
+         Path("/dev/null"),
+         Path("/dev/urandom"),
++        *extra_write_paths,
+     ]
+     if overlay_dir is not None:
+         write_candidates.append(overlay_dir / "cache")
 diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
 index 430eca5..0ff5fbf 100644
 --- a/src/mcp_agy_link/cli.py
@@ -912,10 +929,10 @@ index 0000000..c54399d
 +        return await self.request({"action": "telemetry"})
 diff --git a/src/mcp_agy_link/runner/daemon.py b/src/mcp_agy_link/runner/daemon.py
 new file mode 100644
-index 0000000..ca808d6
+index 0000000..df684db
 --- /dev/null
 +++ b/src/mcp_agy_link/runner/daemon.py
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,714 @@
 +"""0600 Unix domain socket runnerd supervisor with SO_PEERCRED and detached quarantine."""
 +
 +from __future__ import annotations
@@ -1178,7 +1195,7 @@ index 0000000..ca808d6
 +                    app_data_dir=self.app_data_dir,
 +                    home_dir=self.home_dir,
 +                    state_dir=self.config.state_dir,
-+                    cache_dir=self.config.cache_dir.parent.parent,
++                    cache_dir=self.config.cache_dir,
 +                    new_title_prefix=self.config.new_title_prefix,
 +                    enable_browser=enable_browser,
 +                    slash_command=slash_command,
@@ -1251,6 +1268,8 @@ index 0000000..ca808d6
 +        ws = resolve_workspace(str(project) if project else None, self.config)
 +        pathway = cast(Pathway, str(row["pathway"]))
 +        conv_uuid = str(row["conversation_uuid"]) if row.get("conversation_uuid") else None
++        enable_browser = str(row.get("enable_browser") or "0") in ("1", "true", "True")
++        slash_cmd = str(row["slash_command"]) if row.get("slash_command") else None
 +        job = self._state_db.get_job(job_id)
 +        title = job.title if job is not None else provisional_slug(str(row["message"]))
 +        self._cancel_events[job_id] = asyncio.Event()
@@ -1264,8 +1283,8 @@ index 0000000..ca808d6
 +                conversation_uuid=conv_uuid,
 +                existing_title=title if conv_uuid else None,
 +                project=str(project) if project else None,
-+                enable_browser=False,
-+                slash_command=None,
++                enable_browser=enable_browser,
++                slash_command=slash_cmd,
 +            )
 +        )
 +        self._active_tasks[job_id] = task
@@ -1335,6 +1354,8 @@ index 0000000..ca808d6
 +                pathway=pathway,
 +                conversation_uuid=conv_uuid,
 +                project=project,
++                enable_browser=enable_browser,
++                slash_command=slash_command,
 +            )
 +            return {
 +                "ok": True,
@@ -1460,9 +1481,17 @@ index 0000000..ca808d6
 +            }
 +
 +        cancel_ev = self._cancel_events.get(target_job_id)
++        done_ev = self._done_events.get(target_job_id)
++        if cancel_ev is None and done_ev is None:
++            # Orphaned RUNNING job from an earlier daemon instance: reconcile deterministically.
++            self._state_db.update_job_status(
++                target_job_id,
++                JobStatus.CANCELLED,
++                error_message="Orphaned running turn cancelled.",
++            )
++            return self.get_job_payload(target_job_id)
 +        if cancel_ev is not None:
 +            cancel_ev.set()
-+        done_ev = self._done_events.get(target_job_id)
 +        if done_ev is not None:
 +            with contextlib.suppress(TimeoutError):
 +                await asyncio.wait_for(asyncio.shield(done_ev.wait()), timeout=6.0)
@@ -1559,11 +1588,12 @@ index 0000000..ca808d6
 +                await writer.wait_closed()
 +
 +    async def start(self) -> None:
-+        """Validate UID/inode, bind 0600 Unix socket, and start scheduler."""
++        """Validate UID/inode, reconcile stale jobs, bind 0600 Unix socket, and start scheduler."""
 +        if not self.skip_uid_check and self.cli_db_path.exists():
 +            verify_uid_and_db_inode(self.cli_db_path)
 +        _ensure_socket_parent(self.socket_path)
 +        _remove_stale_socket(self.socket_path)
++        self._state_db.fail_orphaned_running_jobs()
 +
 +        old_umask = os.umask(0o077)
 +        try:
@@ -2025,10 +2055,79 @@ index 0000000..1c8a13e
 +        finally:
 +            await resp.aclose()
 diff --git a/src/mcp_agy_link/store/state_db.py b/src/mcp_agy_link/store/state_db.py
-index 573aa47..580aa02 100644
+index 573aa47..c5823a4 100644
 --- a/src/mcp_agy_link/store/state_db.py
 +++ b/src/mcp_agy_link/store/state_db.py
-@@ -329,6 +329,55 @@ class StateDB:
+@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS queued_turns (
+     message TEXT NOT NULL,
+     pathway TEXT NOT NULL CHECK (pathway IN ('low', 'yolo')),
+     project TEXT,
++    enable_browser INTEGER NOT NULL DEFAULT 0,
++    slash_command TEXT,
+     created_at TEXT NOT NULL
+ );
+ 
+@@ -102,6 +104,7 @@ class StateDB:
+             self._conn.execute("PRAGMA foreign_keys = ON;")
+             self._conn.execute("PRAGMA secure_delete = ON;")
+             self._conn.executescript(_SCHEMA_SQL)
++            self._migrate_queued_turns_columns()
+             self._commit_locked()
+         except Exception:
+             self._conn.close()
+@@ -192,6 +195,18 @@ class StateDB:
+             finally:
+                 os.close(fd)
+ 
++    def _migrate_queued_turns_columns(self) -> None:
++        cols = {
++            str(row["name"])
++            for row in self._conn.execute("PRAGMA table_info(queued_turns)").fetchall()
++        }
++        if "enable_browser" not in cols:
++            self._conn.execute(
++                "ALTER TABLE queued_turns ADD COLUMN enable_browser INTEGER NOT NULL DEFAULT 0"
++            )
++        if "slash_command" not in cols:
++            self._conn.execute("ALTER TABLE queued_turns ADD COLUMN slash_command TEXT")
++
+     def _commit_locked(self) -> None:
+         self._secure_wal_sidecars(self.db_path)
+         self._conn.commit()
+@@ -309,16 +324,29 @@ class StateDB:
+         pathway: Pathway,
+         conversation_uuid: str | None = None,
+         project: str | None = None,
++        enable_browser: bool = False,
++        slash_command: str | None = None,
+     ) -> None:
+         """Enqueue a turn associated with an existing job."""
+         with self._lock:
+             self._conn.execute(
+                 """
+                 INSERT INTO queued_turns (
+-                    turn_id, job_id, conversation_uuid, message, pathway, project, created_at
+-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
++                    turn_id, job_id, conversation_uuid, message, pathway,
++                    project, enable_browser, slash_command, created_at
++                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 """,
+-                (turn_id, job_id, conversation_uuid, message, pathway, project, _utc_now_iso()),
++                (
++                    turn_id,
++                    job_id,
++                    conversation_uuid,
++                    message,
++                    pathway,
++                    project,
++                    1 if enable_browser else 0,
++                    slash_command,
++                    _utc_now_iso(),
++                ),
+             )
+             self._commit_locked()
+ 
+@@ -329,6 +357,55 @@ class StateDB:
              self._commit_locked()
              return cur.rowcount > 0
  
@@ -2084,6 +2183,34 @@ index 573aa47..580aa02 100644
      # --- OAuth Clients & Tokens CRUD ---
  
      def upsert_oauth_client(
+@@ -477,6 +554,27 @@ class StateDB:
+             self._commit_locked()
+             return cur.rowcount > 0
+ 
++    def fail_orphaned_running_jobs(
++        self,
++        *,
++        reason: str = "Interrupted by runnerd restart.",
++    ) -> int:
++        """Transition stale RUNNING jobs left over from a prior daemon lifetime to FAILED."""
++        now = _utc_now_iso()
++        with self._lock:
++            cur = self._conn.execute(
++                """
++                UPDATE jobs
++                   SET status = ?,
++                       error_message = COALESCE(error_message, ?),
++                       updated_at = ?
++                 WHERE status = ?
++                """,
++                (JobStatus.FAILED.value, reason, now, JobStatus.RUNNING.value),
++            )
++            self._commit_locked()
++            return int(cur.rowcount)
++
+     # --- Telemetry ---
+ 
+     def get_runner_telemetry(self) -> RunnerTelemetry:
 diff --git a/tests/fake_agy/cli.py b/tests/fake_agy/cli.py
 index 38a6052..402b387 100755
 --- a/tests/fake_agy/cli.py
@@ -2395,10 +2522,10 @@ index 0000000..02fc9f0
 +"""Integration tests for mcp-agy-link."""
 diff --git a/tests/integration/test_runnerd_lifecycle_and_locks.py b/tests/integration/test_runnerd_lifecycle_and_locks.py
 new file mode 100644
-index 0000000..caaa849
+index 0000000..23ebd73
 --- /dev/null
 +++ b/tests/integration/test_runnerd_lifecycle_and_locks.py
-@@ -0,0 +1,972 @@
+@@ -0,0 +1,1178 @@
 +"""Integration tests for runnerd socket, ACP worker, PresenceLock, and SIGTERM teardown."""
 +
 +from __future__ import annotations
@@ -3090,6 +3217,7 @@ index 0000000..caaa849
 +        "    p.parse_args()\n"
 +        "    fail_on = os.environ.get('FAKE_AGY_FAIL_RPC', '')\n"
 +        "    allow_path = os.environ.get('FAKE_AGY_ALLOW_PATH', '')\n"
++        "    sys.stdout.write('WARNING: benign cli banner on stdout\\n')\n"
 +        "    sys.stdout.write('\\n'); sys.stdout.flush()\n"
 +        "    for line in sys.stdin:\n"
 +        "        if not line.strip(): continue\n"
@@ -3371,6 +3499,211 @@ index 0000000..caaa849
 +            monkeypatch.delenv("FAKE_AGY_IGNORE_EOF", raising=False)
 +            monkeypatch.delenv("FAKE_AGY_IGNORE_EOF_SECONDS", raising=False)
 +            monkeypatch.delenv("FAKE_AGY_IGNORE_SIGTERM", raising=False)
++
++
++@pytest.mark.asyncio
++async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_reconcile(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    import sqlite3 as _sqlite3
++    import tempfile as _tempfile
++
++    from mcp_agy_link.agy.acp_worker import _build_low_spawn_spec
++    from mcp_agy_link.agy.overlay import stage_overlay
++    from mcp_agy_link.agy.quota import QuotaBucket, QuotaGroup, QuotaStatus
++    from mcp_agy_link.models import JobRecord, RunnerTelemetry
++    from mcp_agy_link.store.state_db import StateDB
++
++    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    cli_db = app_data / "conversation_summaries.db"
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++
++    # 1. Legacy StateDB schema migration adds enable_browser & slash_command automatically
++    legacy_db_path = tmp_path / "legacy_state" / "state.db"
++    legacy_db_path.parent.mkdir(mode=0o700, parents=True)
++    raw_conn = _sqlite3.connect(legacy_db_path)
++    raw_conn.execute(
++        """
++        CREATE TABLE queued_turns (
++            turn_id TEXT PRIMARY KEY,
++            job_id TEXT NOT NULL,
++            conversation_uuid TEXT,
++            message TEXT NOT NULL,
++            pathway TEXT NOT NULL,
++            project TEXT,
++            created_at TEXT NOT NULL
++        )
++        """
++    )
++    raw_conn.commit()
++    raw_conn.close()
++    os.chmod(legacy_db_path, 0o600)
++    with StateDB(legacy_db_path) as migrated_db:
++        migrated_db.create_job(
++            JobRecord(
++                job_id="orphan-run",
++                conversation_uuid=None,
++                title="Crashed Turn",
++                pathway="low",
++                status=JobStatus.RUNNING,
++            )
++        )
++        assert migrated_db.fail_orphaned_running_jobs() == 1
++        rec = migrated_db.get_job("orphan-run")
++        assert rec is not None and rec.status == JobStatus.FAILED
++
++    # 2. Custom cache_dir (not ending in mcp-agy-link/acp-logs) puts log_file.parent in write_paths
++    #    and symlinked log_file.parent fails closed.
++    custom_cache = tmp_path / "flat_custom_logs"
++    custom_cache.mkdir()
++    sym_logs = tmp_path / "sym_logs"
++    sym_logs.symlink_to(custom_cache)
++    ov = stage_overlay("low", ws, app_data_dir=app_data)
++    try:
++        custom_req = AcpTurnRequest(
++            job_id="job-custom-cache",
++            workspace_root=ws,
++            message="check log dir",
++            pathway="low",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=custom_cache / "job-custom-cache.log",
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            home_dir=tmp_path / "home",
++            app_data_dir=app_data,
++            cache_dir=custom_cache,
++        )
++        _, spec, _ = _build_low_spawn_spec(custom_req, ov, ["agy", "acp"])
++        assert custom_cache in spec.write_paths
++
++        sym_req = AcpTurnRequest(
++            job_id="job-sym-log",
++            workspace_root=ws,
++            message="x",
++            pathway="low",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=sym_logs / "job.log",
++            home_dir=tmp_path / "home",
++            app_data_dir=app_data,
++        )
++        with pytest.raises(PermissionError, match="symlinked ACP log directory"):
++            _build_low_spawn_spec(sym_req, ov, ["agy", "acp"])
++    finally:
++        ov.cleanup()
++
++    # 3. Queued when_quota_ready=True YOLO turns preserve enable_browser=True and slash_command,
++    #    RunnerDaemon.start() reconciles pre-existing orphaned RUNNING rows, and cancel_turn handles
++    #    an orphaned RUNNING row deterministically.
++    with _tempfile.TemporaryDirectory(prefix="agyrc-") as sdir:
++        state_dir = tmp_path / "rc_state" / "mcp-agy-link"
++        cfg = AppConfig(
++            default_dir=ws,
++            state_dir=state_dir,
++            state_db_path=state_dir / "state.db",
++            cache_dir=custom_cache,
++            allow_yolo=True,
++            wait_seconds=8,
++        )
++        with StateDB(cfg.state_db_path) as pre_db:
++            pre_db.create_job(
++                JobRecord(
++                    job_id="job-pre-crash",
++                    conversation_uuid=None,
++                    title="Pre Crash",
++                    pathway="low",
++                    status=JobStatus.RUNNING,
++                )
++            )
++
++        daemon = RunnerDaemon(
++            cfg,
++            socket_path=Path(sdir) / "rc.sock",
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=cli_db,
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            presence_dir=app_data / "presence",
++            quota_provider=lambda: asyncio.sleep(
++                0,
++                result=QuotaStatus(
++                    groups=(
++                        QuotaGroup(
++                            name="Pro",
++                            buckets=(
++                                QuotaBucket(
++                                    bucket_id="pro",
++                                    name="Pro",
++                                    window="5h",
++                                    remaining_percent=90.0,
++                                    reset_time=None,
++                                ),
++                            ),
++                        ),
++                    ),
++                    telemetry=RunnerTelemetry(),
++                    raw_mode="pro",
++                    cached=False,
++                ),
++            ),
++            quota_poll_seconds=0.05,
++            skip_uid_check=True,
++        )
++        await daemon.start()
++        try:
++            # Pre-crash RUNNING job was reconciled on start()
++            reconciled = daemon.get_job_payload("job-pre-crash")
++            assert reconciled["status"] == JobStatus.FAILED.value
++
++            # Orphaned RUNNING job inserted without in-memory task is cancelled deterministically
++            daemon.state_db.create_job(
++                JobRecord(
++                    job_id="job-orphan-cancel",
++                    conversation_uuid=None,
++                    title="Orphan Cancel",
++                    pathway="low",
++                    status=JobStatus.RUNNING,
++                )
++            )
++            c_orphan = await daemon.cancel_turn(job_id="job-orphan-cancel")
++            assert c_orphan["status"] == JobStatus.CANCELLED.value
++
++            # Queued YOLO turn with enable_browser=True
++            q_browser = await daemon.dispatch_turn(
++                message="inspect gemini devmode",
++                pathway="yolo",
++                when_quota_ready=True,
++                enable_browser=True,
++            )
++            # Queued YOLO turn with slash_command="/plan"
++            q_slash = await daemon.dispatch_turn(
++                message="outline architecture",
++                pathway="yolo",
++                when_quota_ready=True,
++                slash_command="/plan",
++            )
++            for jid in (q_browser["job_id"], q_slash["job_id"]):
++                for _ in range(40):
++                    got = daemon.get_job_payload(jid)
++                    if got["status"] == JobStatus.COMPLETED.value:
++                        break
++                    await asyncio.sleep(0.05)
++
++            got_browser = daemon.get_job_payload(q_browser["job_id"])
++            assert got_browser["status"] == JobStatus.COMPLETED.value
++            assert "/browser inspect gemini devmode" in got_browser["response_text"]
++            assert (custom_cache / f"{q_browser['job_id']}.log").is_file()
++
++            got_slash = daemon.get_job_payload(q_slash["job_id"])
++            assert got_slash["status"] == JobStatus.COMPLETED.value
++            assert "/plan outline architecture" in got_slash["response_text"]
++        finally:
++            await daemon.stop()
 diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
 index ea99a2b..af4c1e9 100644
 --- a/tests/unit/test_config_and_models.py
