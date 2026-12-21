@@ -1,0 +1,16 @@
+$ uv run python scripts/check_no_sigkill.py
+No-SIGKILL static AST gate passed (0 violations).
+$ uv run python scripts/check_licenses.py --include-dev
+All checked dependency licenses are in the permissive allowlist.
+$ uv run ruff check src tests scripts
+All checks passed!
+$ uv run ruff format --check src tests scripts
+74 files already formatted
+$ uv run mypy --strict src tests scripts
+Success: no issues found in 65 source files
+$ uv build --wheel
+total 160
+drwxr-xr-x  2 adamoutler vboxusers   4096 Dec 21 10:09 .
+drwxr-xr-x 13 adamoutler vboxusers   4096 Dec 21 10:09 ..
+-rw-r--r--  1 adamoutler vboxusers      1 Dec 21 10:09 .gitignore
+-rw-r--r--  1 adamoutler vboxusers 150423 Dec 21 10:09 mcp_agy_link-0.1.0-py3-none-any.whl

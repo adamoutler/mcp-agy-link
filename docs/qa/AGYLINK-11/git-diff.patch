@@ -1,0 +1,1378 @@
+commit 88a585af91e124dafe79fd73a73930d33095f5f8
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Mon Dec 21 10:11:15 2026 -0500
+
+    feat(ui,assets): add custom brand icon assets, SEP-973 MCP icons, and 375px OAuth 2.1 consent UI (AGYLINK-11)
+
+diff --git a/README.md b/README.md
+index ee340c3..fee4522 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,4 @@
+-# `mcp-agy-link`
++# <img src="src/mcp_agy_link/assets/icon.svg" width="36" height="36" alt="mcp-agy-link icon" align="top"> `mcp-agy-link`
+ 
+ Auditable pure-Python **Model Context Protocol (MCP)** bridge (`uvx --no-build mcp-agy-link` / `python3` / `docker pull`) connecting **Google Gemini App** (Web, Task/Agent mode, Android Auto, and off-desk voice), **Open WebUI**, **Claude / Claude Code**, and **OpenAI Codex** to your local **Google Antigravity (`agy`)** personal assistant folder (such as **Meatloaf-Bot**), named project workspaces, `brain/` FTS5 knowledge base, and model quotas.
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+index cbc5b75..277d3b5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -34,6 +34,11 @@ dev = [
+ 
+ [tool.hatch.build.targets.wheel]
+ packages = ["src/mcp_agy_link"]
++artifacts = [
++  "src/mcp_agy_link/assets/*.svg",
++  "src/mcp_agy_link/assets/*.png",
++  "src/mcp_agy_link/assets/*.ico",
++]
+ 
+ [tool.ruff]
+ target-version = "py311"
+diff --git a/src/mcp_agy_link/GEMINI.md b/src/mcp_agy_link/GEMINI.md
+index ba7b809..53a8268 100644
+--- a/src/mcp_agy_link/GEMINI.md
++++ b/src/mcp_agy_link/GEMINI.md
+@@ -9,7 +9,7 @@ Top-level package entrypoints, runtime configuration, and shared domain models f
+ 
+ ## What It Depends On
+ - Python stdlib (`argparse`, `dataclasses`, `enum`, `json`, `os`, `pathlib`, `re`, `sys`, `typing`).
+-- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.mcp_server`, `mcp_agy_link.oauth`, `mcp_agy_link.runner`, `mcp_agy_link.security`, `mcp_agy_link.store`, and `mcp_agy_link.tunnel`.
++- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.assets`, `mcp_agy_link.mcp_server`, `mcp_agy_link.oauth`, `mcp_agy_link.runner`, `mcp_agy_link.security`, `mcp_agy_link.store`, and `mcp_agy_link.tunnel`.
+ 
+ ## What Depends On It
+ - Console script `mcp-agy-link = "mcp_agy_link.cli:main"` (`pyproject.toml`), `python3 -m mcp_agy_link`, and all internal subpackages.
+diff --git a/src/mcp_agy_link/assets/GEMINI.md b/src/mcp_agy_link/assets/GEMINI.md
+new file mode 100644
+index 0000000..e3b25a1
+--- /dev/null
++++ b/src/mcp_agy_link/assets/GEMINI.md
+@@ -0,0 +1,18 @@
++# GEMINI.md - `mcp_agy_link.assets`
++
++## What This Module Is
++Brand icon asset bundle (`icon.svg`, `icon-64.png`, `icon-192.png`, `icon-512.png`, `favicon.ico`), deterministic pure-Python stdlib (`math`, `struct`, `zlib`) 4x-SSAA Signed Distance Function (SDF) rasterizer, `importlib.resources` binary loader, and SEP-973 MCP `types.Icon` descriptor builder (`build_server_icons`).
++
++## What It Depends On
++- Python stdlib (`base64`, `functools`, `importlib.resources`, `math`, `pathlib`, `struct`, `typing`, `zlib`).
++- `mcp.types` (`Icon`).
++
++## What Depends On It
++- `mcp_agy_link.mcp_server.server` (`Server(..., icons=build_server_icons(...))` SEP-973 `initialize` metadata).
++- `mcp_agy_link.mcp_server.http_app` (unauthenticated `GET`/`HEAD` routes for `/favicon.ico`, `/favicon.png`, `/icon.svg`, `/icon.png`, `/apple-touch-icon.png`, and `/assets/*` with `Access-Control-Allow-Origin: *`).
++- `mcp_agy_link.oauth.consent_ui` (inline brand mark on `/oauth/authorize`) and `mcp_agy_link.oauth.endpoints` (RFC 8414 `logo_uri`).
++- `README.md` and the `AGYLINK` Kanban project icon.
++
++## Design & Security Contracts
++- **Zero External Image Dependencies:** Raster PNGs (`64x64`, `192x192`, `512x512`) and multi-size PNG-in-ICO (`16x16`, `32x32`, `48x48`) are generated deterministically from closed-form 2D SDFs matching the 4-primitive `viewBox="0 0 64 64"` SVG (`#1E293B` rounded-square badge, `#38BDF8` Sky-400 bridge chevron + crossbar, `#F8FAFC` apex node) using only Python stdlib `zlib` and `struct`.
++- **Sandboxed SVG Delivery:** `icon.svg` contains strictly 4 static geometric primitives (`<rect>`, 2x `<path>`, `<circle>`), zero scripts, zero external links, and is served over HTTP with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox` and `X-Content-Type-Options: nosniff`.
+diff --git a/src/mcp_agy_link/assets/__init__.py b/src/mcp_agy_link/assets/__init__.py
+new file mode 100644
+index 0000000..b48669a
+--- /dev/null
++++ b/src/mcp_agy_link/assets/__init__.py
+@@ -0,0 +1,213 @@
++"""Brand icon assets, deterministic stdlib 4x-SSAA SDF rasterizer, and SEP-973 MCP Icon metadata."""
++
++from __future__ import annotations
++
++import base64
++import functools
++import math
++import struct
++import zlib
++from collections.abc import Sequence
++from importlib.resources import files
++from pathlib import Path
++
++from mcp import types
++
++RGBA = tuple[int, int, int, int]
++
++ASSET_SPECS: dict[str, str] = {
++    "icon.svg": "image/svg+xml; charset=utf-8",
++    "icon-64.png": "image/png",
++    "icon-192.png": "image/png",
++    "icon-512.png": "image/png",
++    "favicon.ico": "image/x-icon",
++}
++
++_BG_FILL: RGBA = (0x1E, 0x29, 0x3B, 0xFF)
++_BORDER_COL: RGBA = (0x2A, 0x6B, 0x90, 0xFF)
++_SKY_400: RGBA = (0x38, 0xBD, 0xF8, 0xFF)
++_SLATE_50: RGBA = (0xF8, 0xFA, 0xFC, 0xFF)
++
++
++@functools.lru_cache(maxsize=16)
++def read_asset_bytes(filename: str) -> bytes:
++    """Read packaged brand asset bytes via ``importlib.resources``."""
++    if filename not in ASSET_SPECS:
++        raise KeyError(f"Unknown brand asset: {filename!r}")
++    return files("mcp_agy_link.assets").joinpath(filename).read_bytes()
++
++
++@functools.lru_cache(maxsize=1)
++def icon_svg_markup() -> str:
++    """Return raw UTF-8 SVG markup for ``icon.svg``."""
++    return read_asset_bytes("icon.svg").decode("utf-8").strip()
++
++
++@functools.lru_cache(maxsize=1)
++def icon_svg_data_uri() -> str:
++    """Return ``data:image/svg+xml;base64,...`` URI for ``icon.svg``."""
++    b64 = base64.b64encode(read_asset_bytes("icon.svg")).decode("ascii")
++    return f"data:image/svg+xml;base64,{b64}"
++
++
++@functools.lru_cache(maxsize=1)
++def icon_png64_data_uri() -> str:
++    """Return ``data:image/png;base64,...`` URI for ``icon-64.png``."""
++    b64 = base64.b64encode(read_asset_bytes("icon-64.png")).decode("ascii")
++    return f"data:image/png;base64,{b64}"
++
++
++def build_server_icons(public_issuer: str | None = None) -> list[types.Icon]:
++    """Build SEP-973 MCP ``Implementation.icons`` descriptors for stdio and HTTP transports."""
++    if public_issuer:
++        base = public_issuer.rstrip("/")
++        return [
++            types.Icon(src=f"{base}/icon.svg", mimeType="image/svg+xml", sizes=["any"]),
++            types.Icon(src=f"{base}/assets/icon-64.png", mimeType="image/png", sizes=["64x64"]),
++            types.Icon(src=f"{base}/assets/icon-192.png", mimeType="image/png", sizes=["192x192"]),
++            types.Icon(src=f"{base}/assets/icon-512.png", mimeType="image/png", sizes=["512x512"]),
++        ]
++    return [
++        types.Icon(src=icon_svg_data_uri(), mimeType="image/svg+xml", sizes=["any"]),
++        types.Icon(src=icon_png64_data_uri(), mimeType="image/png", sizes=["64x64"]),
++    ]
++
++
++def _sd_round_rect(
++    px: float, py: float, cx: float, cy: float, hx: float, hy: float, r: float
++) -> float:
++    qx = abs(px - cx) - (hx - r)
++    qy = abs(py - cy) - (hy - r)
++    return math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
++
++
++def _sd_segment(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
++    vx, vy = bx - ax, by - ay
++    wx, wy = px - ax, py - ay
++    t = max(0.0, min(1.0, (wx * vx + wy * vy) / (vx * vx + vy * vy)))
++    return math.hypot(wx - t * vx, wy - t * vy)
++
++
++def sample_icon_64(x: float, y: float) -> RGBA:
++    """Evaluate exact 64x64 SVG geometry at subpixel coordinate ``(x, y)``."""
++    d_box = _sd_round_rect(x, y, 32.0, 32.0, 28.0, 28.0, 14.0)
++    if d_box > 1.0:
++        return (0, 0, 0, 0)
++    if math.hypot(x - 32.0, y - 20.0) <= 4.0:
++        return _SLATE_50
++    d_arch = min(
++        _sd_segment(x, y, 16.0, 44.0, 32.0, 20.0),
++        _sd_segment(x, y, 32.0, 20.0, 48.0, 44.0),
++    )
++    if d_arch <= 3.0 or _sd_segment(x, y, 22.0, 36.0, 42.0, 36.0) <= 2.0:
++        return _SKY_400
++    if d_box >= -1.0:
++        return _BORDER_COL
++    return _BG_FILL
++
++
++def encode_png_rgba(width: int, height: int, rgba: bytes) -> bytes:
++    """Encode raw RGBA pixel buffer into a deterministic RFC 2083 PNG."""
++    if len(rgba) != width * height * 4:
++        raise ValueError(f"Expected {width * height * 4} RGBA bytes, got {len(rgba)}")
++
++    def _chunk(tag: bytes, payload: bytes) -> bytes:
++        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
++        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
++
++    stride = width * 4
++    scanlines = bytearray()
++    for row in range(height):
++        scanlines.append(0)
++        start = row * stride
++        scanlines.extend(rgba[start : start + stride])
++
++    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
++    compressed = zlib.compress(bytes(scanlines), level=9)
++    return (
++        b"\x89PNG\r\n\x1a\n"
++        + _chunk(b"IHDR", ihdr)
++        + _chunk(b"IDAT", compressed)
++        + _chunk(b"IEND", b"")
++    )
++
++
++def render_icon_png(size: int, *, ssaa: int = 4) -> bytes:
++    """Rasterize the 64x64 brand mark to a ``size x size`` RGBA PNG using premultiplied SSAA."""
++    if size <= 0 or ssaa <= 0:
++        raise ValueError("size and ssaa must be positive integers")
++    scale = 64.0 / float(size)
++    samples = ssaa * ssaa
++    offsets = [(i + 0.5) / float(ssaa) for i in range(ssaa)]
++    buf = bytearray(size * size * 4)
++    idx = 0
++    for py in range(size):
++        ys = [(py + off) * scale for off in offsets]
++        for px in range(size):
++            xs = [(px + off) * scale for off in offsets]
++            pr = pg = pb = pa = 0.0
++            for sy in ys:
++                for sx in xs:
++                    r, g, b, a = sample_icon_64(sx, sy)
++                    if a:
++                        af = a / 255.0
++                        pr += r * af
++                        pg += g * af
++                        pb += b * af
++                        pa += a
++            if pa <= 0.0:
++                idx += 4
++                continue
++            out_a = min(255, max(0, round(pa / samples)))
++            alpha_sum = pa / 255.0
++            out_r = min(255, max(0, round(pr / alpha_sum)))
++            out_g = min(255, max(0, round(pg / alpha_sum)))
++            out_b = min(255, max(0, round(pb / alpha_sum)))
++            buf[idx] = out_r
++            buf[idx + 1] = out_g
++            buf[idx + 2] = out_b
++            buf[idx + 3] = out_a
++            idx += 4
++    return encode_png_rgba(size, size, bytes(buf))
++
++
++def encode_ico(png_entries: Sequence[tuple[int, bytes]]) -> bytes:
++    """Pack multiple ``(dimension, png_bytes)`` entries into a multi-size ``.ico`` container."""
++    if not png_entries:
++        raise ValueError("png_entries must not be empty")
++    header = struct.pack("<HHH", 0, 1, len(png_entries))
++    offset = 6 + 16 * len(png_entries)
++    dir_entries: list[bytes] = []
++    payloads: list[bytes] = []
++    for dim, png_data in png_entries:
++        dim_byte = 0 if dim >= 256 else dim
++        dir_entries.append(
++            struct.pack("<BBBBHHII", dim_byte, dim_byte, 0, 0, 1, 32, len(png_data), offset)
++        )
++        payloads.append(png_data)
++        offset += len(png_data)
++    return header + b"".join(dir_entries) + b"".join(payloads)
++
++
++def generate_all_brand_assets(
++    output_dir: Path,
++    *,
++    dims: Sequence[int] = (64, 192, 512),
++    ico_dims: Sequence[int] = (16, 32, 48),
++    ssaa: int = 4,
++) -> dict[str, Path]:
++    """Deterministically generate ``icon-64/192/512.png`` and multi-size ``favicon.ico``."""
++    output_dir.mkdir(parents=True, exist_ok=True)
++    written: dict[str, Path] = {}
++    for dim in dims:
++        name = f"icon-{dim}.png"
++        target = output_dir / name
++        target.write_bytes(render_icon_png(dim, ssaa=ssaa))
++        written[name] = target
++    ico_entries = [(d, render_icon_png(d, ssaa=ssaa)) for d in ico_dims]
++    ico_path = output_dir / "favicon.ico"
++    ico_path.write_bytes(encode_ico(ico_entries))
++    written["favicon.ico"] = ico_path
++    read_asset_bytes.cache_clear()
++    icon_png64_data_uri.cache_clear()
++    return written
+diff --git a/src/mcp_agy_link/assets/favicon.ico b/src/mcp_agy_link/assets/favicon.ico
+new file mode 100644
+index 0000000..2864738
+Binary files /dev/null and b/src/mcp_agy_link/assets/favicon.ico differ
+diff --git a/src/mcp_agy_link/assets/icon-192.png b/src/mcp_agy_link/assets/icon-192.png
+new file mode 100644
+index 0000000..40170fc
+Binary files /dev/null and b/src/mcp_agy_link/assets/icon-192.png differ
+diff --git a/src/mcp_agy_link/assets/icon-512.png b/src/mcp_agy_link/assets/icon-512.png
+new file mode 100644
+index 0000000..95825f2
+Binary files /dev/null and b/src/mcp_agy_link/assets/icon-512.png differ
+diff --git a/src/mcp_agy_link/assets/icon-64.png b/src/mcp_agy_link/assets/icon-64.png
+new file mode 100644
+index 0000000..2226e33
+Binary files /dev/null and b/src/mcp_agy_link/assets/icon-64.png differ
+diff --git a/src/mcp_agy_link/assets/icon.svg b/src/mcp_agy_link/assets/icon.svg
+new file mode 100644
+index 0000000..8be15b7
+--- /dev/null
++++ b/src/mcp_agy_link/assets/icon.svg
+@@ -0,0 +1,6 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none" role="img" aria-label="mcp-agy-link icon">
++  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="2"/>
++  <path d="M16 44L32 20L48 44" stroke="#38BDF8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
++  <path d="M22 36H42" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>
++  <circle cx="32" cy="20" r="4" fill="#F8FAFC"/>
++</svg>
+diff --git a/src/mcp_agy_link/mcp_server/http_app.py b/src/mcp_agy_link/mcp_server/http_app.py
+index fbca541..d66ed3f 100644
+--- a/src/mcp_agy_link/mcp_server/http_app.py
++++ b/src/mcp_agy_link/mcp_server/http_app.py
+@@ -3,6 +3,8 @@
+ from __future__ import annotations
+ 
+ import contextlib
++import functools
++import hashlib
+ import ipaddress
+ import urllib.parse
+ from collections.abc import AsyncIterator, Callable, Sequence
+@@ -21,6 +23,7 @@ from starlette.responses import JSONResponse, Response
+ from starlette.routing import Route
+ from starlette.types import ASGIApp, Receive, Scope, Send
+ 
++from mcp_agy_link.assets import ASSET_SPECS, read_asset_bytes
+ from mcp_agy_link.config import AppConfig
+ from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client
+ from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE
+@@ -48,6 +51,51 @@ _CORS_ALLOW_HEADERS = (
+ )
+ _CORS_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate, Link"
+ 
++PUBLIC_ASSET_ROUTE_MAP: dict[str, str] = {
++    "/favicon.ico": "favicon.ico",
++    "/favicon.png": "icon-64.png",
++    "/icon.svg": "icon.svg",
++    "/icon.png": "icon-512.png",
++    "/apple-touch-icon.png": "icon-192.png",
++    "/assets/icon.svg": "icon.svg",
++    "/assets/icon-64.png": "icon-64.png",
++    "/assets/icon-192.png": "icon-192.png",
++    "/assets/icon-512.png": "icon-512.png",
++}
++PUBLIC_ASSET_PATHS: frozenset[str] = frozenset(PUBLIC_ASSET_ROUTE_MAP.keys())
++
++
++@functools.lru_cache(maxsize=16)
++def _asset_etag(asset_name: str) -> str:
++    digest = hashlib.sha256(read_asset_bytes(asset_name)).hexdigest()[:16]
++    return f'"{digest}"'
++
++
++def _make_public_asset_handler(asset_name: str) -> Callable[[Request], Response]:
++    content_type = ASSET_SPECS[asset_name]
++
++    def _handler(request: Request) -> Response:
++        raw = read_asset_bytes(asset_name)
++        etag = _asset_etag(asset_name)
++        headers: dict[str, str] = {
++            "Cache-Control": "public, max-age=3600",
++            "ETag": etag,
++            "Access-Control-Allow-Origin": "*",
++            "Cross-Origin-Resource-Policy": "cross-origin",
++            "X-Content-Type-Options": "nosniff",
++        }
++        if asset_name.endswith(".svg"):
++            headers["Content-Security-Policy"] = (
++                "default-src 'none'; style-src 'unsafe-inline'; sandbox"
++            )
++        if request.headers.get("if-none-match") == etag:
++            return Response(status_code=304, headers=headers)
++        headers["Content-Length"] = str(len(raw))
++        body = b"" if request.method.upper() == "HEAD" else raw
++        return Response(content=body, status_code=200, media_type=content_type, headers=headers)
++
++    return _handler
++
+ 
+ def _parse_trusted_networks(
+     entries: Sequence[str],
+@@ -212,8 +260,9 @@ class _ProxyHostOriginCORSFirewall:
+         origin_str = origin_bytes.decode("latin-1").strip() if origin_bytes is not None else ""
+         path = str(scope.get("path") or "/")
+         method = str(scope.get("method") or "GET").upper()
++        is_public_asset = path in PUBLIC_ASSET_PATHS and method in ("GET", "HEAD", "OPTIONS")
+ 
+-        if origin_bytes is not None:
++        if origin_bytes is not None and not is_public_asset:
+             if not _origin_is_allowed(origin_str, self.issuer):
+                 resp = JSONResponse(
+                     {"error": "invalid_origin", "error_description": "Origin not permitted."},
+@@ -237,6 +286,17 @@ class _ProxyHostOriginCORSFirewall:
+                 return
+ 
+         if method == "OPTIONS":
++            if is_public_asset:
++                asset_preflight = Response(
++                    status_code=204,
++                    headers={
++                        "Access-Control-Allow-Origin": "*",
++                        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
++                        "Access-Control-Max-Age": "3600",
++                    },
++                )
++                await asset_preflight(scope, receive, send)
++                return
+             cors_headers: dict[str, str] = {
+                 "Access-Control-Allow-Methods": _CORS_ALLOW_METHODS,
+                 "Access-Control-Allow-Headers": _CORS_ALLOW_HEADERS,
+@@ -257,7 +317,7 @@ class _ProxyHostOriginCORSFirewall:
+         mutated_scope["state"] = state_dict
+ 
+         async def _send_with_cors(message: Any) -> None:
+-            if message["type"] == "http.response.start":
++            if message["type"] == "http.response.start" and not is_public_asset:
+                 headers = list(message.get("headers") or [])
+                 headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
+                 if origin_str:
+@@ -415,6 +475,7 @@ def create_http_app(
+                     app_data_dir=app_data_dir,
+                     desktop_data_dir=desktop_data_dir,
+                     projects_dir=projects_dir,
++                    public_issuer=issuer,
+                 )
+                 mgr = StreamableHTTPSessionManager(
+                     app=mcp_srv,
+@@ -441,6 +502,7 @@ def create_http_app(
+                         app_data_dir=app_data_dir,
+                         desktop_data_dir=desktop_data_dir,
+                         projects_dir=projects_dir,
++                        public_issuer=issuer,
+                     )
+                     mgr = StreamableHTTPSessionManager(
+                         app=mcp_srv,
+@@ -462,8 +524,13 @@ def create_http_app(
+         client_ip_getter=_client_ip,
+         consent_renderer=consent_renderer,
+     )
++    asset_routes = [
++        Route(route_path, endpoint=_make_public_asset_handler(asset_name), methods=["GET", "HEAD"])
++        for route_path, asset_name in PUBLIC_ASSET_ROUTE_MAP.items()
++    ]
+     mcp_methods = ["GET", "HEAD", "POST", "DELETE"]
+     routes = [
++        *asset_routes,
+         *oauth_routes,
+         Route("/", endpoint=mcp_endpoint, methods=mcp_methods),
+         Route("/mcp", endpoint=mcp_endpoint, methods=mcp_methods),
+diff --git a/src/mcp_agy_link/mcp_server/server.py b/src/mcp_agy_link/mcp_server/server.py
+index c4649d7..e1fb0a6 100644
+--- a/src/mcp_agy_link/mcp_server/server.py
++++ b/src/mcp_agy_link/mcp_server/server.py
+@@ -32,6 +32,7 @@ from mcp_agy_link.agy.catalog import (
+     resolve_workspace,
+ )
+ from mcp_agy_link.agy.quota import get_quota_status
++from mcp_agy_link.assets import build_server_icons
+ from mcp_agy_link.config import AppConfig
+ from mcp_agy_link.mcp_server.formatting import format_tts_reply
+ from mcp_agy_link.mcp_server.yolo_gate import (
+@@ -535,9 +536,14 @@ def create_mcp_server(
+     desktop_data_dir: Path | None = None,
+     projects_dir: Path | None = None,
+     default_auth_ctx: ClientAuthContext | None = None,
++    public_issuer: str | None = None,
+ ) -> Server[object, object]:
+     """Create the 7-tool MCP lowlevel Server instance."""
+-    server: Server[object, object] = Server("mcp-agy-link", version=__version__)
++    server: Server[object, object] = Server(
++        "mcp-agy-link",
++        version=__version__,
++        icons=build_server_icons(public_issuer=public_issuer or config.public_url),
++    )
+     cli_home = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
+     desk_home = desktop_data_dir or (Path.home() / ".gemini" / "antigravity")
+     cli_db_path = cli_home / "conversation_summaries.db"
+diff --git a/src/mcp_agy_link/oauth/GEMINI.md b/src/mcp_agy_link/oauth/GEMINI.md
+index 870738d..b474732 100644
+--- a/src/mcp_agy_link/oauth/GEMINI.md
++++ b/src/mcp_agy_link/oauth/GEMINI.md
+@@ -1,7 +1,7 @@
+ # GEMINI.md - `mcp_agy_link.oauth`
+ 
+ ## What This Module Is
+-Single-owner OAuth 2.1 Persistent Linking authorization server (`endpoints.py`: `OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, RFC 7009 revocation, and the 60-second `mcp-agy-link pair` pre-flight wizard + single-window 10-minute pairing manager (`pairing.py`).
++Single-owner OAuth 2.1 Persistent Linking authorization server (`endpoints.py`: `OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, responsive 375px mobile `__Host-agy_csrf` HMAC consent UI (`consent_ui.py`), S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, RFC 7009 revocation, and the 60-second `mcp-agy-link pair` pre-flight wizard + single-window 10-minute pairing manager (`pairing.py`).
+ 
+ ## What It Depends On
+ - `mcp.server.auth.provider` (`OAuthAuthorizationServerProvider`, `AuthorizationCode`, `RefreshToken`, `AccessToken`, `AuthorizationParams`) and `mcp.shared.auth` (`OAuthClientInformationFull`, `OAuthToken`)
+diff --git a/src/mcp_agy_link/oauth/consent_ui.py b/src/mcp_agy_link/oauth/consent_ui.py
+new file mode 100644
+index 0000000..f2ef534
+--- /dev/null
++++ b/src/mcp_agy_link/oauth/consent_ui.py
+@@ -0,0 +1,471 @@
++"""Responsive 375px mobile-first OAuth 2.1 consent page (`GET /oauth/authorize`)."""
++
++from __future__ import annotations
++
++import html
++
++from mcp_agy_link.assets import icon_svg_markup
++from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
++
++CONSENT_CSP_HEADER = (
++    "default-src 'none'; "
++    "img-src 'self' data:; "
++    "style-src 'unsafe-inline'; "
++    "form-action 'self'; "
++    "frame-ancestors 'none'; "
++    "base-uri 'none'"
++)
++
++_CONSENT_CSS = """
++:root {
++  color-scheme: light dark;
++  --bg-canvas: #F1F5F9;
++  --bg-card: #FFFFFF;
++  --bg-subtle: #F8FAFC;
++  --bg-input: #FFFFFF;
++  --text-primary: #0F172A;
++  --text-secondary: #334155;
++  --text-muted: #475569;
++  --border-subtle: #CBD5E1;
++  --border-strong: #64748B;
++  --accent-primary: #0369A1;
++  --accent-primary-hover: #075985;
++  --btn-primary-text: #FFFFFF;
++  --focus-ring: #0284C7;
++  --badge-cool-bg: #E0F2FE;
++  --badge-cool-text: #075985;
++  --badge-cool-border: #7DD3FC;
++  --badge-amber-bg: #FEF3C7;
++  --badge-amber-text: #92400E;
++  --badge-amber-border: #D97706;
++  --card-amber-bg: #FFFBEB;
++  --card-amber-border: #D97706;
++  --card-amber-text: #451A03;
++  --btn-secondary-bg: #FFFFFF;
++  --btn-secondary-hover: #F1F5F9;
++  --btn-secondary-text: #0F172A;
++  --btn-secondary-border: #64748B;
++  --shadow-card: 0 8px 24px rgba(15, 23, 42, 0.08);
++  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
++  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
++}
++@media (prefers-color-scheme: dark) {
++  :root {
++    --bg-canvas: #020617;
++    --bg-card: #0F172A;
++    --bg-subtle: #1E293B;
++    --bg-input: #020617;
++    --text-primary: #F8FAFC;
++    --text-secondary: #E2E8F0;
++    --text-muted: #CBD5E1;
++    --border-subtle: #334155;
++    --border-strong: #64748B;
++    --accent-primary: #38BDF8;
++    --accent-primary-hover: #7DD3FC;
++    --btn-primary-text: #0F172A;
++    --focus-ring: #38BDF8;
++    --badge-cool-bg: #0C4A6E;
++    --badge-cool-text: #E0F2FE;
++    --badge-cool-border: #0284C7;
++    --badge-amber-bg: #451A03;
++    --badge-amber-text: #FDE68A;
++    --badge-amber-border: #F59E0B;
++    --card-amber-bg: #291A06;
++    --card-amber-border: #F59E0B;
++    --card-amber-text: #FEF3C7;
++    --btn-secondary-bg: #1E293B;
++    --btn-secondary-hover: #334155;
++    --btn-secondary-text: #F8FAFC;
++    --btn-secondary-border: #64748B;
++    --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.5);
++  }
++}
++*, *::before, *::after { box-sizing: border-box; }
++html, body {
++  margin: 0;
++  padding: 0;
++  width: 100%;
++  max-width: 100%;
++  overflow-x: hidden;
++  background: var(--bg-canvas);
++  color: var(--text-primary);
++  font-family: var(--font-sans);
++  font-size: 16px;
++  line-height: 1.5;
++}
++body {
++  min-height: 100dvh;
++  padding: 12px;
++  display: flex;
++  flex-direction: column;
++  justify-content: flex-start;
++}
++.consent-card {
++  width: 100%;
++  max-width: 480px;
++  margin: 0 auto;
++  padding: 18px 16px;
++  background: var(--bg-card);
++  border: 1px solid var(--border-subtle);
++  border-radius: 16px;
++  box-shadow: var(--shadow-card);
++  min-width: 0;
++}
++.brand-header {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++  margin-bottom: 14px;
++  min-width: 0;
++}
++.brand-icon {
++  width: 44px;
++  height: 44px;
++  flex-shrink: 0;
++  display: inline-flex;
++}
++.brand-icon svg {
++  width: 44px;
++  height: 44px;
++  display: block;
++}
++.header-text { min-width: 0; }
++.eyebrow {
++  font-size: 0.75rem;
++  font-weight: 700;
++  text-transform: uppercase;
++  letter-spacing: 0.05em;
++  color: var(--text-muted);
++}
++.client-title {
++  margin: 2px 0 0;
++  font-size: 1.1875rem;
++  line-height: 1.25;
++  font-weight: 700;
++  color: var(--text-primary);
++  overflow-wrap: anywhere;
++  word-break: break-word;
++}
++.context-box {
++  margin: 0 0 14px;
++  padding: 10px 12px;
++  background: var(--bg-subtle);
++  border: 1px solid var(--border-subtle);
++  border-radius: 12px;
++  display: grid;
++  gap: 6px;
++  min-width: 0;
++}
++.meta-row { display: grid; gap: 2px; min-width: 0; }
++.meta-row dt {
++  font-size: 0.75rem;
++  font-weight: 700;
++  color: var(--text-muted);
++  text-transform: uppercase;
++  letter-spacing: 0.03em;
++}
++.meta-row dd {
++  margin: 0;
++  font-size: 0.875rem;
++  color: var(--text-primary);
++  min-width: 0;
++  overflow-wrap: anywhere;
++  word-break: break-word;
++}
++.redirect-uri {
++  font-family: var(--font-mono);
++  font-size: 0.8125rem;
++  color: var(--text-secondary);
++  line-height: 1.35;
++}
++.folder-pill {
++  display: inline-block;
++  max-width: 100%;
++  font-family: var(--font-mono);
++  font-size: 0.8125rem;
++  font-weight: 600;
++  padding: 2px 8px;
++  border-radius: 6px;
++  background: var(--badge-cool-bg);
++  color: var(--badge-cool-text);
++  border: 1px solid var(--badge-cool-border);
++  overflow-wrap: anywhere;
++}
++.field-group { margin-bottom: 14px; }
++.field-label {
++  display: block;
++  font-size: 0.9375rem;
++  font-weight: 600;
++  color: var(--text-primary);
++  margin-bottom: 6px;
++}
++.pairing-input {
++  width: 100%;
++  min-height: 48px;
++  padding: 10px 14px;
++  font-family: var(--font-mono);
++  font-size: 1.125rem;
++  font-weight: 700;
++  letter-spacing: 0.1em;
++  text-align: center;
++  text-transform: uppercase;
++  color: var(--text-primary);
++  background: var(--bg-input);
++  border: 2px solid var(--border-strong);
++  border-radius: 10px;
++}
++.pairing-input:focus-visible {
++  outline: 3px solid var(--focus-ring);
++  outline-offset: 2px;
++  border-color: var(--focus-ring);
++}
++.field-hint {
++  margin: 5px 0 0;
++  font-size: 0.8125rem;
++  color: var(--text-muted);
++}
++.scope-stack {
++  display: grid;
++  gap: 10px;
++  margin-bottom: 16px;
++  min-width: 0;
++}
++.scope-card {
++  display: flex;
++  align-items: flex-start;
++  gap: 12px;
++  width: 100%;
++  min-height: 58px;
++  padding: 12px 14px;
++  border-radius: 12px;
++  background: var(--bg-subtle);
++  border: 1px solid var(--border-strong);
++  cursor: pointer;
++  min-width: 0;
++}
++.scope-card-locked { cursor: default; }
++.scope-card-yolo {
++  background: var(--card-amber-bg);
++  border: 1.5px solid var(--card-amber-border);
++}
++.scope-card-yolo .scope-text { color: var(--card-amber-text); }
++.scope-card:focus-within {
++  outline: 3px solid var(--focus-ring);
++  outline-offset: 2px;
++}
++.scope-checkbox {
++  width: 22px;
++  height: 22px;
++  min-width: 22px;
++  min-height: 22px;
++  margin: 2px 0 0;
++  accent-color: var(--accent-primary);
++}
++.scope-card-yolo .scope-checkbox { accent-color: var(--card-amber-border); }
++.scope-body {
++  display: grid;
++  gap: 4px;
++  min-width: 0;
++}
++.scope-top {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px;
++}
++.scope-badge {
++  display: inline-block;
++  font-size: 0.75rem;
++  font-weight: 700;
++  line-height: 1.2;
++  padding: 3px 8px;
++  border-radius: 999px;
++}
++.badge-cool {
++  background: var(--badge-cool-bg);
++  color: var(--badge-cool-text);
++  border: 1px solid var(--badge-cool-border);
++}
++.badge-amber {
++  background: var(--badge-amber-bg);
++  color: var(--badge-amber-text);
++  border: 1.5px solid var(--badge-amber-border);
++}
++.scope-text {
++  font-size: 0.875rem;
++  line-height: 1.4;
++  color: var(--text-primary);
++  overflow-wrap: anywhere;
++}
++.actions {
++  display: flex;
++  flex-direction: row-reverse;
++  gap: 10px;
++}
++.btn {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  min-width: 0;
++  min-height: 48px;
++  padding: 12px 16px;
++  font-family: var(--font-sans);
++  font-size: 1rem;
++  font-weight: 700;
++  border-radius: 10px;
++  cursor: pointer;
++}
++.btn-primary {
++  flex: 1.25;
++  background: var(--accent-primary);
++  color: var(--btn-primary-text);
++  border: 2px solid var(--accent-primary);
++}
++.btn-primary:hover {
++  background: var(--accent-primary-hover);
++  border-color: var(--accent-primary-hover);
++}
++.btn-secondary {
++  flex: 1;
++  background: var(--btn-secondary-bg);
++  color: var(--btn-secondary-text);
++  border: 1.5px solid var(--btn-secondary-border);
++}
++.btn-secondary:hover { background: var(--btn-secondary-hover); }
++.btn:focus-visible {
++  outline: 3px solid var(--focus-ring);
++  outline-offset: 2px;
++}
++@media (min-width: 520px) {
++  body {
++    padding: 24px 16px;
++    justify-content: center;
++  }
++  .consent-card {
++    max-width: 520px;
++    padding: 26px 28px;
++  }
++  .actions { gap: 12px; }
++}
++""".strip()
++
++
++def render_consent_page(
++    *,
++    client_name: str,
++    client_id: str,
++    redirect_uri: str,
++    code_challenge: str,
++    state: str | None,
++    resource: str,
++    csrf_token: str,
++    allow_yolo: bool,
++    default_dir_name: str = "default workspace",
++) -> str:
++    """Render self-contained, CSP-hardened 375px mobile OAuth 2.1 consent HTML."""
++    esc_name = html.escape(client_name, quote=True)
++    esc_cid = html.escape(client_id, quote=True)
++    esc_redir = html.escape(redirect_uri, quote=True)
++    esc_cc = html.escape(code_challenge, quote=True)
++    esc_res = html.escape(resource, quote=True)
++    esc_csrf = html.escape(csrf_token, quote=True)
++    esc_folder = html.escape(default_dir_name, quote=True)
++
++    state_input = (
++        f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
++        if state is not None
++        else ""
++    )
++
++    yolo_card = (
++        '<label class="scope-card scope-card-yolo">'
++        f'<input class="scope-checkbox" type="checkbox" name="scope_yolo" '
++        f'value="{YOLO_SCOPE}" checked>'
++        '<span class="scope-body">'
++        '<span class="scope-top">'
++        '<span class="scope-badge badge-amber">Re-Approved Every Launch</span>'
++        "</span>"
++        '<span class="scope-text">'
++        "<strong>Pathway 2 - YOLO Mode (agy:yolo):</strong> "
++        "Full execution, re-approved on every launch"
++        "</span>"
++        "</span>"
++        "</label>"
++        if allow_yolo
++        else ""
++    )
++
++    svg_inline = icon_svg_markup()
++
++    return (
++        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
++        '<meta name="viewport" content="width=device-width,initial-scale=1">'
++        '<link rel="icon" href="/favicon.ico" sizes="48x48">'
++        '<link rel="icon" href="/icon.svg" type="image/svg+xml">'
++        '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
++        f"<title>Link {esc_name} - mcp-agy-link</title>"
++        f"<style>{_CONSENT_CSS}</style>"
++        "</head><body>"
++        '<main class="consent-card">'
++        '<header class="brand-header">'
++        f'<span class="brand-icon">{svg_inline}</span>'
++        '<div class="header-text">'
++        '<div class="eyebrow">mcp-agy-link - OAuth 2.1</div>'
++        f'<h1 class="client-title">Authorize {esc_name}</h1>'
++        "</div>"
++        "</header>"
++        '<dl class="context-box" aria-label="Authorization request details">'
++        '<div class="meta-row"><dt>Client</dt>'
++        f"<dd>{esc_name}</dd></div>"
++        '<div class="meta-row"><dt>Default Folder</dt>'
++        f'<dd><code class="folder-pill">{esc_folder}</code></dd></div>'
++        '<div class="meta-row"><dt>Redirect URI</dt>'
++        f'<dd class="redirect-uri">{esc_redir}</dd></div>'
++        "</dl>"
++        '<form method="post" action="/oauth/authorize">'
++        f'<input type="hidden" name="csrf_token" value="{esc_csrf}">'
++        f'<input type="hidden" name="client_id" value="{esc_cid}">'
++        f'<input type="hidden" name="redirect_uri" value="{esc_redir}">'
++        f'<input type="hidden" name="code_challenge" value="{esc_cc}">'
++        '<input type="hidden" name="code_challenge_method" value="S256">'
++        f'<input type="hidden" name="resource" value="{esc_res}">'
++        f"{state_input}"
++        '<div class="field-group">'
++        '<label class="field-label" for="pairing-code">One-Time Pairing Code</label>'
++        '<input class="pairing-input" id="pairing-code" type="text" name="pairing_code" '
++        'required maxlength="16" placeholder="XXXX-XXXX" autocomplete="one-time-code" '
++        'autocapitalize="characters" spellcheck="false" inputmode="text" '
++        'aria-describedby="pairing-hint">'
++        '<p class="field-hint" id="pairing-hint">'
++        "Enter the 8-character code printed by <code>mcp-agy-link pair</code>."
++        "</p>"
++        "</div>"
++        '<div class="scope-stack">'
++        '<label class="scope-card scope-card-read scope-card-locked">'
++        f'<input class="scope-checkbox" type="checkbox" name="scope_read" '
++        f'value="{READ_SCOPE}" checked disabled>'
++        '<span class="scope-body">'
++        '<span class="scope-top">'
++        '<span class="scope-badge badge-cool">Low Permissions - Required</span>'
++        "</span>"
++        '<span class="scope-text">'
++        "<strong>Pathway 1 - Low Permissions (agy:read):</strong> "
++        "Hands-free planning, brain search, and quota"
++        "</span>"
++        "</span>"
++        "</label>"
++        f"{yolo_card}"
++        "</div>"
++        '<div class="actions">'
++        '<button class="btn btn-primary" type="submit" name="decision" value="approve">'
++        "Approve"
++        "</button>"
++        '<button class="btn btn-secondary" type="submit" name="decision" value="deny" '
++        "formnovalidate>"
++        "Deny"
++        "</button>"
++        "</div>"
++        "</form>"
++        "</main>"
++        "</body></html>"
++    )
+diff --git a/src/mcp_agy_link/oauth/endpoints.py b/src/mcp_agy_link/oauth/endpoints.py
+index 3a0c159..6c193d4 100644
+--- a/src/mcp_agy_link/oauth/endpoints.py
++++ b/src/mcp_agy_link/oauth/endpoints.py
+@@ -3,9 +3,9 @@
+ from __future__ import annotations
+ 
+ import base64
++import functools
+ import hashlib
+ import hmac
+-import html
+ import ipaddress
+ import json
+ import re
+@@ -36,6 +36,7 @@ from starlette.routing import Route
+ 
+ from mcp_agy_link.config import AppConfig
+ from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE, YOLO_SCOPE
++from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
+ from mcp_agy_link.store.state_db import StateDB, hash_token
+ 
+ _MAX_DCR_URIS = 16
+@@ -782,57 +783,6 @@ def _compute_csrf_hmac(
+     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+ 
+ 
+-def _render_consent_html(
+-    *,
+-    client_name: str,
+-    client_id: str,
+-    redirect_uri: str,
+-    code_challenge: str,
+-    state: str | None,
+-    resource: str,
+-    csrf_token: str,
+-    allow_yolo: bool,
+-) -> str:
+-    esc_name = html.escape(client_name, quote=True)
+-    esc_cid = html.escape(client_id, quote=True)
+-    esc_redir = html.escape(redirect_uri, quote=True)
+-    esc_cc = html.escape(code_challenge, quote=True)
+-    esc_res = html.escape(resource, quote=True)
+-    esc_csrf = html.escape(csrf_token, quote=True)
+-    state_input = (
+-        f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
+-        if state is not None
+-        else ""
+-    )
+-    yolo_box = (
+-        '<label><input type="checkbox" name="scope_yolo" value="agy:yolo" checked> '
+-        "Enable Pathway 2: YOLO Mode (agy:yolo - Re-Approved Every Launch)</label><br>"
+-        if allow_yolo
+-        else ""
+-    )
+-    return (
+-        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+-        f"<title>Link {esc_name} - mcp-agy-link</title></head><body>"
+-        f"<h1>Authorize {esc_name}</h1>"
+-        '<form method="post" action="/oauth/authorize">'
+-        f'<input type="hidden" name="csrf_token" value="{esc_csrf}">'
+-        f'<input type="hidden" name="client_id" value="{esc_cid}">'
+-        f'<input type="hidden" name="redirect_uri" value="{esc_redir}">'
+-        f'<input type="hidden" name="code_challenge" value="{esc_cc}">'
+-        '<input type="hidden" name="code_challenge_method" value="S256">'
+-        f'<input type="hidden" name="resource" value="{esc_res}">'
+-        f"{state_input}"
+-        '<label>Pairing Code: <input type="text" name="pairing_code" required></label><br>'
+-        '<label><input type="checkbox" name="scope_read" value="agy:read" checked disabled>'
+-        " Pathway 1: Low Permissions (agy:read)</label><br>"
+-        f"{yolo_box}"
+-        '<button type="submit" name="decision" value="approve">Approve</button>'
+-        '<button type="submit" name="decision" value="deny">Deny</button>'
+-        "</form></body></html>"
+-    )
+-
+-
+ def build_oauth_routes(
+     provider: AgyOAuthProvider,
+     rate_limiter: SlidingWindowRateLimiter,
+@@ -841,7 +791,12 @@ def build_oauth_routes(
+     consent_renderer: Callable[..., str] | None = None,
+ ) -> list[Route]:
+     """Create Starlette Routes for RFC 9728 / RFC 8414 / OIDC discovery and /oauth/*."""
+-    render_html = consent_renderer or _render_consent_html
++    folder_name = provider.config.default_dir.name or str(provider.config.default_dir)
++    render_html: Callable[..., str] = (
++        consent_renderer
++        if consent_renderer is not None
++        else functools.partial(render_consent_page, default_dir_name=folder_name)
++    )
+     issuer = provider.public_issuer
+ 
+     async def protected_resource_metadata(_request: Request) -> JSONResponse:
+@@ -863,7 +818,7 @@ def build_oauth_routes(
+                 "token_endpoint": f"{issuer}/oauth/token",
+                 "registration_endpoint": f"{issuer}/oauth/register",
+                 "revocation_endpoint": f"{issuer}/oauth/revoke",
+-                "logo_uri": f"{issuer}/assets/icon.svg",
++                "logo_uri": f"{issuer}/icon.svg",
+                 "scopes_supported": provider.supported_scopes(),
+                 "response_types_supported": ["code"],
+                 "grant_types_supported": ["authorization_code", "refresh_token"],
+@@ -1041,10 +996,9 @@ def build_oauth_routes(
+                     headers={
+                         "Cache-Control": "no-store",
+                         "X-Frame-Options": "DENY",
+-                        "Content-Security-Policy": (
+-                            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+-                            "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
+-                        ),
++                        "X-Content-Type-Options": "nosniff",
++                        "Referrer-Policy": "no-referrer",
++                        "Content-Security-Policy": CONSENT_CSP_HEADER,
+                     },
+                 )
+                 resp.set_cookie(
+diff --git a/tests/unit/test_icon_and_consent_ui.py b/tests/unit/test_icon_and_consent_ui.py
+new file mode 100644
+index 0000000..cb1c709
+--- /dev/null
++++ b/tests/unit/test_icon_and_consent_ui.py
+@@ -0,0 +1,279 @@
++"""Unit and HTTP tests for brand icon assets, SEP-973 MCP icons, and 375px consent UI."""
++
++from __future__ import annotations
++
++import struct
++import tempfile
++import zipfile
++from collections.abc import AsyncIterator
++from contextlib import asynccontextmanager
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++from mcp.shared.memory import create_connected_server_and_client_session
++from starlette.types import ASGIApp
++
++from mcp_agy_link.assets import (
++    ASSET_SPECS,
++    build_server_icons,
++    encode_ico,
++    encode_png_rgba,
++    generate_all_brand_assets,
++    icon_png64_data_uri,
++    icon_svg_data_uri,
++    icon_svg_markup,
++    read_asset_bytes,
++    render_icon_png,
++    sample_icon_64,
++)
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.mcp_server.http_app import PUBLIC_ASSET_ROUTE_MAP, create_http_app
++from mcp_agy_link.mcp_server.server import create_mcp_server
++from mcp_agy_link.oauth.consent_ui import CONSENT_CSP_HEADER, render_consent_page
++from mcp_agy_link.oauth.endpoints import compute_s256_challenge
++from mcp_agy_link.runner.client import RunnerClient
++from mcp_agy_link.store.state_db import StateDB, hash_token
++
++
++@asynccontextmanager
++async def _lifespan_context(app: ASGIApp) -> AsyncIterator[None]:
++    import asyncio
++
++    in_events = [{"type": "lifespan.startup"}]
++    startup_ev = asyncio.Event()
++    shutdown_ev = asyncio.Event()
++    trigger_shutdown = asyncio.Event()
++
++    async def _receive() -> dict[str, Any]:
++        if in_events:
++            return in_events.pop(0)
++        await trigger_shutdown.wait()
++        return {"type": "lifespan.shutdown"}
++
++    async def _send(msg: dict[str, Any]) -> None:
++        if msg["type"] == "lifespan.startup.complete":
++            startup_ev.set()
++        elif msg["type"] == "lifespan.shutdown.complete":
++            shutdown_ev.set()
++
++    inner: Any = getattr(app, "app", app)
++    task = asyncio.create_task(
++        inner({"type": "lifespan", "asgi": {"version": "3.0"}}, _receive, _send)
++    )
++    await startup_ev.wait()
++    try:
++        yield
++    finally:
++        trigger_shutdown.set()
++        await shutdown_ev.wait()
++        await task
++
++
++def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> None:
++    # 1. Verify all 5 packaged assets exist, are non-empty, and match format headers
++    for name in ASSET_SPECS:
++        raw = read_asset_bytes(name)
++        assert len(raw) > 100
++    with pytest.raises(KeyError):
++        read_asset_bytes("nonexistent.png")
++
++    svg = icon_svg_markup()
++    assert 'viewBox="0 0 64 64"' in svg
++    assert "#1E293B" in svg and "#38BDF8" in svg
++    assert icon_svg_data_uri().startswith("data:image/svg+xml;base64,")
++    assert icon_png64_data_uri().startswith("data:image/png;base64,")
++
++    # Verify exact PNG dimensions in IHDR for 64, 192, 512
++    for expected_dim in (64, 192, 512):
++        png = read_asset_bytes(f"icon-{expected_dim}.png")
++        assert png[:8] == b"\x89PNG\r\n\x1a\n"
++        w, h = struct.unpack(">II", png[16:24])
++        assert (w, h) == (expected_dim, expected_dim)
++
++    # Verify multi-size favicon.ico contains 3 entries (16, 32, 48)
++    ico = read_asset_bytes("favicon.ico")
++    reserved, ico_type, count = struct.unpack("<HHH", ico[:6])
++    assert (reserved, ico_type, count) == (0, 1, 3)
++    dims = [ico[6 + 16 * i] for i in range(3)]
++    assert dims == [16, 32, 48]
++
++    # 2. Verify SDF sample corners/center/apex/arch and deterministic regeneration
++    assert sample_icon_64(0.0, 0.0) == (0, 0, 0, 0)
++    assert sample_icon_64(32.0, 20.0) == (0xF8, 0xFA, 0xFC, 0xFF)
++    assert sample_icon_64(32.0, 36.0) == (0x38, 0xBD, 0xF8, 0xFF)
++    assert sample_icon_64(32.0, 50.0) == (0x1E, 0x29, 0x3B, 0xFF)
++    assert sample_icon_64(4.0, 32.0) == (0x2A, 0x6B, 0x90, 0xFF)
++
++    p16_a = render_icon_png(16, ssaa=2)
++    p16_b = render_icon_png(16, ssaa=2)
++    assert p16_a == p16_b
++    ico_256 = encode_ico([(256, p16_a)])
++    assert ico_256[6] == 0  # 256px encoded as 0 in ICONDIRENTRY
++
++    with pytest.raises(ValueError, match="RGBA bytes"):
++        encode_png_rgba(2, 2, b"\x00")
++    with pytest.raises(ValueError, match="positive"):
++        render_icon_png(0)
++    with pytest.raises(ValueError, match="empty"):
++        encode_ico([])
++
++    out_dir = tmp_path / "gen_assets"
++    written = generate_all_brand_assets(out_dir, dims=(64,), ico_dims=(16, 32), ssaa=4)
++    assert set(written.keys()) == {"icon-64.png", "favicon.ico"}
++    assert written["icon-64.png"].read_bytes() == read_asset_bytes("icon-64.png")
++
++    # 3. Verify SEP-973 build_server_icons for both stdio (data: URI) and HTTP (public URL)
++    stdio_icons = build_server_icons(None)
++    assert len(stdio_icons) == 2
++    assert stdio_icons[0].src.startswith("data:image/svg+xml;base64,")
++    http_icons = build_server_icons("https://agy.hackedyour.info/")
++    assert len(http_icons) == 4
++    assert http_icons[0].src == "https://agy.hackedyour.info/icon.svg"
++    assert http_icons[3].sizes == ["512x512"]
++
++
++@pytest.mark.asyncio
++async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
++    tmp_path: Path,
++) -> None:
++    ws = tmp_path / "MeatloafBot"
++    ws.mkdir()
++    sdir = tmp_path / "state"
++    cdir = tmp_path / "cache"
++    cfg = AppConfig(
++        default_dir=ws,
++        state_dir=sdir,
++        state_db_path=sdir / "state.db",
++        cache_dir=cdir,
++        allow_yolo=True,
++        public_url="https://agy.hackedyour.info",
++        trusted_proxies=("127.0.0.1",),
++    )
++
++    with StateDB(cfg.state_db_path) as sdb, tempfile.TemporaryDirectory(prefix="agyico-") as sockd:
++        rc = RunnerClient(Path(sockd) / "unused.sock")
++
++        # 1. Verify MCP stdio/in-memory `initialize` exposes SEP-973 `serverInfo.icons`
++        mcp_srv = create_mcp_server(cfg, rc, state_db=sdb)
++        async with create_connected_server_and_client_session(mcp_srv) as session:
++            init_res = await session.initialize()
++            assert init_res.serverInfo.icons is not None
++            assert len(init_res.serverInfo.icons) == 4
++            assert init_res.serverInfo.icons[0].mimeType == "image/svg+xml"
++            assert init_res.serverInfo.icons[1].mimeType == "image/png"
++
++        # 2. Verify all public HTTP icon routes + CORS `*` + ETag 304 + RFC 8414 `logo_uri`
++        app = create_http_app(
++            cfg,
++            public_url="https://agy.hackedyour.info",
++            trusted_proxies=("127.0.0.1",),
++            runner_client=rc,
++            state_db=sdb,
++        )
++        async with (
++            _lifespan_context(app),
++            httpx.AsyncClient(
++                transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 56000)),
++                base_url="https://agy.hackedyour.info",
++            ) as cl,
++        ):
++            asm = (await cl.get("/.well-known/oauth-authorization-server")).json()
++            assert asm["logo_uri"] == "https://agy.hackedyour.info/icon.svg"
++
++            for route_path, asset_name in PUBLIC_ASSET_ROUTE_MAP.items():
++                # Cross-origin fetch from arbitrary third-party web UI succeeds with single ACAO: *
++                opt = await cl.options(
++                    route_path, headers={"Origin": "https://openwebui.arbitrary.example"}
++                )
++                assert opt.status_code == 204
++                assert opt.headers["access-control-allow-origin"] == "*"
++
++                get_r = await cl.get(
++                    route_path, headers={"Origin": "https://openwebui.arbitrary.example"}
++                )
++                assert get_r.status_code == 200
++                assert get_r.headers.get_list("access-control-allow-origin") == ["*"]
++                assert get_r.headers["x-content-type-options"] == "nosniff"
++                assert get_r.content == read_asset_bytes(asset_name)
++                if asset_name.endswith(".svg"):
++                    assert "sandbox" in get_r.headers["content-security-policy"]
++
++                head_r = await cl.head(route_path)
++                assert head_r.status_code == 200
++                assert head_r.content == b""
++                assert int(head_r.headers["content-length"]) == len(read_asset_bytes(asset_name))
++
++                etag = get_r.headers["etag"]
++                not_mod = await cl.get(route_path, headers={"If-None-Match": etag})
++                assert not_mod.status_code == 304
++
++            # 3. Verify `/oauth/authorize` renders clean two-pathway cards, MeatloafBot folder,
++            #    strict CSP + X-Frame-Options: DENY, and HTML-escapes `<script>alert(1)</script>`!
++            sdb.create_pairing_session(
++                session_id="pair-xss",
++                code_digest=hash_token("ABCD-2345", key=sdb.hmac_key),
++                expires_at=(datetime.now(UTC) + timedelta(seconds=600)).isoformat(),
++            )
++            xss_name = 'Evil <script>alert(1)</script> "App"'
++            xss_redir = "http://localhost:8080/cb?x=%3Cscript%3Ealert(1)%3C/script%3E&a=1"
++            dcr = await cl.post(
++                "/oauth/register",
++                json={"client_name": xss_name, "redirect_uris": [xss_redir]},
++            )
++            assert dcr.status_code == 201
++            cid = dcr.json()["client_id"]
++            cc = compute_s256_challenge("v" * 64)
++
++            consent = await cl.get(
++                "/oauth/authorize",
++                params={
++                    "response_type": "code",
++                    "client_id": cid,
++                    "redirect_uri": xss_redir,
++                    "code_challenge": cc,
++                    "code_challenge_method": "S256",
++                    "state": 'st"><script>alert(2)</script>',
++                },
++            )
++            assert consent.status_code == 200
++            assert consent.headers["content-security-policy"] == CONSENT_CSP_HEADER
++            assert consent.headers["x-frame-options"] == "DENY"
++            body = consent.text
++            assert "<script>alert(1)</script>" not in body
++            assert "<script>alert(2)</script>" not in body
++            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
++            assert "MeatloafBot" in body
++            assert "Pathway 1 - Low Permissions (agy:read):" in body
++            assert "Pathway 2 - YOLO Mode (agy:yolo):" in body
++            assert "Re-Approved Every Launch" in body
++
++    # 4. Verify `--no-yolo` (`allow_yolo=False`) omits `scope_yolo` and Pathway 2 card completely
++    no_yolo_html = render_consent_page(
++        client_name="ReadOnly Guest",
++        client_id="c-ro",
++        redirect_uri="https://gemini.google.com/oauth/callback",
++        code_challenge="c" * 43,
++        state=None,
++        resource="https://agy.hackedyour.info/mcp",
++        csrf_token="tok",
++        allow_yolo=False,
++        default_dir_name="MeatloafBot",
++    )
++    assert "scope_read" in no_yolo_html
++    assert "scope_yolo" not in no_yolo_html
++    assert 'name="state"' not in no_yolo_html
++
++
++def test_built_wheel_bundles_all_brand_assets() -> None:
++    repo_root = Path(__file__).resolve().parents[2]
++    readme = (repo_root / "README.md").read_text(encoding="utf-8")
++    assert "src/mcp_agy_link/assets/icon.svg" in readme
++    wheels = list((repo_root / "dist").glob("*py3-none-any.whl"))
++    if wheels:
++        with zipfile.ZipFile(wheels[0]) as zf:
++            names = set(zf.namelist())
++            for asset in ASSET_SPECS:
++                assert f"mcp_agy_link/assets/{asset}" in names
