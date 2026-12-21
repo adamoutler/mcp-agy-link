@@ -10,6 +10,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -19,9 +20,7 @@ def _touch_wal_db(db_path: Path, session_id: str) -> None:
     conn = sqlite3.connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY)"
-        )
+        conn.execute("CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY)")
         conn.execute(
             "INSERT OR REPLACE INTO sessions (session_id) VALUES (?)",
             (session_id,),
@@ -92,15 +91,95 @@ def _run_acp(log_file: str | None) -> int:
     return 0
 
 
+def _run_usage(json_output: bool) -> int:
+    sleep_raw = os.environ.get("FAKE_AGY_USAGE_SLEEP_SECONDS")
+    if sleep_raw:
+        time.sleep(float(sleep_raw))
+
+    mode = os.environ.get("FAKE_AGY_USAGE_MODE", "pro")
+    if mode == "free":
+        groups = [
+            {
+                "name": "Free",
+                "buckets": [
+                    {
+                        "id": "weekly",
+                        "name": "Weekly",
+                        "window": "7d",
+                        "remaining_fraction": 0.75,
+                        "reset_time": "2026-12-27T00:00:00Z",
+                    }
+                ],
+            }
+        ]
+    elif mode in ("payg", "gemini_api_key"):
+        groups = []
+    else:
+        groups = [
+            {
+                "name": "Pro",
+                "buckets": [
+                    {
+                        "id": "flash",
+                        "name": "Flash",
+                        "window": "5h",
+                        "remaining_fraction": 1.0,
+                    },
+                    {
+                        "id": "pro",
+                        "name": "Pro",
+                        "window": "5h",
+                        "remaining_fraction": 0.825,
+                        "reset_time": "2026-12-21T03:00:00Z",
+                    },
+                    {
+                        "id": "ultra",
+                        "name": "Ultra",
+                        "window": "7d",
+                        "remaining_fraction": 0.5,
+                        "reset_time": "2026-12-27T00:00:00Z",
+                    },
+                    {
+                        "id": "credits",
+                        "name": "AI Credits",
+                        "window": "30d",
+                        "remaining_fraction": 0.9,
+                        "reset_time": "2027-01-01T00:00:00Z",
+                    },
+                ],
+            }
+        ]
+
+    payload = {
+        "command": {
+            "name": "usage",
+            "data": {
+                "mode": mode,
+                "groups": groups,
+            },
+        }
+    }
+    if json_output:
+        sys.stdout.write(json.dumps(payload) + "\n")
+    else:
+        sys.stdout.write(f"Usage mode: {mode}\n")
+    sys.stdout.flush()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fake-agy")
     sub = parser.add_subparsers(dest="command")
     acp_p = sub.add_parser("acp")
     acp_p.add_argument("--process-per-session", action="store_true")
     acp_p.add_argument("--log-file", default=None)
+    usage_p = sub.add_parser("usage")
+    usage_p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "acp":
         return _run_acp(args.log_file)
+    if args.command == "usage":
+        return _run_usage(args.json)
     return 2
 
 
