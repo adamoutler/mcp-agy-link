@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +57,21 @@ _WRITE_DIR = (
     | _FS_TRUNCATE
 )
 _WRITE_FILE = _FS_WRITE_FILE | _FS_TRUNCATE
+
+_AGY_WRITABLE_SUBDIRS: tuple[str, ...] = (
+    "conversations",
+    "brain",
+    "annotations",
+    "presence",
+    "cache",
+    "crashes",
+    "implicit",
+    "log",
+    "media_cas",
+    "scratch",
+    "chapter_titles",
+    "updater",
+)
 
 _BWRAP_APPARMOR_REMEDIATION = (
     "bwrap userns blocked or missing. Install/configure /etc/apparmor.d/bwrap:\n"
@@ -113,6 +130,8 @@ def probe_landlock() -> int:
         return 0
     try:
         libc = ctypes.CDLL(None, use_errno=True)
+        with contextlib.suppress(AttributeError):
+            libc.syscall.restype = ctypes.c_long
         abi = int(
             libc.syscall(
                 _SYS_LANDLOCK_CREATE_RULESET,
@@ -191,11 +210,28 @@ def build_default_sandbox_spec(
     )
     _ = state_dir  # Explicitly excluded from read/write allowlists.
 
-    agy_cli_dir = home / ".gemini" / "antigravity-cli"
+    gemini_dir = home / ".gemini"
+    agy_cli_dir = gemini_dir / "antigravity-cli"
+
+    expanded_extra_reads: list[Path] = []
+    for extra in extra_read_paths:
+        expanded_extra_reads.append(extra)
+        with contextlib.suppress(OSError):
+            resolved_extra = extra.resolve(strict=True)
+            expanded_extra_reads.append(resolved_extra)
 
     read_candidates: list[Path] = [
         workspace_root,
         home / ".local" / "bin",
+        gemini_dir / "GEMINI.md",
+        gemini_dir / "config",
+        gemini_dir / "skills",
+        gemini_dir / "agents",
+        gemini_dir / "installation_id",
+        gemini_dir / "projects.json",
+        agy_cli_dir / "builtin",
+        agy_cli_dir / "skills",
+        agy_cli_dir / "installation_id",
         Path(sys.prefix),
         Path(sys.base_prefix),
         Path("/usr"),
@@ -203,14 +239,18 @@ def build_default_sandbox_spec(
         Path("/lib"),
         Path("/lib64"),
         Path("/opt"),
+        Path("/proc"),
+        Path("/sys"),
         Path("/etc/resolv.conf"),
         Path("/etc/hosts"),
+        Path("/etc/nsswitch.conf"),
+        Path("/etc/localtime"),
         Path("/etc/ssl"),
         Path("/etc/ca-certificates"),
         Path("/etc/ld.so.cache"),
         Path("/etc/passwd"),
         Path("/etc/group"),
-        *extra_read_paths,
+        *expanded_extra_reads,
     ]
     if overlay_dir is not None:
         read_candidates.append(overlay_dir)
@@ -218,24 +258,26 @@ def build_default_sandbox_spec(
     # Note on antigravity-oauth-token: Landlock permits the `agy` binary itself
     # to access `antigravity-oauth-token` (required for `agy acp` auth refresh),
     # while AGYLINK-6 `settings.json` + `PreToolUse` `hook_guard.py` block the
-    # LLM agent's `read_file` tool from reading it.
-    # Note on Linux Landlock: `allow_network=False` is enforced via bwrap
-    # (`--unshare-net`) when available (Landlock ABI v1-v3 does not gate TCP);
-    # `/tmp` is writable for runtime temp files; missing `-wal`/`-shm` files
-    # are skipped if absent at sandbox setup time.
+    # LLM agent's `read_file` tool from reading it. `agy_cli_dir / "daemon"` and
+    # `$HOME` secret vaults (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.password-store`,
+    # `~/.kube`, `~/.docker`, `state_dir`) remain completely excluded.
     write_candidates: list[Path] = [
-        agy_cli_dir / "conversations",
-        agy_cli_dir / "brain",
-        agy_cli_dir / "annotations",
+        *(agy_cli_dir / sub for sub in _AGY_WRITABLE_SUBDIRS),
         agy_cli_dir / "antigravity-oauth-token",
+        agy_cli_dir / "antigravity_state.pbtxt",
+        agy_cli_dir / "agyhub_summaries_proto.pb",
+        agy_cli_dir / "last_check.timestamp",
         agy_cli_dir / "conversation_summaries.db",
         agy_cli_dir / "conversation_summaries.db-wal",
         agy_cli_dir / "conversation_summaries.db-shm",
+        agy_cli_dir / "conversation_summaries.db-journal",
         cache / "mcp-agy-link" / "acp-logs",
         Path(tempfile.gettempdir()),
         Path("/dev/null"),
         Path("/dev/urandom"),
     ]
+    if overlay_dir is not None:
+        write_candidates.append(overlay_dir / "cache")
 
     return SandboxSpec(
         workspace_root=workspace_root,
@@ -244,6 +286,39 @@ def build_default_sandbox_spec(
         allow_network=False,
         overlay_dir=overlay_dir,
     )
+
+
+def _prepare_pre_landlock_write_targets(write_paths: tuple[Path, ...]) -> None:
+    """Pre-create expected writable runtime subdirs and SQLite WAL sidecars before confinement."""
+    import sqlite3
+
+    for path in write_paths:
+        if path.is_symlink() or path.exists():
+            continue
+        name = path.name
+        parent = path.parent
+        if parent.is_symlink():
+            continue
+        if name in (*_AGY_WRITABLE_SUBDIRS, "acp-logs"):
+            if name == "acp-logs" or parent.is_dir():
+                with contextlib.suppress(OSError):
+                    path.mkdir(parents=True, exist_ok=True)
+        elif name.endswith(".db") and parent.is_dir():
+            with contextlib.suppress(OSError, sqlite3.Error):
+                conn = sqlite3.connect(path)
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.close()
+                os.chmod(path, 0o600)
+        elif (
+            name.endswith(".db-wal") or name.endswith(".db-shm") or name.endswith(".db-journal")
+        ) and parent.is_dir():
+            with contextlib.suppress(OSError):
+                fd = os.open(
+                    path,
+                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+                os.close(fd)
 
 
 def _add_path_rule(libc: ctypes.CDLL, ruleset_fd: int, path: Path, access_mask: int) -> None:
@@ -279,8 +354,12 @@ def apply_landlock_in_child(spec: SandboxSpec) -> None:
     if abi < 1:
         raise SandboxError("Landlock LSM is unavailable on this host (ABI < 1)")
 
+    _prepare_pre_landlock_write_targets(spec.write_paths)
+
     handled_fs = _handled_fs_mask_for_abi(abi)
     libc = ctypes.CDLL(None, use_errno=True)
+    with contextlib.suppress(AttributeError):
+        libc.syscall.restype = ctypes.c_long
 
     ruleset_attr = _LandlockRulesetAttr(handled_access_fs=ctypes.c_uint64(handled_fs))
     ruleset_fd = int(
@@ -319,8 +398,11 @@ def apply_landlock_in_child(spec: SandboxSpec) -> None:
             if resolved in seen_write:
                 continue
             seen_write.add(resolved)
-            if resolved.is_dir():
+            st_mode = resolved.stat().st_mode
+            if stat.S_ISDIR(st_mode):
                 mask = (_READ_EXEC_DIR | _WRITE_DIR) & handled_fs
+            elif stat.S_ISCHR(st_mode):
+                mask = (_READ_EXEC_FILE | _WRITE_FILE | _FS_IOCTL_DEV) & handled_fs
             else:
                 mask = (_READ_EXEC_FILE | _WRITE_FILE) & handled_fs
             _add_path_rule(libc, ruleset_fd, resolved, mask)
@@ -329,7 +411,16 @@ def apply_landlock_in_child(spec: SandboxSpec) -> None:
             err = ctypes.get_errno()
             raise SandboxError(f"prctl(PR_SET_NO_NEW_PRIVS) failed: errno={err}")
 
-        if int(libc.syscall(_SYS_LANDLOCK_RESTRICT_SELF, ctypes.c_int(ruleset_fd), 0)) != 0:
+        if (
+            int(
+                libc.syscall(
+                    _SYS_LANDLOCK_RESTRICT_SELF,
+                    ctypes.c_int(ruleset_fd),
+                    ctypes.c_uint32(0),
+                )
+            )
+            != 0
+        ):
             err = ctypes.get_errno()
             raise SandboxError(f"landlock_restrict_self failed: errno={err}")
     finally:

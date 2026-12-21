@@ -112,6 +112,28 @@ def _run_usage(json_output: bool) -> int:
                 ],
             }
         ]
+    elif mode == "workspace":
+        groups = [
+            {
+                "name": "Google Workspace Team Premium",
+                "buckets": [
+                    {
+                        "id": "team_pro",
+                        "name": "Team Pro",
+                        "window": "5h",
+                        "remaining_fraction": 0.95,
+                        "reset_time": "2026-12-21T04:00:00Z",
+                    },
+                    {
+                        "id": "workspace_credits",
+                        "name": "AI Credits",
+                        "window": "30d",
+                        "remaining_fraction": 0.88,
+                        "reset_time": "2027-01-01T00:00:00Z",
+                    },
+                ],
+            }
+        ]
     elif mode in ("payg", "gemini_api_key"):
         groups = []
     else:
@@ -173,6 +195,8 @@ def main(argv: list[str] | None = None) -> int:
     acp_p = sub.add_parser("acp")
     acp_p.add_argument("--process-per-session", action="store_true")
     acp_p.add_argument("--log-file", default=None)
+    acp_p.add_argument("--cli_dir_name", default=None)
+    acp_p.add_argument("--dangerously-skip-permissions", action="store_true")
     usage_p = sub.add_parser("usage")
     usage_p.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)

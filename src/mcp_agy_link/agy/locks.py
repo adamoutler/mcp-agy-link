@@ -27,13 +27,12 @@ def verify_uid_and_db_inode(
     euid: int | None = None,
     daemon_owner_uid: int | None = None,
     expected_ino: int | None = None,
+    allow_root: bool = False,
 ) -> None:
-    """Fail closed on root/non-root split-brain, DB UID mismatch, or inode drift."""
+    """Fail closed on root execution, root/non-root split-brain, DB UID mismatch, or inode drift."""
     active_euid = os.geteuid() if euid is None else euid
-    if active_euid == 0 and daemon_owner_uid is not None and daemon_owner_uid != 0:
-        raise UidSplitBrainError(
-            f"Refusing to run as root (euid=0) against non-root daemon (uid={daemon_owner_uid})"
-        )
+    if active_euid == 0 and not allow_root:
+        raise UidSplitBrainError(f"Refusing to run as root (euid=0) against CLI DB {cli_db_path}")
 
     try:
         st = os.lstat(cli_db_path)
@@ -42,6 +41,8 @@ def verify_uid_and_db_inode(
 
     if stat.S_ISLNK(st.st_mode):
         raise UidSplitBrainError(f"CLI DB {cli_db_path} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise UidSplitBrainError(f"CLI DB {cli_db_path} must be a regular file")
 
     if st.st_uid != active_euid:
         raise UidSplitBrainError(

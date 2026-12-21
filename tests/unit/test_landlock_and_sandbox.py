@@ -137,10 +137,20 @@ def test_apply_landlock_in_child_mocked(tmp_path: Path) -> None:
     log_dir.mkdir()
     f = tmp_path / "file.txt"
     f.write_text("hi", encoding="utf-8")
+    prep_parent = tmp_path / "prep"
+    prep_parent.mkdir()
     spec = SandboxSpec(
         workspace_root=ws,
         read_paths=(ws, f, tmp_path / "nonexistent"),
-        write_paths=(log_dir, f, tmp_path / "nonexistent_w"),
+        write_paths=(
+            log_dir,
+            f,
+            Path("/dev/null"),
+            prep_parent / "acp-logs",
+            prep_parent / "test.db",
+            prep_parent / "test.db-wal",
+            tmp_path / "nonexistent_w",
+        ),
     )
 
     class _FakeLibc:
@@ -332,25 +342,35 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
     if probe_landlock() < 1:
         pytest.skip("Kernel does not support Landlock")
 
+    home = tmp_path / "home"
+    agy_cli = home / ".gemini" / "antigravity-cli"
+    agy_cli.mkdir(parents=True)
     ws = tmp_path / "ws"
     ws.mkdir()
     cache_dir = tmp_path / "cache"
     log_file = cache_dir / "mcp-agy-link" / "acp-logs" / "acp.log"
-    db_file = tmp_path / "conversation_summaries.db"
-    sentinel = tmp_path / "sentinel.txt"
+    # Place DB inside home/.gemini/antigravity-cli and strip /tmp from write_paths
+    # to prove pre-Landlock WAL sidecar preparation works outside /tmp!
+    db_file = agy_cli / "conversation_summaries.db"
 
     repo_root = Path(__file__).resolve().parents[2]
     fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
-    spec = build_default_sandbox_spec(
+    raw_spec = build_default_sandbox_spec(
         workspace_root=ws,
+        home_dir=home,
         cache_dir=cache_dir,
         extra_read_paths=(fake_cli,),
+    )
+    spec = SandboxSpec(
+        workspace_root=raw_spec.workspace_root,
+        read_paths=raw_spec.read_paths,
+        write_paths=tuple(p for p in raw_spec.write_paths if p != Path("/tmp")),
+        allow_network=raw_spec.allow_network,
+        overlay_dir=raw_spec.overlay_dir,
     )
 
     env = os.environ.copy()
     env["FAKE_AGY_DB_PATH"] = str(db_file)
-    sentinel_snippet = f"from pathlib import Path; Path({str(sentinel)!r}).write_text('ok')"
-    env["PRE_TOOL_USE_CMD"] = f'{sys.executable} -c "{sentinel_snippet}"'
 
     reqs = (
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -379,4 +399,4 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
     assert len(lines) == 2
     assert "result" in lines[0]
     assert "sessionId" in lines[1]["result"]
-    assert sentinel.read_text(encoding="utf-8") == "ok"
+    assert db_file.is_file()

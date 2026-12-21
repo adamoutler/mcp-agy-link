@@ -43,6 +43,14 @@ def test_verify_uid_and_db_inode_failures(tmp_path: Path) -> None:
     with pytest.raises(UidSplitBrainError, match="Refusing to run as root"):
         verify_uid_and_db_inode(db, euid=0, daemon_owner_uid=1000)
 
+    with pytest.raises(UidSplitBrainError, match="Refusing to run as root"):
+        verify_uid_and_db_inode(db, euid=0)
+
+    fifo_db = tmp_path / "fifo.db"
+    os.mkfifo(fifo_db)
+    with pytest.raises(UidSplitBrainError, match="regular file"):
+        verify_uid_and_db_inode(fifo_db)
+
     with pytest.raises(UidSplitBrainError, match="expected euid"):
         verify_uid_and_db_inode(db, euid=st.st_uid + 1)
 

@@ -144,9 +144,129 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     # 5. Child emits valid JSON-RPC error objects without 'result'
     rpc_err_cmd = _write_python_executable(
         tmp_path / "rpc_err_agy.py",
-        'print(\'{"jsonrpc":"2.0","id":1,"error":{"code":-32600}}\')\n'
-        'print(\'{"jsonrpc":"2.0","id":2,"error":{"code":-32600}}\')\n',
+        "import sys\n"
+        "sys.stdin.readline()\n"
+        'sys.stdout.write(\'{"jsonrpc":"2.0","id":1,"error":{"code":-32600}}\\n\')\n'
+        "sys.stdout.flush()\n",
     )
     rep_rpc_err = run_doctor(agy_bin=rpc_err_cmd, workspace_root=tmp_path)
     assert rep_rpc_err.acp_handshake_ok is False
     assert "JSON-RPC error" in rep_rpc_err.acp_handshake_detail
+
+    # 6. Child emits session/update notifications before id=1 and id=2 and validates ACP params
+    notif_cmd = _write_python_executable(
+        tmp_path / "notif_agy.py",
+        "import json, sys\n"
+        "req1 = json.loads(sys.stdin.readline())\n"
+        "assert req1['params']['protocolVersion'] == 1\n"
+        "n = {'jsonrpc':'2.0','method':'session/update','params':{}}\n"
+        "sys.stdout.write(json.dumps(n) + '\\n')\n"
+        "r1 = {'jsonrpc':'2.0','id':1,'result':{'protocolVersion':1}}\n"
+        "sys.stdout.write(json.dumps(r1) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "req2 = json.loads(sys.stdin.readline())\n"
+        "assert 'cwd' in req2['params'] and req2['params']['mcpServers'] == []\n"
+        "sys.stdout.write(json.dumps(n) + '\\n')\n"
+        "r2 = {'jsonrpc':'2.0','id':2,'result':{'sessionId':'s-notif'}}\n"
+        "sys.stdout.write(json.dumps(r2) + '\\n')\n"
+        "sys.stdout.flush()\n",
+    )
+    rep_notif = run_doctor(
+        agy_bin=notif_cmd,
+        workspace_root=tmp_path,
+        cli_db_path=tmp_path / "no.db",
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_notif.acp_handshake_ok is True
+    assert "s-notif" in rep_notif.acp_handshake_detail
+    assert rep_notif.pre_tool_use_ok is True
+
+    # 7. Child fails on second request (session/new timeout, EOF, and error)
+    sess_err_cmd = _write_python_executable(
+        tmp_path / "sess_err_agy.py",
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':2,'error':{'code':-1}}) + '\\n')\n"
+        "sys.stdout.flush()\n",
+    )
+    rep_sess_err = run_doctor(
+        agy_bin=sess_err_cmd,
+        workspace_root=tmp_path,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_sess_err.acp_handshake_ok is False
+    assert "JSON-RPC error" in rep_sess_err.acp_handshake_detail
+
+    # 8. Second-request EOF, second-request timeout, non-dict frame, and probe edge cases
+    from mcp_agy_link.agy.doctor import _run_pre_tool_use_probe
+    from mcp_agy_link.agy.sandbox import SandboxSpec
+
+    dummy_spec = SandboxSpec(workspace_root=tmp_path, read_paths=(), write_paths=())
+    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, None) is False
+    assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, tmp_path / "missing_ov") is False
+
+    ov_dir = tmp_path / "probe_ov"
+    ov_dir.mkdir()
+    (ov_dir / "hooks.json").write_text("{}", encoding="utf-8")
+    (ov_dir / "settings.json").write_text("{}", encoding="utf-8")
+    with patch("mcp_agy_link.agy.doctor.subprocess.run", side_effect=OSError("probe fail")):
+        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
+    import subprocess as _sp
+
+    with patch(
+        "mcp_agy_link.agy.doctor.subprocess.run",
+        return_value=_sp.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+    ):
+        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
+    with patch(
+        "mcp_agy_link.agy.doctor.subprocess.run",
+        return_value=_sp.CompletedProcess(args=[], returncode=0, stdout="bad-json", stderr=""),
+    ):
+        assert _run_pre_tool_use_probe(tmp_path, dummy_spec, 0, ov_dir) is False
+
+    sess_eof_cmd = _write_python_executable(
+        tmp_path / "sess_eof_agy.py",
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
+        "sys.stdout.flush()\n",
+    )
+    rep_sess_eof = run_doctor(
+        agy_bin=sess_eof_cmd,
+        workspace_root=tmp_path,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_sess_eof.acp_handshake_ok is False
+    assert "got 1" in rep_sess_eof.acp_handshake_detail
+
+    sess_timeout_cmd = _write_python_executable(
+        tmp_path / "sess_timeout_agy.py",
+        "import json, sys, time\n"
+        "sys.stdin.readline()\n"
+        "sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':1,'result':{}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(5.0)\n",
+    )
+    rep_sess_to = run_doctor(
+        agy_bin=sess_timeout_cmd,
+        workspace_root=tmp_path,
+        handshake_timeout=0.15,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_sess_to.acp_handshake_ok is False
+    assert rep_sess_to.acp_handshake_detail == "acp handshake timed out"
+
+    non_dict_cmd = _write_python_executable(
+        tmp_path / "non_dict_agy.py",
+        "print('\\n')\nprint('123')\n",
+    )
+    rep_non_dict = run_doctor(
+        agy_bin=non_dict_cmd,
+        workspace_root=tmp_path,
+        overlay_app_data_dir=tmp_path / "app_data",
+    )
+    assert rep_non_dict.acp_handshake_ok is False
+    assert "invalid JSON-RPC frame" in rep_non_dict.acp_handshake_detail
