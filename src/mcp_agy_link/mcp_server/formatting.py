@@ -8,15 +8,17 @@ from mcp_agy_link.models import ConversationRef
 from mcp_agy_link.security.redactor import redact
 from mcp_agy_link.security.spotlight import wrap_untrusted
 
-# Linear-time fenced code block removal (handles single-line, multiline, and mid-line fences).
-_TILDE_FENCED_BLOCK_RE = re.compile(r"(?s)~~~.*?(?:~~~|\Z)")
-_BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)```.*?(?:```|\Z)")
-_CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*|~~~[a-zA-Z0-9_-]*")
+# Linear-time 3+ backtick/tilde fenced code block removal (possessive opener prevents backtracking).
+_TILDE_FENCED_BLOCK_RE = re.compile(r"(?s)(~{3,}+).*?(?:\1|\Z)")
+_BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)(`{3,}+).*?(?:\1|\Z)")
+_CODE_FENCE_RE = re.compile(r"`{3,}[a-zA-Z0-9_-]*|~{3,}[a-zA-Z0-9_-]*|`+")
 
-# Linear-time Markdown table row, table separator, and horizontal rule patterns.
-_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
-_TABLE_SEP_RE = re.compile(
-    r"(?m)^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?$"
+# C-level linear-time Markdown table patterns (outer-piped rows + outer-pipeless GFM tables).
+_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|[^\n]*\|[ \t]*$")
+_GFM_PIPELESS_TABLE_RE = re.compile(
+    r"(?m)(?:^[ \t]*[^\n|]+\|[^\n]*\n)?"
+    r"^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?"
+    r"(?:\n[ \t]*[^\n]*\|[^\n]*)*$"
 )
 _HRULE_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -26,21 +28,13 @@ _MAX_LEAD_SENTENCES = 2
 
 
 def _strip_markdown_tables(text: str) -> str:
-    """Strip single or multiple GFM tables (with or without outer pipes) in O(N) time."""
+    """Strip single or multiple GFM tables (with or without outer pipes) in C-level O(N) time."""
     if "|" not in text:
         return text
-    lines = text.splitlines()
-    drop: list[bool] = [bool(_TABLE_ROW_RE.match(line)) for line in lines]
-    for idx, line in enumerate(lines):
-        if _TABLE_SEP_RE.match(line):
-            drop[idx] = True
-            if idx > 0 and "|" in lines[idx - 1]:
-                drop[idx - 1] = True
-            j = idx + 1
-            while j < len(lines) and "|" in lines[j]:
-                drop[j] = True
-                j += 1
-    return "\n".join(" " if drop[i] else lines[i] for i in range(len(lines)))
+    out = _TABLE_ROW_RE.sub(" ", text)
+    if "-" in out and "|" in out:
+        out = _GFM_PIPELESS_TABLE_RE.sub(" ", out)
+    return out
 
 
 def _clean_lead(lead_summary: str) -> str:

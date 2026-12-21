@@ -96,8 +96,9 @@ class OverlayContext:
 
 
 def _write_secure_json(path: Path, payload: Mapping[str, object]) -> None:
-    """Write JSON to *path* with strict 0o600 permissions."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Write JSON to *path* atomically with O_EXCL | O_NOFOLLOW and strict 0o600 permissions."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
@@ -197,6 +198,7 @@ def build_sanitized_child_env(
     base_env: Mapping[str, str] | None = None,
     *,
     pathway: Pathway = "low",
+    workspace_root: Path | None = None,
 ) -> dict[str, str]:
     """Return a child process environment dictionary for *pathway*."""
     env = dict(os.environ if base_env is None else base_env)
@@ -208,8 +210,12 @@ def build_sanitized_child_env(
     for key in _STRIPPED_LOW_ENV_VARS:
         env.pop(key, None)
 
+    ceiling = (
+        str(Path(os.path.realpath(workspace_root)).parent) if workspace_root is not None else "/"
+    )
     env.update(
         {
+            "GIT_CEILING_DIRECTORIES": ceiling,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_PAGER": "cat",

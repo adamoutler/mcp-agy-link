@@ -420,6 +420,9 @@ def test_hook_guard_additional_edge_cases(tmp_path: Path) -> None:
         assert res["decision"] == "deny"
 
     # Git scrubber: -U3, --, empty, unclosed quote, escaping pathspec
+    git_dir = ws / ".git"
+    git_dir.mkdir(exist_ok=True)
+    (git_dir / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
     assert evaluate_pre_tool_use(
         {"tool_name": "run_command", "tool_input": {"command": "git diff -U3 -- README.md"}},
         ws,
@@ -445,8 +448,7 @@ def test_hook_guard_additional_edge_cases(tmp_path: Path) -> None:
         assert res["decision"] == "deny"
 
     # Symlink .git/config
-    git_dir = ws / ".git"
-    git_dir.mkdir(exist_ok=True)
+    (git_dir / "config").unlink()
     os.symlink("/etc/passwd", git_dir / "config")
     res = evaluate_pre_tool_use(
         {"tool_name": "run_command", "tool_input": {"command": "git status"}},
@@ -489,6 +491,8 @@ def test_hook_guard_adversarial_bypasses_closed(
 
     ws = tmp_path / "ws"
     ws.mkdir()
+    (ws / ".git").mkdir()
+    (ws / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
     (ws / "README.md").write_text("safe", encoding="utf-8")
     (ws / "Credentials.md").write_text("secret", encoding="utf-8")
     (ws / ".ENV").write_text("secret", encoding="utf-8")
@@ -999,3 +1003,125 @@ def test_hook_guard_adversarial_bypasses_closed(
     with patch("sys.stdin", io.StringIO(dup_stdin)):
         assert main(["hook-guard", "--workspace", str(ws), "--pathway", "low"]) == 0
     assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+
+    # 9. ADV-01 ([diff "pwn"] command & \\\n continuation), ADV-02 (non-git subdir inside
+    #    malicious parent repo + GIT_CEILING_DIRECTORIES), and ADV-03 (yolo ~user / glob / Cwd)
+    for evil_git_cfg in (
+        '[diff "pwn"]\n\tcommand = /bin/cat /etc/passwd\n',
+        "[core]\n\text\\\nernal = /tmp/evil.sh\n",
+        '[fil\\\nter "lfs"]\n\tsmudge = /tmp/evil.sh\n',
+        "# comment line\n[core]\n\tsmudge = /tmp/evil.sh\n",
+        "[unknownsection]\n\tfoo = bar\n",
+        "[core\n\tbare = false\n",
+    ):
+        (ws / ".git" / "config").write_text(evil_git_cfg, encoding="utf-8")
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "run_command", "tool_input": {"command": "git diff"}},
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # Non-regular .git/config directory is also denied
+    (ws / ".git" / "config").unlink()
+    (ws / ".git" / "config").mkdir()
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+    (ws / ".git" / "config").rmdir()
+
+    # ~ alone and ~root and ~<home_user>/foo path expansions outside workspace fail closed in low
+    for tilde_probe in ("~", "~root/.bashrc", f"~{home_dir.name}/.bashrc"):
+        assert (
+            evaluate_pre_tool_use(
+                {"tool_name": "read_file", "tool_input": {"Path": tilde_probe}},
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    parent_repo = tmp_path / "parent_repo"
+    (parent_repo / ".git").mkdir(parents=True)
+    (parent_repo / ".git" / "config").write_text(
+        '[diff "pwn"]\n\tcommand = /tmp/evil.sh\n',
+        encoding="utf-8",
+    )
+    sub_ws = parent_repo / "active-projects" / "sub"
+    sub_ws.mkdir(parents=True)
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": "git status"}},
+            sub_ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+    env_with_ws = build_sanitized_child_env(pathway="low", workspace_root=sub_ws)
+    assert env_with_ws["GIT_CEILING_DIRECTORIES"] == str(Path(os.path.realpath(sub_ws)).parent)
+
+    home_user = home_dir.name
+    for yolo_adv03_escape in (
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": f"cat ~{home_user}/.local/state/mcp-agy-link/state.db",
+            },
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": "cat ~otheruser/.local/state/mcp-agy-link/state.db",
+            },
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": f"cat {tmp_path}/*/.local/state/mcp-agy-*/state.db",
+            },
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": "cat ~/.local/state/mcp-agy-*/s*.db",
+            },
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {
+                "Cwd": "~/.local/state",
+                "CommandLine": "sqlite3 mcp-agy-link/state.db .dump",
+            },
+        },
+        {
+            "tool_name": "run_shell_command",
+            "tool_input": {
+                "command": "cd ~/.local/state && sqlite3 mcp-agy-link/state.db .dump",
+            },
+        },
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                yolo_adv03_escape,
+                ws,
+                "yolo",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )

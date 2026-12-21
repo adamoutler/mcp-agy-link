@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import binascii
 import math
 import re
@@ -58,7 +57,8 @@ _URL_USERINFO_RE = re.compile(
     r"((?:https?|postgres(?:ql)?|redis|git|ssh|ftp)://)[^/\s:@]+:[^/\s@]+@"
 )
 _URL_QUERY_CRED_RE = re.compile(
-    r"(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)[^&#\s]+"
+    r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)"""
+    r"""[^&#\s"'\r\n\\)>\]]+"""
 )
 
 # Stage 2: PEM blocks, JSON/dict credential fields, URL-encoded & Base64-wrapped payloads.
@@ -78,16 +78,20 @@ _ESCAPED_JSON_CRED_RE = re.compile(
     r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?:(?!\\")[^\r\n])*(\\")'
 )
 _URLENCODED_CRED_RE = re.compile(
-    r"(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"
-    r"|password|secret|antigravity-oauth-token)%3D)[^\s&#]+"
+    r"""(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"""
+    r"""|password|secret|antigravity-oauth-token)%3D)[^\s&#"'\r\n\\)>\]]+"""
 )
 _URLENCODED_JSON_CRED_RE = re.compile(
     r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
     r"|client_secret|antigravity-oauth-token)%22(?:%20|%09|%0[aAdD]|\+|\s)*%3A"
     r"(?:%20|%09|%0[aAdD]|\+|\s)*%22)(?:(?!%22)[^\s&#])*(%22)"
 )
+# Separate standard (+/) and URL-safe (_-) Base64 alphabets and reject leading '/' (0xFC..0xFF
+# non-UTF8 byte) so Unix filesystem paths (/home/...) never trigger per-token Base64 callbacks.
 _BASE64_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/_=-])"
+    r"(?<![A-Za-z0-9+/_=-])"
+    r"(?:[A-Za-z0-9+][A-Za-z0-9+/]{23,}|[A-Za-z0-9_][A-Za-z0-9_-]{23,})={0,2}"
+    r"(?![A-Za-z0-9+/_=-])"
 )
 _SENSITIVE_DECODED_KEYWORDS = (
     "access_token",
@@ -99,7 +103,9 @@ _SENSITIVE_DECODED_KEYWORDS = (
     "secret",
     "password",
     "private key",
+    "authorization",
     "bearer",
+    "cookie",
     "antigravity-oauth-token",
 )
 
@@ -192,16 +198,23 @@ def _redact_pem_blocks(text: str) -> str:
 def _redact_base64_match(match: re.Match[str]) -> str:
     """Redact a standard or URL-safe Base64 token if decoded payload holds credential markers."""
     token = match.group(0)
+    if _HEX_HASH_RE.match(token):
+        return token
     normalized = token.replace("-", "+").replace("_", "/")
     padded = normalized + "=" * (-len(normalized) % 4)
     try:
-        decoded = base64.b64decode(padded, validate=True).decode("utf-8", errors="ignore")
+        raw_bytes = binascii.a2b_base64(padded, strict_mode=True)
     except (binascii.Error, ValueError):
+        return token
+    decoded = raw_bytes.decode("utf-8", errors="ignore")
+    if not decoded:
         return token
     lowered = decoded.lower()
     if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
         return _REDACTED
-    if _KNOWN_TOKEN_RE.search(decoded) is not None or _AWS_KEY_RE.search(decoded) is not None:
+    if any(p in decoded for p in _ALL_KNOWN_PREFIXES) and _KNOWN_TOKEN_RE.search(decoded):
+        return _REDACTED
+    if any(p in decoded for p in _AWS_PREFIXES) and _AWS_KEY_RE.search(decoded):
         return _REDACTED
     return token
 

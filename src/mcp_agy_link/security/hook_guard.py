@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import fnmatch
+import glob
 import os
 import re
 import shlex
+import stat
 import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
@@ -42,15 +45,76 @@ _DANGEROUS_GIT_CONFIG_TOKENS: tuple[str, ...] = (
     "[filter",
     "[include",
     "[pager]",
+    "[diff",
+    "[alias",
+    "[credential",
     "textconv",
     "external",
     "fsmonitor",
     "sshcommand",
+    "gitproxy",
+    "askpass",
+    "editor",
+    "hookspath",
+    "uploadpack",
+    "receivepack",
+    "credential",
+    "helper",
+    "command",
+    "driver",
     "pager.",
     "pager",
     "gpg",
     "showsignature",
     "alternaterefscommand",
+)
+
+_ALLOWED_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset(
+    {
+        "core",
+        "remote",
+        "branch",
+        "user",
+        "init",
+        "fetch",
+        "pull",
+        "push",
+        "merge",
+        "rebase",
+        "status",
+        "color",
+        "pack",
+        "gc",
+        "advice",
+        "rerere",
+        "submodule",
+        "tag",
+        "commit",
+    }
+)
+_FORBIDDEN_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "fsmonitor",
+        "hookspath",
+        "sshcommand",
+        "gitproxy",
+        "askpass",
+        "editor",
+        "pager",
+        "alternaterefscommand",
+        "command",
+        "textconv",
+        "external",
+        "clean",
+        "smudge",
+        "process",
+        "driver",
+        "helper",
+        "showsignature",
+        "program",
+        "uploadpack",
+        "receivepack",
+    }
 )
 
 _TOOL_NAME_KEYS_LOWER: frozenset[str] = frozenset({"tool_name", "toolname", "name"})
@@ -257,23 +321,29 @@ def _expand_env_and_home(
     real_home: Path,
     real_state_dir: Path,
 ) -> Path | None:
-    """Expand ``$XDG_STATE_HOME``, ``$HOME``, and ``~``; return ``None`` on invalid URI/user."""
+    """Expand ``$XDG_STATE_HOME``, ``$HOME``, ``~``, and ``~<user>``; return ``None`` on invalid."""
     normalized = _normalize_uri_or_path(raw)
     if normalized is None:
         return None
     state_parent = str(real_state_dir.parent)
     home_str = str(real_home)
+    home_user = real_home.name
     expanded_str = (
         normalized.replace("${XDG_STATE_HOME}", state_parent)
         .replace("$XDG_STATE_HOME", state_parent)
         .replace("${HOME}", home_str)
         .replace("$HOME", home_str)
     )
-    if expanded_str == "~":
+    if expanded_str in ("~", f"~{home_user}"):
         return real_home
     if expanded_str.startswith("~/") or expanded_str.startswith("~\\"):
         return real_home / expanded_str[2:]
+    if expanded_str.startswith(f"~{home_user}/") or expanded_str.startswith(f"~{home_user}\\"):
+        return real_home / expanded_str[len(home_user) + 2 :]
     if expanded_str.startswith("~"):
+        os_expanded = os.path.expanduser(expanded_str)
+        if not os_expanded.startswith("~"):
+            return Path(os_expanded)
         return None
     return Path(expanded_str)
 
@@ -372,19 +442,28 @@ def _matches_secret_pattern(path_str: str) -> bool:
 
 
 def _inspect_git_config(workspace_root: Path) -> str | None:
-    """Inspect ``<workspace_root>/.git/config`` using ``O_RDONLY | O_NOFOLLOW``."""
+    """Require a standalone ``<workspace_root>/.git/config`` and audit INI sections/keys."""
     git_dir = workspace_root / ".git"
-    if git_dir.is_symlink():
-        return "Refusing symlinked .git directory in workspace."
-    git_config = git_dir / "config"
     try:
-        fd = os.open(git_config, os.O_RDONLY | os.O_NOFOLLOW)
+        git_st = os.lstat(git_dir)
     except FileNotFoundError:
-        return None
+        return "Refusing git command in non-repository workspace (missing .git directory)."
+    except OSError as exc:
+        return f"Unable to stat .git directory: {exc}"
+    if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
+        return "Refusing symlinked or non-directory .git in workspace."
+
+    git_config = git_dir / "config"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(git_config, flags)
     except OSError as exc:
         return f"Unable to safely inspect .git/config: {exc}"
 
     try:
+        cfg_st = os.fstat(fd)
+        if not stat.S_ISREG(cfg_st.st_mode):
+            return "Refusing non-regular .git/config file."
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
             raw = handle.read(_MAX_GIT_CONFIG_BYTES + 1)
     except OSError as exc:
@@ -393,10 +472,29 @@ def _inspect_git_config(workspace_root: Path) -> str | None:
     if len(raw) > _MAX_GIT_CONFIG_BYTES:
         return "Blocked oversized .git/config exceeding 256 KiB inspection limit."
 
-    content = raw.lower()
+    # Fold Git C lexer backslash-newline continuations BEFORE scanning/parsing INI directives.
+    folded = re.sub(r"\\\r?\n", "", raw)
+    content = folded.lower()
     for token in _DANGEROUS_GIT_CONFIG_TOKENS:
         if token in content:
             return f"Blocked .git/config containing dangerous directive: {token}"
+
+    for raw_line in folded.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped[0] in ("#", ";"):
+            continue
+        if stripped.startswith("["):
+            close_idx = stripped.find("]")
+            if close_idx == -1:
+                return "Blocked malformed section header in .git/config."
+            header_body = stripped[1:close_idx].strip()
+            sec_name = re.split(r"[\s\".]+", header_body, maxsplit=1)[0].lower()
+            if sec_name not in _ALLOWED_GIT_CONFIG_SECTIONS:
+                return f"Blocked disallowed .git/config section: [{sec_name}]"
+            continue
+        key_part = stripped.split("=", 1)[0].strip().lower()
+        if not key_part or key_part in _FORBIDDEN_GIT_CONFIG_KEYS:
+            return f"Blocked disallowed .git/config key: {key_part!r}"
     return None
 
 
@@ -484,6 +582,88 @@ def _scrub_git_command(
             return _deny(path_err)
 
     return _allow()
+
+
+def _collect_scan_base_dirs(
+    tool_input: Mapping[str, Any],
+    *,
+    real_workspace: Path,
+    real_home: Path,
+    real_state_dir: Path,
+) -> list[Path]:
+    """Collect workspace_root plus any Cwd/dir_path or ``cd <dir>`` bases for state_dir scanning."""
+    bases: list[Path] = [real_workspace]
+    for key, val in tool_input.items():
+        k_low = str(key).lower()
+        if (
+            (k_low in _COMMAND_WORKDIR_KEYS_LOWER or k_low in _PATH_KEYS_LOWER)
+            and isinstance(val, str)
+            and val.strip()
+        ):
+            resolved_dir = _resolve_candidate_path(
+                val.strip(),
+                real_workspace=real_workspace,
+                real_home=real_home,
+                real_state_dir=real_state_dir,
+            )
+            if resolved_dir is not None and resolved_dir not in bases:
+                bases.append(resolved_dir)
+        elif k_low in _COMMAND_KEYS_LOWER and isinstance(val, str):
+            toks = _tokenize_for_state_scan(val)
+            for idx, tok in enumerate(toks[:-1]):
+                if tok == "cd":
+                    cd_dir = _resolve_candidate_path(
+                        toks[idx + 1],
+                        real_workspace=real_workspace,
+                        real_home=real_home,
+                        real_state_dir=real_state_dir,
+                    )
+                    if cd_dir is not None and cd_dir not in bases:
+                        bases.append(cd_dir)
+    return bases
+
+
+def _token_targets_state_dir(
+    token: str,
+    *,
+    scan_bases: list[Path],
+    real_home: Path,
+    real_state_dir: Path,
+) -> bool:
+    """Return True if *token* (literal, ~user, env, URI, glob, or Cwd-relative) hits state_dir."""
+    low_tok = token.lower()
+    has_state_marker = any(m in low_tok for m in ("mcp-agy-link", "state.db", ".hmac_key"))
+    if has_state_marker and (
+        "xdg_state_home" in low_tok
+        or token.startswith("~")
+        or any(g in token for g in _GLOB_META_CHARS)
+    ):
+        return True
+
+    expanded = _expand_env_and_home(token, real_home=real_home, real_state_dir=real_state_dir)
+    if expanded is None:
+        return has_state_marker
+
+    state_targets = (
+        str(real_state_dir),
+        str(real_state_dir / "state.db"),
+        str(real_state_dir / ".hmac_key"),
+    )
+    has_glob = any(g in str(expanded) for g in _GLOB_META_CHARS)
+    for base in scan_bases:
+        candidate = expanded if expanded.is_absolute() else base / expanded
+        cand_str = os.path.normpath(str(candidate))
+        if has_glob:
+            if any(fnmatch.fnmatchcase(t, cand_str) for t in state_targets):
+                return True
+            for matched in glob.glob(cand_str):
+                if _is_within(Path(os.path.realpath(matched)), real_state_dir):
+                    return True
+        else:
+            resolved = Path(os.path.realpath(candidate))
+            if _is_within(resolved, real_state_dir):
+                return True
+    return False
 
 
 def _validate_low_command_tool_input(
@@ -590,21 +770,25 @@ def evaluate_pre_tool_use(
     )
     real_workspace = Path(os.path.realpath(workspace_root))
 
-    # Universal guard (low and yolo): block paths, URIs, env vars, or redirections to state_dir.
+    # Universal guard (low and yolo): block paths, URIs, env vars, globs, ~user, or Cwd-relative
+    # references targeting state_dir ($XDG_STATE_HOME/mcp-agy-link/**).
+    scan_bases = _collect_scan_base_dirs(
+        tool_input,
+        real_workspace=real_workspace,
+        real_home=real_home,
+        real_state_dir=real_state_dir,
+    )
     for candidate_str in _iter_string_values(tool_input):
         stripped = candidate_str.strip()
         if not stripped:
             continue
         for token in _tokenize_for_state_scan(stripped):
-            if "mcp-agy-link" in token and "XDG_STATE_HOME" in token:
-                return _deny("Access to mcp-agy-link state_dir is forbidden.")
-            resolved = _resolve_candidate_path(
+            if _token_targets_state_dir(
                 token,
-                real_workspace=real_workspace,
+                scan_bases=scan_bases,
                 real_home=real_home,
                 real_state_dir=real_state_dir,
-            )
-            if resolved is not None and _is_within(resolved, real_state_dir):
+            ):
                 return _deny("Access to mcp-agy-link state_dir is forbidden.")
 
     cmd_value, cmd_err = _extract_single_command(tool_input)

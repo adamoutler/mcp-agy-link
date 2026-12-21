@@ -130,6 +130,25 @@ def test_stage2_pem_json_urlencoded_and_base64() -> None:
     assert "json_cookie_secret_123" not in redact(json_cookie)
     assert redact(json_cookie) == '{"Cookie": "[REDACTED]", "ok": 1}'
 
+    # URL query and URL-encoded credentials inside JSON strings preserve valid JSON syntax
+    json_url_line = _json.dumps(
+        {
+            "cb": "https://example.com/oauth?code=url_code_sec_111&access_token=url_tok_sec_222",
+            "enc": "access_token%3Denc_tok_sec_333",
+            "ok": 1,
+        }
+    )
+    redacted_url_json = redact(json_url_line)
+    parsed_url_json = _json.loads(redacted_url_json)
+    assert parsed_url_json["ok"] == 1
+    for url_leak in ("url_code_sec_111", "url_tok_sec_222", "enc_tok_sec_333"):
+        assert url_leak not in redacted_url_json
+
+    b64_basic_auth = base64.b64encode(b"Authorization: Basic dXNlcjpwYXNz").decode("ascii")
+    assert b64_basic_auth not in redact(f"hdr: {b64_basic_auth}")
+    b64_cookie = base64.b64encode(b"Cookie: session=supersecret").decode("ascii")
+    assert b64_cookie not in redact(f"hdr: {b64_cookie}")
+
     # Multiline JSON / transcript.jsonl headers and .env assignments scrub cleanly
     jsonl_line = _json.dumps(
         {
@@ -280,6 +299,13 @@ def test_redactor_1mib_performance_linear_time() -> None:
     adv_elapsed_ms = (time.perf_counter() - adv_start) * 1000.0
     assert "[REDACTED_PEM_PRIVATE_KEY]" in adv_result
     assert adv_elapsed_ms < 200.0
+
+    # 1 MiB of 28-char Unix filesystem paths / identifiers (< 200 ms without Base64 thrash)
+    path_chunk = "/home/adamoutler/gemini-agy-\n"
+    path_payload = (path_chunk * (1_048_576 // len(path_chunk) + 1))[:1_048_576]
+    p_start = time.perf_counter()
+    assert redact(path_payload) == path_payload
+    assert (time.perf_counter() - p_start) * 1000.0 < 200.0
 
     # Adversarial unclosed quote + 5,000 backslashes (CWE-1333 Fibonacci ReDoS probe < 50 ms)
     backslash_probe = 'KEY="' + ("\\" * 5_000)
