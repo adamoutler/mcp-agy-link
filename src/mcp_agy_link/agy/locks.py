@@ -78,12 +78,22 @@ class PresenceLock:
         """Acquire an exclusive non-blocking presence lock for session_uuid."""
         if not _SAFE_SESSION_RE.fullmatch(session_uuid):
             raise ValueError(f"Unsafe session_uuid for presence lock: {session_uuid!r}")
+        if presence_dir.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlinked presence_dir: {presence_dir}")
 
         presence_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dir_st = os.lstat(presence_dir)
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            raise OSError(errno.ELOOP, f"Invalid presence_dir: {presence_dir}")
+        os.chmod(presence_dir, 0o700)
+
         lock_path = presence_dir / f"{session_uuid}.lock"
-        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
         fd = os.open(lock_path, flags, 0o600)
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, f"Presence lock is not a regular file: {lock_path}")
+            os.fchmod(fd, 0o600)
             cloexec = fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
             if not cloexec:
                 fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)

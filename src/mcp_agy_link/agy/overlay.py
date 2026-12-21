@@ -216,13 +216,15 @@ def build_sanitized_child_env(
             "PAGER": "cat",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_OPTIONAL_LOCKS": "0",
-            "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_COUNT": "4",
             "GIT_CONFIG_KEY_0": "core.fsmonitor",
             "GIT_CONFIG_VALUE_0": "false",
             "GIT_CONFIG_KEY_1": "core.hooksPath",
             "GIT_CONFIG_VALUE_1": "/dev/null",
             "GIT_CONFIG_KEY_2": "protocol.allow",
             "GIT_CONFIG_VALUE_2": "never",
+            "GIT_CONFIG_KEY_3": "log.showSignature",
+            "GIT_CONFIG_VALUE_3": "false",
         }
     )
     return env

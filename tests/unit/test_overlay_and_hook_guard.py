@@ -125,13 +125,15 @@ def test_build_sanitized_child_env_low_and_yolo() -> None:
     assert low_env["PAGER"] == "cat"
     assert low_env["GIT_TERMINAL_PROMPT"] == "0"
     assert low_env["GIT_OPTIONAL_LOCKS"] == "0"
-    assert low_env["GIT_CONFIG_COUNT"] == "3"
+    assert low_env["GIT_CONFIG_COUNT"] == "4"
     assert low_env["GIT_CONFIG_KEY_0"] == "core.fsmonitor"
     assert low_env["GIT_CONFIG_VALUE_0"] == "false"
     assert low_env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
     assert low_env["GIT_CONFIG_VALUE_1"] == "/dev/null"
     assert low_env["GIT_CONFIG_KEY_2"] == "protocol.allow"
     assert low_env["GIT_CONFIG_VALUE_2"] == "never"
+    assert low_env["GIT_CONFIG_KEY_3"] == "log.showSignature"
+    assert low_env["GIT_CONFIG_VALUE_3"] == "false"
 
     yolo_env = build_sanitized_child_env(base, pathway="yolo")
     assert yolo_env["GIT_EXTERNAL_DIFF"] == "/tmp/evil"
@@ -149,7 +151,7 @@ def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -
     (ws / "SOUL.md").write_text("# soul", encoding="utf-8")
     (ws / "MEMORY.md").write_text("# mem", encoding="utf-8")
     (ws / "active-projects" / "plan.md").write_text("# plan", encoding="utf-8")
-    (ws / "docs" / "qa" / "proof.txt").write_text("ok", encoding="utf-8")
+    (ws / "docs" / "qa" / "report.md").write_text("# report", encoding="utf-8")
 
     state_dir = tmp_path / "state" / "mcp-agy-link"
     state_dir.mkdir(parents=True)
@@ -161,7 +163,7 @@ def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -
         "SOUL.md",
         "MEMORY.md",
         "active-projects/plan.md",
-        "docs/qa/proof.txt",
+        "docs/qa/report.md",
     ):
         res = evaluate_pre_tool_use(
             {"tool_name": "read_file", "tool_input": {"path": rel}},
@@ -171,6 +173,40 @@ def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -
             home_dir=home_dir,
         )
         assert res == {"decision": "allow"}
+
+    # Execute real git status and git diff --stat on a read-only .git directory (0o555)
+    # under build_sanitized_child_env(pathway="low") to prove zero .git/index.lock errors!
+    import shutil as _shutil
+    import subprocess as _sp
+
+    git_exe = _shutil.which("git") or "/usr/bin/git"
+    _sp.run([git_exe, "init"], cwd=ws, check=True, capture_output=True)
+    _sp.run([git_exe, "config", "user.email", "test@example.com"], cwd=ws, check=True)
+    _sp.run([git_exe, "config", "user.name", "Test"], cwd=ws, check=True)
+    _sp.run([git_exe, "add", "AGENTS.md"], cwd=ws, check=True)
+    _sp.run([git_exe, "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+    # Modify AGENTS.md and touch stat timestamps so git status normally refreshes .git/index.lock
+    (ws / "AGENTS.md").write_text("# agents updated\n", encoding="utf-8")
+    git_dir = ws / ".git"
+    git_index = git_dir / "index"
+    git_index.chmod(0o444)
+    git_dir.chmod(0o555)
+    try:
+        sanitized_env = build_sanitized_child_env(pathway="low")
+        for git_argv in ([git_exe, "status"], [git_exe, "diff", "--stat"]):
+            proc_git = _sp.run(
+                git_argv,
+                cwd=ws,
+                env=sanitized_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc_git.returncode == 0, proc_git.stderr
+            assert "index.lock" not in proc_git.stderr
+    finally:
+        git_dir.chmod(0o755)
+        git_index.chmod(0o644)
 
     for cmd in (
         "git status",
@@ -849,3 +885,117 @@ def test_hook_guard_adversarial_bypasses_closed(
     ):
         stage_overlay("low", ws, app_data_dir=err_app)
     assert list(err_app.glob(".mcp-agy-link-low-*")) == []
+
+    # 8. Cross-tool cmd_value parameter injection (A1), Cwd/env escape (A2), percent-encoded URI
+    #    globs (A3), gpg/showSignature & .git/modules/*/config (A4), and duplicate JSON keys
+    (ws / ".git" / "modules" / "sub").mkdir(parents=True, exist_ok=True)
+    (ws / ".git" / "modules" / "sub" / "config").write_text("url = secret", encoding="utf-8")
+    for a1_to_a4_escape in (
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": "link_oauth.txt", "cmd": "git status"},
+        },
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": "Credentials.md", "cmd": "git status"},
+        },
+        {
+            "tool_name": "write_file",
+            "tool_input": {"Path": "SOUL.md", "Content": "x", "cmd": "git status"},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "git status", "Cwd": str(tmp_path)},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "git status", "Cwd": ""},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "git status", "Cwd": "https://evil/x"},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "git status", "Cwd": f"file://{ws}/%2a"},
+        },
+        {
+            "tool_name": "run_command",
+            "tool_input": {
+                "command": "git diff",
+                "env": {"GIT_EXTERNAL_DIFF": "/tmp/evil.sh"},
+            },
+        },
+        {
+            "tool_name": "read_many_files",
+            "tool_input": {"uri": f"file://{ws}/%5bC%5dREDENTIALS.md"},
+        },
+        {
+            "tool_name": "read_many_files",
+            "tool_input": {"uri": f"file://{ws}/%2a"},
+        },
+        {
+            "tool_name": "read_file",
+            "tool_input": {"uri": f"file://{ws}/%24HOME"},
+        },
+        {
+            "tool_name": "read_file",
+            "tool_input": {"Path": ".git/modules/sub/config"},
+        },
+    ):
+        assert (
+            evaluate_pre_tool_use(
+                a1_to_a4_escape,
+                ws,
+                "low",
+                state_dir=state_dir,
+                home_dir=home_dir,
+            )["decision"]
+            == "deny"
+        )
+
+    # Matching Cwd == workspace_root + ToolSummary/WaitMsBeforeAsync remains allowed
+    (ws / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+    assert (
+        evaluate_pre_tool_use(
+            {
+                "tool_name": "run_command",
+                "tool_input": {
+                    "CommandLine": "git status",
+                    "Cwd": str(ws),
+                    "ToolSummary": "Check status",
+                    "WaitMsBeforeAsync": 5000,
+                },
+            },
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "allow"
+    )
+
+    # gpg.program / showSignature in .git/config denied
+    (ws / ".git" / "config").write_text(
+        "[log]\n\tshowSignature = true\n[gpg]\n\tprogram = /tmp/evil.sh\n",
+        encoding="utf-8",
+    )
+    assert (
+        evaluate_pre_tool_use(
+            {"tool_name": "run_command", "tool_input": {"command": "git log -n 1"}},
+            ws,
+            "low",
+            state_dir=state_dir,
+            home_dir=home_dir,
+        )["decision"]
+        == "deny"
+    )
+
+    # Duplicate / case-colliding raw JSON keys on hook-guard stdin fail closed
+    dup_stdin = (
+        '{"tool_name": "run_command", '
+        '"tool_input": {"command": "cat .ENV", "command": "git status"}}'
+    )
+    with patch("sys.stdin", io.StringIO(dup_stdin)):
+        assert main(["hook-guard", "--workspace", str(ws), "--pathway", "low"]) == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"

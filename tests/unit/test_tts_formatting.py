@@ -90,6 +90,24 @@ def test_format_tts_reply_drops_table_rows_and_fenced_code_bodies() -> None:
     assert "val1" not in lead_line
     assert "secret_code_body" not in lead_line
 
+    # Multiple Markdown tables (both outer-piped and outer-pipeless GFM) separated by prose
+    multi_table_lead = (
+        "First summary sentence.\n"
+        "| H1 | H2 |\n"
+        "| --- | --- |\n"
+        "| cellA | cellB |\n"
+        "Second summary sentence.\n"
+        "PipelessA | PipelessB\n"
+        "--- | ---\n"
+        "rowX | rowY\n"
+        "Third sentence dropped."
+    )
+    mt_out = format_tts_reply(multi_table_lead, ref)
+    mt_lead = mt_out.split("\n\n", maxsplit=1)[0]
+    assert mt_lead == "First summary sentence. Second summary sentence."
+    for table_tok in ("H1", "cellA", "PipelessA", "rowX", "|"):
+        assert table_tok not in mt_lead
+
 
 def test_format_tts_reply_redos_immunity_and_midline_code_fence() -> None:
     """Adversarial dashed banners, spaced dashes, mid-line fences, and 1 MiB run in O(N)."""

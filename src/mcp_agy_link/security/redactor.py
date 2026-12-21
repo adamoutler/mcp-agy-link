@@ -26,15 +26,19 @@ _SLACK_PREFIXES = ("xox" + "b-", "xox" + "p-", "xox" + "a-")
 _AWS_PREFIXES = ("AK" + "IA", "AS" + "IA")
 _ALL_KNOWN_PREFIXES = (*_GH_PREFIXES, *_GOOGLE_PREFIXES, *_AI_KEY_PREFIXES, *_SLACK_PREFIXES)
 
-# Stage 1: Linear-time patterns for headers (plain, JSON, single-quoted, and escaped JSON).
+# Stage 1: Linear-time patterns for headers (plain, JSON/JSONL, single-quoted, and escaped JSON).
 _AUTH_HEADER_RE = re.compile(
-    r"""(?i)((?:\\"|["'])?\bAuthorization\b(?:\\"|["'])?\s*:\s*(?:\\"|["'])?(?:Bearer|Basic|Token)\s+)"""
-    r"""[^\s"'\r\n\\]+"""
+    r"""(?i)((?:\\"|["'])?(?:(?<=\\[nrt])|\b)Authorization\b(?:\\"|["'])?\s*:\s*"""
+    r"""(?:\\"|["'])?(?:Bearer|Basic|Token)\s+)[^\s"'\r\n\\]+"""
 )
 _QUOTED_COOKIE_RE = re.compile(
-    r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))[^"'\r\n\\]+"""
+    r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))"""
+    r"""(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
 )
-_COOKIE_HEADER_RE = re.compile(r"""(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)(?!["'\\])[^\r\n]+""")
+_COOKIE_HEADER_RE = re.compile(
+    r"""(?i)((?:(?<=\\[nrt])|\b)(?:Set-Cookie|Cookie)\s*:\s*)(?!["'\\])"""
+    r"""(?:(?!\\[nrt"'])[^"'\r\n])+"""
+)
 
 _KNOWN_TOKEN_RE = re.compile(
     r"(?:"
@@ -100,10 +104,14 @@ _SENSITIVE_DECODED_KEYWORDS = (
 )
 
 # Stage 3: Contextual KEY=VALUE / .env assignments with length >= 20 and entropy > 4.2 bits/char.
-# Character-disjoint escape (\\[^\r\n]) vs literal ((?!\3)[^\\\r\n]) guarantees O(N) runtime.
+# Character-disjoint escape (\\[^\r\n]) vs literal ((?!\3)[^\\\r\n]) guarantees O(N) runtime,
+# and JSON/JSONL boundaries ((?<=[ \t;"'])|(?<=\\[nrt])) scrub secrets inside transcript.jsonl.
 _ENV_ASSIGN_RE = re.compile(
-    r"""(?m)(?:^|(?<=[ \t;]))((?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)"""
-    r"""(?:(["'])((?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,})\3|()([^\s"'#\r\n]{20,}))"""
+    r"""(?m)(?:^|(?<=[ \t;"'])|(?<=\\[nrt]))"""
+    r"""((?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)"""
+    r"""(?:(["'])((?:\\[^\r\n]|(?!\3)[^\\\r\n]){20,})\3"""
+    r"""|(\\")((?:(?!\\")[^\r\n]){20,})\\\""""
+    r"""|()([^\s"'#\r\n\\]{20,}))"""
 )
 _UUID_V4_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
@@ -203,8 +211,10 @@ def _redact_env_match(match: re.Match[str]) -> str:
     prefix, key_name = match.group(1), match.group(2)
     if match.group(3) is not None:
         quote, value = match.group(3), match.group(4)
-    else:
+    elif match.group(5) is not None:
         quote, value = match.group(5), match.group(6)
+    else:
+        quote, value = match.group(7), match.group(8)
     if value == _REDACTED:
         return match.group(0)
     if _UUID_V4_RE.match(value):

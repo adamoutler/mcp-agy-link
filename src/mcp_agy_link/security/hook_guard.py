@@ -47,6 +47,10 @@ _DANGEROUS_GIT_CONFIG_TOKENS: tuple[str, ...] = (
     "fsmonitor",
     "sshcommand",
     "pager.",
+    "pager",
+    "gpg",
+    "showsignature",
+    "alternaterefscommand",
 )
 
 _TOOL_NAME_KEYS_LOWER: frozenset[str] = frozenset({"tool_name", "toolname", "name"})
@@ -80,6 +84,32 @@ _READONLY_FILE_TOOLS_LOWER: frozenset[str] = (
 )
 
 _COMMAND_KEYS_LOWER: frozenset[str] = frozenset({"command", "commandline", "cmd"})
+_COMMAND_WORKDIR_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "cwd",
+        "dir_path",
+        "dirpath",
+        "directory",
+        "directory_path",
+        "directorypath",
+        "workdir",
+        "working_directory",
+    }
+)
+_SAFE_NON_PATH_COMMAND_KEYS_LOWER: frozenset[str] = frozenset(
+    {
+        "description",
+        "explanation",
+        "safetoautorun",
+        "safe_to_auto_run",
+        "waitmsbeforeasync",
+        "wait_ms_before_async",
+        "timeout",
+        "timeout_ms",
+        "toolsummary",
+        "tool_summary",
+    }
+)
 
 _PATH_KEYS_LOWER: frozenset[str] = frozenset(
     {
@@ -332,7 +362,7 @@ def _matches_secret_pattern(path_str: str) -> bool:
         return True
     if "antigravity-oauth-token" in normalized.lower():
         return True
-    if len(lower_parts) >= 2 and lower_parts[-2] == ".git" and lower_parts[-1] == "config":
+    if lower_name == "config" and ".git" in lower_parts[:-1]:
         return True
     if any(seg.startswith("credentials") or seg.startswith(".env") for seg in lower_parts):
         return True
@@ -456,6 +486,41 @@ def _scrub_git_command(
     return _allow()
 
 
+def _validate_low_command_tool_input(
+    tool_input: Mapping[str, Any],
+    real_workspace: Path,
+    real_home: Path,
+    real_state_dir: Path,
+) -> str | None:
+    """Reject env/unknown keys and require any cwd/dir_path on command tools == workspace_root."""
+    for key, val in tool_input.items():
+        k_low = str(key).lower()
+        if k_low in _COMMAND_KEYS_LOWER or k_low in _SAFE_NON_PATH_COMMAND_KEYS_LOWER:
+            continue
+        if k_low in _COMMAND_WORKDIR_KEYS_LOWER:
+            if not isinstance(val, str) or not val.strip():
+                return f"Command working-directory key {key!r} must be a non-empty string."
+            raw_wd = val.strip()
+            norm_wd = _normalize_uri_or_path(raw_wd)
+            if norm_wd is None:
+                return f"Command working-directory {raw_wd!r} uses unsupported URI scheme."
+            if any(ch in raw_wd or ch in norm_wd for ch in _GLOB_META_CHARS) or (
+                "$" in raw_wd or "$" in norm_wd
+            ):
+                return f"Command working-directory {raw_wd!r} contains forbidden metacharacters."
+            resolved_wd = _resolve_candidate_path(
+                raw_wd,
+                real_workspace=real_workspace,
+                real_home=real_home,
+                real_state_dir=real_state_dir,
+            )
+            if resolved_wd != real_workspace:
+                return f"Command working-directory {raw_wd!r} must equal workspace_root."
+            continue
+        return f"Parameter {key!r} is not permitted on command tools in low pathway."
+    return None
+
+
 def _validate_low_tool_keys(tool_lower: str, tool_input: Mapping[str, Any]) -> str | None:
     """Reject unrecognized or glob-filter parameter keys on read-only file/grep/list tools."""
     if tool_lower in _FILE_CONTENT_TOOLS_LOWER:
@@ -550,8 +615,19 @@ def evaluate_pre_tool_use(
         return _allow()
 
     # Pathway 1 ("low"): fail-closed allowlist of command tools (RO git only) and RO file tools.
-    if tool_lower in _COMMAND_TOOLS_LOWER or cmd_value is not None:
+    if tool_lower in _COMMAND_TOOLS_LOWER:
+        cmd_key_err = _validate_low_command_tool_input(
+            tool_input,
+            real_workspace,
+            real_home,
+            real_state_dir,
+        )
+        if cmd_key_err is not None:
+            return _deny(cmd_key_err)
         return _scrub_git_command(cmd_value or "", real_workspace, real_home, real_state_dir)
+
+    if cmd_value is not None:
+        return _deny(f"Command parameters are not permitted on tool {tool_name!r} in low pathway.")
 
     if tool_lower not in _READONLY_FILE_TOOLS_LOWER:
         return _deny(f"Tool {tool_name!r} is not permitted in low pathway.")
@@ -578,9 +654,12 @@ def evaluate_pre_tool_use(
         real_home / ".password-store",
     )
     for raw_path in extracted_paths:
-        if any(ch in raw_path for ch in _GLOB_META_CHARS):
+        norm_path = _normalize_uri_or_path(raw_path)
+        if norm_path is None:
+            return _deny(f"Path {raw_path!r} uses unsupported or malformed URI scheme.")
+        if any(ch in raw_path or ch in norm_path for ch in _GLOB_META_CHARS):
             return _deny(f"Wildcard globs are not permitted in low pathway paths: {raw_path!r}")
-        if "$" in raw_path:
+        if "$" in raw_path or "$" in norm_path:
             return _deny(f"Environment variable expansion is not permitted in paths: {raw_path!r}")
         resolved = _resolve_candidate_path(
             raw_path,
@@ -594,7 +673,11 @@ def evaluate_pre_tool_use(
             return _deny(f"Path {raw_path!r} resolves outside workspace_root.")
         if any(_is_within(resolved, vault) for vault in protected_home_vaults):
             return _deny(f"Path {raw_path!r} targets protected home credential vault.")
-        if _matches_secret_pattern(raw_path) or _matches_secret_pattern(str(resolved)):
+        if (
+            _matches_secret_pattern(raw_path)
+            or _matches_secret_pattern(norm_path)
+            or _matches_secret_pattern(str(resolved))
+        ):
             return _deny(f"Path {raw_path!r} matches protected secret pattern.")
         if tool_lower not in _DIR_LIST_TOOLS_LOWER and resolved.is_dir():
             return _deny(

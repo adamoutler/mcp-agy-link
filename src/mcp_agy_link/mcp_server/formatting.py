@@ -25,14 +25,31 @@ _MAX_LEAD_CHARS = 280
 _MAX_LEAD_SENTENCES = 2
 
 
+def _strip_markdown_tables(text: str) -> str:
+    """Strip single or multiple GFM tables (with or without outer pipes) in O(N) time."""
+    if "|" not in text:
+        return text
+    lines = text.splitlines()
+    drop: list[bool] = [bool(_TABLE_ROW_RE.match(line)) for line in lines]
+    for idx, line in enumerate(lines):
+        if _TABLE_SEP_RE.match(line):
+            drop[idx] = True
+            if idx > 0 and "|" in lines[idx - 1]:
+                drop[idx - 1] = True
+            j = idx + 1
+            while j < len(lines) and "|" in lines[j]:
+                drop[j] = True
+                j += 1
+    return "\n".join(" " if drop[i] else lines[i] for i in range(len(lines)))
+
+
 def _clean_lead(lead_summary: str) -> str:
     """Redact, normalize dashes, drop fenced code/tables, and cap to <=2 sentences / <=280 chars."""
     cleaned = redact(lead_summary)
     cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
     cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
     cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
-    cleaned = _TABLE_ROW_RE.sub(" ", cleaned)
-    cleaned = _TABLE_SEP_RE.sub(" ", cleaned)
+    cleaned = _strip_markdown_tables(cleaned)
     cleaned = _HRULE_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
     cleaned = cleaned.replace("|", " ")

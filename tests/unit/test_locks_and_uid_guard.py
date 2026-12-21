@@ -141,6 +141,19 @@ def test_presence_lock_rejects_symlink(tmp_path: Path) -> None:
         PresenceLock.acquire(presence_dir, uuid)
     assert exc_info.value.errno == errno.ELOOP
 
+    # Symlinked presence_dir and pre-planted FIFO .lock must also fail closed
+    sym_dir = tmp_path / "sym_presence"
+    sym_dir.symlink_to(presence_dir)
+    with pytest.raises(OSError) as sym_dir_exc:
+        PresenceLock.acquire(sym_dir, "123e4567-e89b-12d3-a456-426614174002")
+    assert sym_dir_exc.value.errno == errno.ELOOP
+
+    fifo_uuid = "123e4567-e89b-12d3-a456-426614174003"
+    os.mkfifo(presence_dir / f"{fifo_uuid}.lock")
+    with pytest.raises(OSError) as fifo_exc:
+        PresenceLock.acquire(presence_dir, fifo_uuid)
+    assert fifo_exc.value.errno == errno.EINVAL
+
 
 @pytest.mark.parametrize("bad_uuid", ["", "../escape", "a/b", ".hidden", "bad space"])
 def test_presence_lock_rejects_unsafe_uuid(tmp_path: Path, bad_uuid: str) -> None:

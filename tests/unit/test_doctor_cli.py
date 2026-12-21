@@ -73,25 +73,87 @@ def test_doctor_uid_and_root_checks(tmp_path: Path) -> None:
     assert rep_ok.healthy is True
     assert rep_ok.uid_check_ok is True
 
-    # Root euid=0 fails closed even when DB is absent
+    # Root euid=0 fails closed WITHOUT spawning agy acp or mutating overlay_app_data_dir
+    root_guard_app_data = tmp_path / "root_guard_app_data"
     with patch("mcp_agy_link.agy.doctor.os.geteuid", return_value=0):
         rep_root = run_doctor(
-            agy_bin="/nonexistent/agy",
-            workspace_root=tmp_path,
+            agy_bin=fake_agy,
+            workspace_root=repo_root,
             cli_db_path=missing_db,
+            overlay_app_data_dir=root_guard_app_data,
         )
         assert rep_root.healthy is False
         assert rep_root.uid_check_ok is False
         assert "euid=0" in rep_root.uid_check_detail
+        assert rep_root.acp_handshake_ok is False
+        assert "skipped" in rep_root.acp_handshake_detail
+        assert not root_guard_app_data.exists()
 
-    # Split-brain DB owner mismatch fails closed
+    # Split-brain DB owner mismatch fails closed WITHOUT spawning agy acp
+    split_guard_app_data = tmp_path / "split_guard_app_data"
     with patch(
         "mcp_agy_link.agy.doctor.verify_uid_and_db_inode",
         side_effect=UidSplitBrainError("split-brain"),
     ):
-        rep_split = run_doctor(agy_bin="/nonexistent/agy", workspace_root=tmp_path, cli_db_path=db)
+        rep_split = run_doctor(
+            agy_bin=fake_agy,
+            workspace_root=repo_root,
+            cli_db_path=db,
+            overlay_app_data_dir=split_guard_app_data,
+        )
         assert rep_split.uid_check_ok is False
         assert "split-brain" in rep_split.uid_check_detail
+        assert rep_split.acp_handshake_ok is False
+        assert "skipped" in rep_split.acp_handshake_detail
+        assert not split_guard_app_data.exists()
+
+    # Dangling symlink cli_db_path and symlinked/mismatched-UID parent dir fail closed
+    dangling_db = tmp_path / "dangling_summaries.db"
+    dangling_db.symlink_to(tmp_path / "target_does_not_exist")
+    rep_dangling = run_doctor(
+        agy_bin=fake_agy,
+        workspace_root=repo_root,
+        cli_db_path=dangling_db,
+        overlay_app_data_dir=split_guard_app_data,
+    )
+    assert rep_dangling.uid_check_ok is False
+    assert "symlink" in rep_dangling.uid_check_detail
+    assert rep_dangling.acp_handshake_ok is False
+
+    real_parent = tmp_path / "real_prof"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym_prof"
+    sym_parent.symlink_to(real_parent)
+    rep_sym_parent = run_doctor(
+        agy_bin=fake_agy,
+        workspace_root=repo_root,
+        cli_db_path=sym_parent / "conversation_summaries.db",
+        overlay_app_data_dir=split_guard_app_data,
+    )
+    assert rep_sym_parent.uid_check_ok is False
+    assert "non-symlink directory" in rep_sym_parent.uid_check_detail
+
+    import os as _os
+
+    orig_lstat = _os.lstat
+
+    def _fake_root_parent_lstat(p: object) -> _os.stat_result:
+        st = orig_lstat(p)  # type: ignore[arg-type]
+        if Path(str(p)) == real_parent:
+            vals = list(st)
+            vals[4] = 0  # st_uid = 0
+            return _os.stat_result(vals)
+        return st
+
+    with patch("mcp_agy_link.agy.doctor.os.lstat", side_effect=_fake_root_parent_lstat):
+        rep_root_parent = run_doctor(
+            agy_bin=fake_agy,
+            workspace_root=repo_root,
+            cli_db_path=real_parent / "conversation_summaries.db",
+            overlay_app_data_dir=split_guard_app_data,
+        )
+        assert rep_root_parent.uid_check_ok is False
+        assert "owned by uid=0" in rep_root_parent.uid_check_detail
 
 
 def test_doctor_real_subprocess_timeout_and_protocol_errors(

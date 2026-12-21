@@ -7,6 +7,7 @@ import os
 import selectors
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -64,10 +65,33 @@ class DoctorReport:
 
 
 def _check_uid_and_db(cli_db_path: Path) -> tuple[bool, str]:
-    if os.geteuid() == 0:
+    euid = os.geteuid()
+    if euid == 0:
         return False, "Refusing to run as root (euid=0)"
-    if not cli_db_path.exists():
+    try:
+        os.lstat(cli_db_path)
+    except FileNotFoundError:
+        sys_tmp = Path(tempfile.gettempdir())
+        for anc in (cli_db_path.parent, cli_db_path.parent.parent):
+            if anc in (Path("/"), sys_tmp):
+                continue
+            try:
+                anc_st = os.lstat(anc)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return False, f"Cannot stat parent directory {anc}: {exc}"
+            if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
+                return False, f"Profile parent {anc} must be a non-symlink directory"
+            if anc_st.st_uid != euid:
+                return (
+                    False,
+                    f"Profile parent {anc} owned by uid={anc_st.st_uid}, expected euid={euid}",
+                )
         return True, f"DB not yet present at {cli_db_path}"
+    except OSError as exc:
+        return False, f"Cannot stat CLI DB {cli_db_path}: {exc}"
+
     try:
         verify_uid_and_db_inode(cli_db_path)
     except UidSplitBrainError as exc:
@@ -389,13 +413,20 @@ def run_doctor(
     uid_ok, uid_detail = _check_uid_and_db(db_path)
     landlock_abi = probe_landlock()
     bwrap_ok, bwrap_detail = probe_bwrap()
-    acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(
-        resolved_bin,
-        ws,
-        landlock_abi,
-        handshake_timeout=handshake_timeout,
-        overlay_app_data_dir=overlay_app_data_dir,
-    )
+    if not uid_ok:
+        acp_ok, acp_detail, pre_tool_ok = (
+            False,
+            "skipped: uid/inode check failed",
+            False,
+        )
+    else:
+        acp_ok, acp_detail, pre_tool_ok = _run_acp_handshake(
+            resolved_bin,
+            ws,
+            landlock_abi,
+            handshake_timeout=handshake_timeout,
+            overlay_app_data_dir=overlay_app_data_dir,
+        )
 
     healthy = uid_ok and acp_ok and pre_tool_ok and (sys.platform != "linux" or landlock_abi >= 1)
     return DoctorReport(

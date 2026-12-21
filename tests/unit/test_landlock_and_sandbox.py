@@ -372,8 +372,14 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
 
     prepare_sandbox_write_targets(spec)
 
+    import shlex as _shlex
+
+    sentinel_file = cache_dir / "mcp-agy-link" / "acp-logs" / "pre_tool_sentinel.txt"
     env = os.environ.copy()
     env["FAKE_AGY_DB_PATH"] = str(db_file)
+    env["PRE_TOOL_USE_CMD"] = f"{_shlex.quote(sys.executable)} -c " + _shlex.quote(
+        f"from pathlib import Path; Path({str(sentinel_file)!r}).write_text('ok')"
+    )
 
     reqs = (
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
@@ -381,9 +387,9 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
         + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
         + "\n"
     )
+    # Invoke fake_agy/cli.py directly as an executable script (100755) under real Landlock
     proc = subprocess.run(
         [
-            sys.executable,
             str(fake_cli),
             "acp",
             "--process-per-session",
@@ -403,6 +409,7 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
     assert "result" in lines[0]
     assert "sessionId" in lines[1]["result"]
     assert db_file.is_file()
+    assert sentinel_file.read_text(encoding="utf-8") == "ok"
 
     # Verify parent-safe prepare_sandbox_write_targets creates 0o600 DB/WAL & rejects symlinks
     import stat as _stat

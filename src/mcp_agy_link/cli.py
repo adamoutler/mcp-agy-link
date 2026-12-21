@@ -101,13 +101,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "hook-guard":
         from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 
+        def _reject_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            seen_lower: set[str] = set()
+            out: dict[str, object] = {}
+            for k, v in pairs:
+                k_low = k.lower()
+                if k in out or k_low in seen_lower:
+                    raise ValueError(f"Duplicate or case-colliding JSON key: {k!r}")
+                seen_lower.add(k_low)
+                out[k] = v
+            return out
+
         raw_stdin = sys.stdin.read()
         if not raw_stdin.strip():
             print(json.dumps({"decision": "deny", "reason": "Empty hook payload on stdin."}))
             return 0
         try:
-            payload = json.loads(raw_stdin)
-        except json.JSONDecodeError as exc:
+            payload = json.loads(raw_stdin, object_pairs_hook=_reject_dup_keys)
+        except ValueError as exc:
             print(json.dumps({"decision": "deny", "reason": f"Malformed JSON payload: {exc}"}))
             return 0
         if not isinstance(payload, dict):

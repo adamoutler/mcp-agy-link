@@ -7,7 +7,7 @@ import re
 import secrets
 
 _SPOOFED_TAG_RE = re.compile(
-    r"<\s*(?:(/)\s*)?untrusted_workspace_data([^>\r\n]*)(>?)",
+    r"<\s*(?:(/)\s*)?untrusted_workspace_data([^<>]*)(>?)",
     re.IGNORECASE,
 )
 
