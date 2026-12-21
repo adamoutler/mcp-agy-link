@@ -1,17 +1,18 @@
 # Application Security Specialist Review - AGYLINK-6
 
 - **Reviewer:** Application Security Engineer (`persona-security-engineer`)
-- **Commit Reviewed:** `e8e529a21eedaaf1c2e46b2c2047b1db2272d1ab` (`e8e529a`)
+- **Commit Reviewed:** `07820f54e59556c9a56dd017e246d19cff376b77` (`07820f5`)
 - **Verdict:** `APPROVED`
 
 ## Verification Summary
 
-1. **`_inspect_git_config` INI Line-Continuation Folding & Positive Section/Key Allowlist (`src/mcp_agy_link/security/hook_guard.py` L72-L116, L446-L501):**
-   - Folds Git C-lexer backslash-newline continuations (`re.sub(r"\\\r?\n", "", raw)`, `L478`) prior to scanning and enforces a positive section allowlist (`_ALLOWED_GIT_CONFIG_SECTIONS`) + forbidden key denylist (`_FORBIDDEN_GIT_CONFIG_KEYS`), blocking `[diff "pwn"] command = ...`, `ext\\\nernal = ...`, and `[fil\\\nter "lfs"]` (`tests/unit/test_overlay_and_hook_guard.py` L1009-L1028).
+1. **Git `config.c` Character-Level INI Parser (`src/mcp_agy_link/security/hook_guard.py` L40-L88, L432-L583):**
+   - `_parse_and_validate_git_config` (`L441-L583`) implements Git `config.c` token rules: folds `\\\r?\n` continuations across whitespace, section headers, subsections, keys, and values (`_skip_backslash_newline`, `L432-L438`); skips unquoted `#`/`;` comments strictly to `\n` without folding trailing `\`; parses single-line `[section] key = value` statements without discarding trailing tokens after `]`; validates quoted subsections and quoted values; and enforces `_ALLOWED_GIT_CONFIG_SECTIONS` (`L40-L62`) + `_FORBIDDEN_GIT_CONFIG_KEYS` (`L63-L88`, including `'worktree'`, `'program'`, `'smudge'`, `'clean'`, `'process'`, `'fsmonitor'`, `'command'`, `'external'`, `'driver'`, `'helper'`, `'pager'`, `'showsignature'`).
+   - Eliminates false positives on real developer repositories containing `[commit] gpgsign = true`, `[branch "feat/cli-command"]`, `[branch "fix/auth-helper"]`, and remote URLs containing `"command"`/`"helper"`/`"gpg"` (`tests/unit/test_overlay_and_hook_guard.py` L1147-L1217).
 
-2. **Mandatory Standalone `<workspace>/.git/config` & `GIT_CEILING_DIRECTORIES` (`src/mcp_agy_link/security/hook_guard.py` L448-L473, `src/mcp_agy_link/agy/overlay.py` L96-L104, L195-L237):**
-   - `_inspect_git_config` requires `<workspace>/.git` (`os.lstat` + `S_ISDIR`, non-symlink) and `<workspace>/.git/config` (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `S_ISREG`), preventing non-git subdirectory workspaces from climbing into uninspected ancestor `.git` repositories (`test_overlay_and_hook_guard.py` L1056-L1077).
-   - `build_sanitized_child_env` sets `GIT_CEILING_DIRECTORIES` to `workspace_root.parent` (or `/`), and `_write_secure_json` uses `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`).
+2. **XDG-Compliant `_default_state_dir` & Co-Protected Canonical `~/.local/state/mcp-agy-link` (`src/mcp_agy_link/security/hook_guard.py` L242-L255, L736-L779, L879-L905):**
+   - `_default_state_dir` (`L242-L245`) requires `Path(xdg).is_absolute()`, matching `AppConfig.from_env()`.
+   - `_protected_state_dirs` (`L248-L255`) and `_token_targets_state_dir` (`L736-L779`) co-protect `real_state_dir`, canonical `real_home / ".local" / "state" / "mcp-agy-link"`, and `_default_state_dir(real_home)` across both `"low"` and `"yolo"` pathways (`test_overlay_and_hook_guard.py` L1219-L1247).
 
-3. **Universal `"yolo"` & `"low"` `state_dir` Protection Across `~<user>`, Wildcard Globs, & `Cwd`/`cd`-Relative Paths (`src/mcp_agy_link/security/hook_guard.py` L310-L353, L586-L667):**
-   - `_expand_env_and_home` resolves `~<real_home.name>` and `os.path.expanduser`, `_collect_scan_base_dirs` includes `Cwd`/`dir_path` and `cd <dir>` targets, and `_token_targets_state_dir` blocks unresolved `~user` state references plus `fnmatchcase` and `glob.glob` wildcard matches against `real_state_dir` (`test_overlay_and_hook_guard.py` L1079-L1127).
+3. **In-Workspace Secret & `.git/config*` Blocking (`src/mcp_agy_link/security/hook_guard.py` L413-L430):**
+   - `_matches_secret_pattern` blocks `.git/config` and `.git/config.*` (including `config.worktree`), `.password-store`, `CREDENTIALS*`, `.env*`, `antigravity-oauth-token`, and any path segment ending with `_key`, `.pem`, or `.key`. Verified on in-workspace `<workspace>/.password-store/x`, `<workspace>/meatloaf_key`, and `<workspace>/.git/config.worktree` with explicit `"protected secret pattern"` reason checks (`test_overlay_and_hook_guard.py` L257-L291).

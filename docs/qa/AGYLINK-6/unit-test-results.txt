@@ -170,21 +170,19 @@ src/mcp_agy_link/agy/sandbox.py               216      6     66      3    97%   
 src/mcp_agy_link/cli.py                        67      0     22      0   100%
 src/mcp_agy_link/config.py                     55      0      8      0   100%
 src/mcp_agy_link/mcp_server/__init__.py         2      0      0      0   100%
-src/mcp_agy_link/mcp_server/formatting.py      49      0     10      0   100%
+src/mcp_agy_link/mcp_server/formatting.py      54      0     22      0   100%
 src/mcp_agy_link/models.py                     54      0      6      0   100%
 src/mcp_agy_link/security/__init__.py           4      0      0      0   100%
-src/mcp_agy_link/security/hook_guard.py       423     15    250     12    96%   307, 311, 347, 379->372, 451-452, 469-470, 521, 537, 577, 661, 747, 799, 855, 859
-src/mcp_agy_link/security/redactor.py         162      4     78      4    97%   202, 211, 218, 232
+src/mcp_agy_link/security/hook_guard.py       540     20    330     21    95%   293, 297, 333, 365->358, 422->424, 436, 467->477, 481->489, 502->510, 523->533, 539->548, 557-559, 585-586, 603-604, 632, 648, 688, 758, 774, 860, 913, 969, 973
+src/mcp_agy_link/security/redactor.py         163      3     76      1    98%   224-225, 242
 src/mcp_agy_link/security/spotlight.py         15      0      0      0   100%
 src/mcp_agy_link/store/__init__.py              2      0      0      0   100%
 src/mcp_agy_link/store/state_db.py            223      9     46      4    95%   106-108, 146, 148-150, 190, 462, 503->501
 ---------------------------------------------------------------------------------------
-TOTAL                                        2726     74   1064     63    96%
-Required test coverage of 95.0% reached. Total coverage: 96.39%
-============================= 140 passed in 8.15s ==============================
-EXIT_CODE=0
-
-=== Exact 2-Decimal Coverage Report ===
+TOTAL                                        2849     78   1154     69    96%
+Required test coverage of 95.0% reached. Total coverage: 96.33%
+============================= 140 passed in 8.16s ==============================
+=== 2-Decimal Per-Module Coverage ===
 Name                                        Stmts   Miss Branch BrPart   Cover   Missing
 ----------------------------------------------------------------------------------------
 scripts/check_licenses.py                     156      4     66      5  95.95%   82, 106, 159, 170->165, 224
@@ -203,13 +201,13 @@ src/mcp_agy_link/agy/sandbox.py               216      6     66      3  96.81%  
 src/mcp_agy_link/cli.py                        67      0     22      0 100.00%
 src/mcp_agy_link/config.py                     55      0      8      0 100.00%
 src/mcp_agy_link/mcp_server/__init__.py         2      0      0      0 100.00%
-src/mcp_agy_link/mcp_server/formatting.py      49      0     10      0 100.00%
+src/mcp_agy_link/mcp_server/formatting.py      54      0     22      0 100.00%
 src/mcp_agy_link/models.py                     54      0      6      0 100.00%
 src/mcp_agy_link/security/__init__.py           4      0      0      0 100.00%
-src/mcp_agy_link/security/hook_guard.py       423     15    250     12  95.99%   307, 311, 347, 379->372, 451-452, 469-470, 521, 537, 577, 661, 747, 799, 855, 859
-src/mcp_agy_link/security/redactor.py         162      4     78      4  96.67%   202, 211, 218, 232
+src/mcp_agy_link/security/hook_guard.py       540     20    330     21  95.29%   293, 297, 333, 365->358, 422->424, 436, 467->477, 481->489, 502->510, 523->533, 539->548, 557-559, 585-586, 603-604, 632, 648, 688, 758, 774, 860, 913, 969, 973
+src/mcp_agy_link/security/redactor.py         163      3     76      1  98.33%   224-225, 242
 src/mcp_agy_link/security/spotlight.py         15      0      0      0 100.00%
 src/mcp_agy_link/store/__init__.py              2      0      0      0 100.00%
 src/mcp_agy_link/store/state_db.py            223      9     46      4  95.17%   106-108, 146, 148-150, 190, 462, 503->501
 ----------------------------------------------------------------------------------------
-TOTAL                                        2726     74   1064     63  96.39%
+TOTAL                                        2849     78   1154     69  96.33%

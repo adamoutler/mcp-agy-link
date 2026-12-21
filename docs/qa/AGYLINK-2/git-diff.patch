@@ -32,10 +32,10 @@ index 0000000..259aebe
 +__all__ = ["format_tts_reply"]
 diff --git a/src/mcp_agy_link/mcp_server/formatting.py b/src/mcp_agy_link/mcp_server/formatting.py
 new file mode 100644
-index 0000000..18d2e31
+index 0000000..e8629b2
 --- /dev/null
 +++ b/src/mcp_agy_link/mcp_server/formatting.py
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,81 @@
 +"""TTS-friendly lead formatting and canonical conversation reference rendering."""
 +
 +from __future__ import annotations
@@ -52,14 +52,14 @@ index 0000000..18d2e31
 +_CODE_FENCE_RE = re.compile(r"`{3,}[a-zA-Z0-9_-]*|~{3,}[a-zA-Z0-9_-]*|`+")
 +
 +# C-level linear-time Markdown table patterns (outer-piped rows + outer-pipeless GFM tables).
-+_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|[^\n]*\|[ \t]*$")
++# All intra-line quantifiers are possessive (*+ / ++) with zero character-class overlap (CWE-1333).
++_TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*+\|(?:[^\n|]*+\|)++[ \t]*+$")
 +_GFM_PIPELESS_TABLE_RE = re.compile(
-+    r"(?m)(?:^[ \t]*[^\n|]+\|[^\n]*\n)?"
-+    r"^[ \t]*(?:\|[ \t]*)?:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+(?:\|[ \t]*)?"
-+    r"(?:\n[ \t]*[^\n]*\|[^\n]*)*$"
++    r"(?m)(?:^[^\n|]*+\|[^\n]*+\n)?"
++    r"^[ \t]*+(?:\|[ \t]*+)?+:?-{3,}+:?[ \t]*+(?:\|[ \t]*+:?-{3,}+:?[ \t]*+)++(?:\|[ \t]*+)?+"
++    r"(?:\n[^\n|]*+\|[^\n]*+)*+$"
 +)
-+_HRULE_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
-+_WHITESPACE_RE = re.compile(r"\s+")
++_HRULE_RE = re.compile(r"(?m)^[ \t]*+-{3,}+[ \t]*+$")
 +_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 +_MAX_LEAD_CHARS = 280
 +_MAX_LEAD_SENTENCES = 2
@@ -78,18 +78,24 @@ index 0000000..18d2e31
 +def _clean_lead(lead_summary: str) -> str:
 +    """Redact, normalize dashes, drop fenced code/tables, and cap to <=2 sentences / <=280 chars."""
 +    cleaned = redact(lead_summary)
-+    cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
-+    cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
-+    cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
++    if "```" in cleaned:
++        cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
++    if "~~~" in cleaned:
++        cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
++    if "`" in cleaned:
++        cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
 +    cleaned = _strip_markdown_tables(cleaned)
-+    cleaned = _HRULE_RE.sub(" ", cleaned)
-+    cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
-+    cleaned = cleaned.replace("|", " ")
-+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
++    if "---" in cleaned:
++        cleaned = _HRULE_RE.sub(" ", cleaned)
++    if "\u2014" in cleaned or "\u2013" in cleaned:
++        cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
++    if "|" in cleaned:
++        cleaned = cleaned.replace("|", " ")
++    cleaned = " ".join(cleaned.split())
 +    if not cleaned:
 +        return ""
 +
-+    sentences = _SENTENCE_SPLIT_RE.split(cleaned)
++    sentences = _SENTENCE_SPLIT_RE.split(cleaned, maxsplit=_MAX_LEAD_SENTENCES)
 +    capped = " ".join(sentences[:_MAX_LEAD_SENTENCES]).strip()
 +    if len(capped) > _MAX_LEAD_CHARS:
 +        capped = capped[: _MAX_LEAD_CHARS - 3].rstrip() + "..."
@@ -156,10 +162,10 @@ index 0000000..2edeae7
 +]
 diff --git a/src/mcp_agy_link/security/redactor.py b/src/mcp_agy_link/security/redactor.py
 new file mode 100644
-index 0000000..d4fc52e
+index 0000000..22b21f3
 --- /dev/null
 +++ b/src/mcp_agy_link/security/redactor.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,301 @@
 +"""Linear-time, 3-stage outbound secret redactor."""
 +
 +from __future__ import annotations
@@ -270,6 +276,15 @@ index 0000000..d4fc52e
 +    "cookie",
 +    "antigravity-oauth-token",
 +)
++_DECODED_CRED_RE = re.compile(
++    r"(?i:"
++    + "|".join(re.escape(kw) for kw in _SENSITIVE_DECODED_KEYWORDS)
++    + r")|"
++    + _KNOWN_TOKEN_RE.pattern
++    + r"|"
++    + _AWS_KEY_RE.pattern
++)
++_LOWER_IDENT_RE = re.compile(r"^[a-z][a-z_-]+$")
 +
 +# Stage 3: Contextual KEY=VALUE / .env assignments with length >= 20 and entropy > 4.2 bits/char.
 +# Character-disjoint escape (\\[^\r\n]) vs literal ((?!\3)[^\\\r\n]) guarantees O(N) runtime,
@@ -360,7 +375,15 @@ index 0000000..d4fc52e
 +def _redact_base64_match(match: re.Match[str]) -> str:
 +    """Redact a standard or URL-safe Base64 token if decoded payload holds credential markers."""
 +    token = match.group(0)
-+    if _HEX_HASH_RE.match(token):
++    tok_len = len(token)
++    if (tok_len == 36 and token[8] == "-" and _UUID_V4_RE.match(token)) or (
++        40 <= tok_len <= 128 and _HEX_HASH_RE.match(token)
++    ):
++        return token
++    if ("_" in token or "-" in token) and _LOWER_IDENT_RE.match(token):
++        return token
++    stripped_len = len(token.rstrip("="))
++    if stripped_len % 4 == 1:
 +        return token
 +    normalized = token.replace("-", "+").replace("_", "/")
 +    padded = normalized + "=" * (-len(normalized) % 4)
@@ -369,14 +392,7 @@ index 0000000..d4fc52e
 +    except (binascii.Error, ValueError):
 +        return token
 +    decoded = raw_bytes.decode("utf-8", errors="ignore")
-+    if not decoded:
-+        return token
-+    lowered = decoded.lower()
-+    if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
-+        return _REDACTED
-+    if any(p in decoded for p in _ALL_KNOWN_PREFIXES) and _KNOWN_TOKEN_RE.search(decoded):
-+        return _REDACTED
-+    if any(p in decoded for p in _AWS_PREFIXES) and _AWS_KEY_RE.search(decoded):
++    if decoded and _DECODED_CRED_RE.search(decoded):
 +        return _REDACTED
 +    return token
 +
@@ -494,10 +510,10 @@ index 0000000..bcc64db
 +    )
 diff --git a/tests/unit/test_redactor_and_spotlight.py b/tests/unit/test_redactor_and_spotlight.py
 new file mode 100644
-index 0000000..2bbdd8e
+index 0000000..fa0f67b
 --- /dev/null
 +++ b/tests/unit/test_redactor_and_spotlight.py
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,369 @@
 +"""Unit tests for 3-stage secret redactor and 128-bit nonce spotlighting."""
 +
 +from __future__ import annotations
@@ -807,6 +823,19 @@ index 0000000..2bbdd8e
 +    assert redact(path_payload) == path_payload
 +    assert (time.perf_counter() - p_start) * 1000.0 < 200.0
 +
++    # 1 MiB of 36-char UUIDv4 lines and >=24-char snake_case identifiers (< 200 ms each)
++    uuid_chunk = "f8d47a14-77b3-4ea0-b576-290f1b857a3d\n"
++    uuid_payload = (uuid_chunk * (1_048_576 // len(uuid_chunk) + 1))[:1_048_576]
++    u_start = time.perf_counter()
++    assert redact(uuid_payload) == uuid_payload
++    assert (time.perf_counter() - u_start) * 1000.0 < 200.0
++
++    snake_chunk = "untrusted_workspace_data_ok\n"
++    snake_payload = (snake_chunk * (1_048_576 // len(snake_chunk) + 1))[:1_048_576]
++    s_start = time.perf_counter()
++    assert redact(snake_payload) == snake_payload
++    assert (time.perf_counter() - s_start) * 1000.0 < 200.0
++
 +    # Adversarial unclosed quote + 5,000 backslashes (CWE-1333 Fibonacci ReDoS probe < 50 ms)
 +    backslash_probe = 'KEY="' + ("\\" * 5_000)
 +    bs_start = time.perf_counter()
@@ -856,10 +885,10 @@ index 0000000..2bbdd8e
 +        assert re.search(r"(?i)<\s*/?\s*untrusted_workspace_data", inner) is None
 diff --git a/tests/unit/test_tts_formatting.py b/tests/unit/test_tts_formatting.py
 new file mode 100644
-index 0000000..e745649
+index 0000000..1a349d8
 --- /dev/null
 +++ b/tests/unit/test_tts_formatting.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,154 @@
 +"""Unit tests for TTS-friendly reply formatting."""
 +
 +from __future__ import annotations
@@ -985,18 +1014,25 @@ index 0000000..e745649
 +    out_single = format_tts_reply(single_line_fence, ref)
 +    assert "inline_fenced_secret" not in out_single
 +
-+    # 4-backtick GFM outer fence wrapping a 3-backtick inner fence must strip the entire block
-+    nested_4tick = "Summary ok. ````md\n```py\nx = 1\n```\n```` Second sentence."
++    # 4-backtick outer fence wrapping 3-backtick fence + ~~~ tilde fence + `inline` + ---
++    nested_4tick = (
++        "Summary `ok` done.\n---\n````md\n```py\nx = 1\n```\n```` "
++        "~~~sh\ny = 2\n~~~ Second sentence."
++    )
 +    out_4tick = format_tts_reply(nested_4tick, ref)
 +    lead_4tick = out_4tick.split("\n\n", maxsplit=1)[0]
-+    assert lead_4tick == "Summary ok. Second sentence."
++    assert lead_4tick == "Summary ok done. Second sentence."
 +    assert "x = 1" not in lead_4tick
++    assert "y = 2" not in lead_4tick
 +    assert "`" not in lead_4tick
 +
 +    for adversarial in (
 +        "-" * 500 + " Summary banner.",
 +        "---   " * 200 + "X",
 +        " " * 200_000 + "X",
++        "|-\n" + (" " * 1_048_570) + "X",
++        "--- | ---\n" + (" " * 1_048_560) + "X",
++        "Stage A - B | C.\n" + (" " * 1_048_550) + "X",
 +        ("---|---\n" * 131_072)[:1_048_576],
 +        ("|---|---|\n" * 116_508)[:1_048_576],
 +        ("```code``` " * 95_000)[:1_048_576],
