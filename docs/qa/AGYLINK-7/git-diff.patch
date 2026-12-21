@@ -1,0 +1,3874 @@
+commit b77eb513bc27c1c55d236c5e51cf572bd6e222f4
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Mon Dec 21 08:30:27 2026 -0500
+
+    feat(runner): implement 0600 Unix socket runnerd, zero-SIGKILL ACP worker, and webhooks (AGYLINK-7)
+
+diff --git a/src/mcp_agy_link/agy/GEMINI.md b/src/mcp_agy_link/agy/GEMINI.md
+index 517c43b..26d8678 100644
+--- a/src/mcp_agy_link/agy/GEMINI.md
++++ b/src/mcp_agy_link/agy/GEMINI.md
+@@ -10,6 +10,7 @@
+ - `brain.py`: Dual-home read-only SQLite FTS5 search (`search_brain`, `sanitize_fts5_query`) with `LIKE` + `O_NOFOLLOW` `brain/<uuid>/*.md` fallback and `transcript.jsonl` excerpt hydration passed through `redact()` + `wrap_untrusted()`.
+ - `quota.py`: Zero-token `agy usage --json` telemetry (`get_quota_status`, 20s timeout via `safe_terminate_async`, 30s TTL cache) merged with `StateDB.get_runner_telemetry()`.
+ - `overlay.py`: Shared-history two-pathway overlay stager (`stage_overlay`, `build_sanitized_child_env`) that never overrides `--gemini-dir` or `--app-data-dir` (`--cli_dir_name` only for `"low"`, `--dangerously-skip-permissions` for `"yolo"`).
++- `acp_worker.py`: Ephemeral per-turn JSON-RPC ACP client (`run_acp_turn`, `AcpTurnRequest`, `AcpTurnResult`) implementing `session/new` (post-return `PresenceLock`) vs `session/load` (pre-spawn `PresenceLock`), Pathway 1 Landlock/`bwrap`/Seatbelt RO VFS + `session/set_mode("plan")` + 3-strike `session/request_permission` abort, Pathway 2 native `--dangerously-skip-permissions` + `/browser` prefixing, `session/cancel` JSON-RPC notifications, and zero-`SIGKILL` `safe_terminate_async` teardown with detached quarantine support.
+ 
+ ## What It Depends On
+ - Python stdlib (`asyncio`, `ctypes`, `difflib`, `fcntl`, `json`, `os`, `pathlib`, `shlex`, `sqlite3`, `stat`, `subprocess`, `urllib.parse`).
+diff --git a/src/mcp_agy_link/agy/acp_worker.py b/src/mcp_agy_link/agy/acp_worker.py
+new file mode 100644
+index 0000000..08b1da1
+--- /dev/null
++++ b/src/mcp_agy_link/agy/acp_worker.py
+@@ -0,0 +1,550 @@
++"""Single-turn JSON-RPC ACP worker for Antigravity with zero-SIGKILL graceful teardown."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++import shlex
++import sys
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any
++
++from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
++from mcp_agy_link.agy.overlay import (
++    OverlayContext,
++    build_sanitized_child_env,
++    stage_overlay,
++)
++from mcp_agy_link.agy.proc_safety import safe_terminate_async
++from mcp_agy_link.agy.sandbox import (
++    SandboxSpec,
++    apply_landlock_in_child,
++    build_bwrap_argv,
++    build_default_sandbox_spec,
++    build_seatbelt_profile,
++    prepare_sandbox_write_targets,
++    probe_bwrap,
++    probe_landlock,
++)
++from mcp_agy_link.models import JobStatus, Pathway, provisional_slug
++from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
++
++_MAX_DENIED_PERMS = 3
++_MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
++
++
++@dataclass(frozen=True, slots=True)
++class AcpTurnRequest:
++    """Parameters for executing a single Antigravity ACP turn."""
++
++    job_id: str
++    workspace_root: Path
++    message: str
++    pathway: Pathway
++    conversation_uuid: str | None
++    existing_title: str | None
++    log_file: Path
++    agy_bin: tuple[str, ...] = ("agy",)
++    presence_dir: Path | None = None
++    app_data_dir: Path | None = None
++    home_dir: Path | None = None
++    state_dir: Path | None = None
++    cache_dir: Path | None = None
++    new_title_prefix: str = ""
++    enable_browser: bool = False
++    slash_command: str | None = None
++    eof_wait_seconds: float = 2.0
++    term_wait_seconds: float = 3.0
++    prefer_bwrap: bool = False
++
++
++@dataclass(frozen=True, slots=True)
++class AcpTurnResult:
++    """Outcome of a single ACP turn execution."""
++
++    job_id: str
++    conversation_uuid: str | None
++    title: str
++    status: JobStatus
++    response_text: str
++    error_message: str | None = None
++    denied_permissions: int = 0
++    quarantined_proc: asyncio.subprocess.Process | None = None
++    quarantined_lock: PresenceLock | None = None
++    quarantined_overlay: OverlayContext | None = None
++
++
++def escape_leading_slash_for_low(message: str) -> str:
++    """Escape a leading ``/`` in Pathway 1 prompts so slash commands cannot run."""
++    stripped = message.lstrip()
++    if stripped.startswith("/"):
++        lead_ws = message[: len(message) - len(stripped)]
++        return f"{lead_ws}\\/{stripped[1:]}"
++    return message
++
++
++def prepare_prompt_text(
++    message: str,
++    *,
++    pathway: Pathway,
++    enable_browser: bool = False,
++    slash_command: str | None = None,
++) -> str:
++    """Format the prompt text according to pathway slash-command policy."""
++    if pathway == "low":
++        return escape_leading_slash_for_low(message)
++    if slash_command:
++        clean_cmd = slash_command.strip().lstrip("/")
++        if clean_cmd:
++            return f"/{clean_cmd} {message}".strip()
++    if enable_browser and not message.lstrip().startswith("/browser"):
++        return f"/browser {message}"
++    return message
++
++
++def _format_new_title(raw_title: str, prefix: str) -> str:
++    clean_prefix = prefix.strip()
++    clean_title = raw_title.strip()
++    if not clean_prefix or clean_title.startswith(clean_prefix):
++        return clean_title
++    return f"{clean_prefix} {clean_title}"
++
++
++def _pick_option_id(params: dict[str, Any], desired: str) -> str | None:
++    options = params.get("options")
++    if isinstance(options, list):
++        for opt in options:
++            if not isinstance(opt, dict):
++                continue
++            kind = str(opt.get("kind", "")).lower()
++            opt_id = opt.get("optionId")
++            if isinstance(opt_id, str) and (kind == desired or opt_id == desired):
++                return opt_id
++    return None
++
++
++def _evaluate_acp_permission(
++    params: dict[str, Any],
++    *,
++    workspace_root: Path,
++    pathway: Pathway,
++    state_dir: Path | None,
++) -> bool:
++    """Map an ACP ``session/request_permission`` RPC onto ``evaluate_pre_tool_use``."""
++    tool_call = params.get("toolCall")
++    if not isinstance(tool_call, dict):
++        return False
++    raw_name = (
++        tool_call.get("tool_name")
++        or tool_call.get("name")
++        or tool_call.get("kind")
++        or tool_call.get("title")
++        or ""
++    )
++    raw_input = tool_call.get("rawInput") or tool_call.get("tool_input") or {}
++    if not isinstance(raw_input, dict):
++        return False
++    decision = evaluate_pre_tool_use(
++        {"tool_name": str(raw_name), "tool_input": raw_input},
++        workspace_root=workspace_root,
++        pathway=pathway,
++        state_dir=state_dir,
++    )
++    return decision.get("decision") == "allow"
++
++
++def _extract_chunk_text(update: dict[str, Any]) -> str:
++    content = update.get("content")
++    if isinstance(content, dict) and content.get("type") == "text":
++        text = content.get("text")
++        return str(text) if isinstance(text, str) else ""
++    if isinstance(content, list):
++        parts: list[str] = []
++        for item in content:
++            if (
++                isinstance(item, dict)
++                and item.get("type") == "text"
++                and isinstance(item.get("text"), str)
++            ):
++                parts.append(item["text"])
++        return "".join(parts)
++    if isinstance(update.get("text"), str):
++        return str(update["text"])
++    return ""
++
++
++async def _send_json(proc: asyncio.subprocess.Process, payload: dict[str, Any]) -> None:
++    if proc.stdin is None or proc.stdin.is_closing():
++        return
++    data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
++    proc.stdin.write(data)
++    with contextlib.suppress(OSError, ConnectionError):
++        await asyncio.wait_for(proc.stdin.drain(), timeout=2.0)
++
++
++async def _send_cancel_notification(
++    proc: asyncio.subprocess.Process,
++    session_id: str | None,
++) -> None:
++    if not session_id:
++        return
++    with contextlib.suppress(OSError, ConnectionError, TimeoutError):
++        await _send_json(
++            proc,
++            {
++                "jsonrpc": "2.0",
++                "method": "session/cancel",
++                "params": {"sessionId": session_id},
++            },
++        )
++
++
++def _resolve_agy_cmd(agy_bin: tuple[str, ...]) -> list[str]:
++    if len(agy_bin) == 1 and " " in agy_bin[0]:
++        return shlex.split(agy_bin[0])
++    return list(agy_bin)
++
++
++def _build_low_spawn_spec(
++    request: AcpTurnRequest,
++    overlay_ctx: OverlayContext,
++    inner_cmd: list[str],
++) -> tuple[list[str], SandboxSpec, bool]:
++    """Return ``(spawn_argv, sandbox_spec, use_landlock_preexec)`` for Pathway 1."""
++    extra_reads: list[Path] = []
++    for tok in _resolve_agy_cmd(request.agy_bin):
++        if tok.startswith("-"):
++            continue
++        p = Path(tok)
++        if p.exists():
++            extra_reads.append(p)
++    spec = build_default_sandbox_spec(
++        workspace_root=request.workspace_root,
++        home_dir=request.home_dir,
++        state_dir=request.state_dir,
++        cache_dir=request.cache_dir,
++        overlay_dir=overlay_ctx.overlay_dir,
++        extra_read_paths=tuple(extra_reads),
++    )
++    if sys.platform == "darwin":
++        profile = build_seatbelt_profile(spec)
++        return ["sandbox-exec", "-p", profile, *inner_cmd], spec, False
++    landlock_abi = probe_landlock()
++    if request.prefer_bwrap:
++        bwrap_ok, _ = probe_bwrap()
++        if bwrap_ok:
++            prepare_sandbox_write_targets(spec)
++            return build_bwrap_argv(spec, inner_cmd), spec, False
++    if landlock_abi >= 1:
++        prepare_sandbox_write_targets(spec)
++        return inner_cmd, spec, True
++    bwrap_ok, _ = probe_bwrap()
++    if bwrap_ok:
++        prepare_sandbox_write_targets(spec)
++        return build_bwrap_argv(spec, inner_cmd), spec, False
++    raise RuntimeError("No supported read-only sandbox (Landlock/bwrap/Seatbelt) available.")
++
++
++def _default_presence_dir(app_data_dir: Path | None) -> Path:
++    base = app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
++    return base / "presence"
++
++
++async def run_acp_turn(
++    request: AcpTurnRequest,
++    *,
++    cancel_event: asyncio.Event | None = None,
++    on_session_bound: Callable[[str, str], Awaitable[None]] | None = None,
++    on_title_update: Callable[[str], Awaitable[None]] | None = None,
++    on_chunk: Callable[[str], Awaitable[None]] | None = None,
++) -> AcpTurnResult:
++    """Execute one ephemeral ``agy acp`` turn with zero-SIGKILL graceful teardown."""
++    if request.pathway not in ("low", "yolo"):
++        raise ValueError(f"Unsupported pathway: {request.pathway!r}")
++
++    request.log_file.parent.mkdir(parents=True, exist_ok=True)
++    presence_dir = request.presence_dir or _default_presence_dir(request.app_data_dir)
++    is_new_chat = not request.conversation_uuid
++    title = (
++        _format_new_title(provisional_slug(request.message), request.new_title_prefix)
++        if is_new_chat
++        else (request.existing_title or "Existing Conversation")
++    )
++    active_uuid: str | None = request.conversation_uuid
++    lock: PresenceLock | None = None
++    overlay_ctx: OverlayContext | None = None
++    proc: asyncio.subprocess.Process | None = None
++    chunks: list[str] = []
++    denied_perms = 0
++    prompt_in_flight = False
++    quarantine_needed = False
++
++    async def _abort_with_result(
++        status: JobStatus,
++        error_message: str | None = None,
++    ) -> AcpTurnResult:
++        nonlocal quarantine_needed
++        if proc is not None and prompt_in_flight:
++            await _send_cancel_notification(proc, active_uuid)
++        if proc is not None:
++            exited = await safe_terminate_async(
++                proc,
++                eof_wait_seconds=request.eof_wait_seconds,
++                term_wait_seconds=request.term_wait_seconds,
++            )
++            if not exited:
++                quarantine_needed = True
++                return AcpTurnResult(
++                    job_id=request.job_id,
++                    conversation_uuid=active_uuid,
++                    title=title,
++                    status=JobStatus.FAILED,
++                    response_text="".join(chunks),
++                    error_message=error_message
++                    or "ACP worker did not exit after SIGTERM; quarantined",
++                    denied_permissions=denied_perms,
++                    quarantined_proc=proc,
++                    quarantined_lock=lock,
++                    quarantined_overlay=overlay_ctx,
++                )
++        return AcpTurnResult(
++            job_id=request.job_id,
++            conversation_uuid=active_uuid,
++            title=title,
++            status=status,
++            response_text="".join(chunks),
++            error_message=error_message,
++            denied_permissions=denied_perms,
++        )
++
++    try:
++        # For existing chats, acquire exclusive presence.lock BEFORE spawning/loading.
++        if not is_new_chat and active_uuid is not None:
++            lock = PresenceLock.acquire(presence_dir, active_uuid)
++
++        overlay_ctx = stage_overlay(
++            request.pathway,
++            request.workspace_root,
++            app_data_dir=request.app_data_dir,
++        )
++        agy_cmd = _resolve_agy_cmd(request.agy_bin)
++        inner_cmd = [
++            *agy_cmd,
++            "acp",
++            "--process-per-session",
++            "--log-file",
++            str(request.log_file),
++            *overlay_ctx.agy_flags,
++        ]
++        child_env = build_sanitized_child_env(
++            pathway=request.pathway,
++            workspace_root=request.workspace_root,
++        )
++
++        preexec_fn: Callable[[], None] | None = None
++        spawn_argv = inner_cmd
++        if request.pathway == "low":
++            spawn_argv, spec, use_landlock = _build_low_spawn_spec(request, overlay_ctx, inner_cmd)
++            if use_landlock:
++                preexec_fn = lambda: apply_landlock_in_child(spec)  # noqa: E731
++
++        proc = await asyncio.create_subprocess_exec(
++            *spawn_argv,
++            stdin=asyncio.subprocess.PIPE,
++            stdout=asyncio.subprocess.PIPE,
++            stderr=asyncio.subprocess.PIPE,
++            cwd=str(request.workspace_root),
++            env=child_env,
++            preexec_fn=preexec_fn,
++            limit=_MAX_RPC_LINE_BYTES,
++        )
++
++        next_id = 1
++
++        async def _next_msg() -> dict[str, Any] | None:
++            if proc is None or proc.stdout is None:
++                return None
++            if cancel_event is not None:
++                read_task = asyncio.create_task(proc.stdout.readline())
++                cancel_task = asyncio.create_task(cancel_event.wait())
++                done, pending = await asyncio.wait(
++                    {read_task, cancel_task},
++                    return_when=asyncio.FIRST_COMPLETED,
++                )
++                for p in pending:
++                    p.cancel()
++                    with contextlib.suppress(asyncio.CancelledError):
++                        await p
++                if cancel_task in done:
++                    return {"_cancelled": True}
++                raw = read_task.result()
++            else:
++                raw = await proc.stdout.readline()
++            if not raw:
++                return None
++            text = raw.decode("utf-8", errors="replace").strip()
++            if not text:
++                return {}
++            obj = json.loads(text)
++            return obj if isinstance(obj, dict) else {}
++
++        async def _handle_notification_or_request(msg: dict[str, Any]) -> str | None:
++            nonlocal title, denied_perms
++            method = msg.get("method")
++            raw_params = msg.get("params")
++            params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
++            if method == "session/update":
++                raw_update = params.get("update")
++                update: dict[str, Any] = raw_update if isinstance(raw_update, dict) else {}
++                kind = update.get("sessionUpdate")
++                if kind == "agent_message_chunk":
++                    chunk_text = _extract_chunk_text(update)
++                    if chunk_text:
++                        chunks.append(chunk_text)
++                        if on_chunk is not None:
++                            await on_chunk(chunk_text)
++                elif kind == "session_info_update" and is_new_chat:
++                    new_title = update.get("title")
++                    if isinstance(new_title, str) and new_title.strip():
++                        title = _format_new_title(new_title, request.new_title_prefix)
++                        if on_title_update is not None:
++                            await on_title_update(title)
++            elif method == "session/request_permission" and "id" in msg:
++                allowed = _evaluate_acp_permission(
++                    params,
++                    workspace_root=request.workspace_root,
++                    pathway=request.pathway,
++                    state_dir=request.state_dir,
++                )
++                if allowed:
++                    opt_id = _pick_option_id(params, "allow_once") or "allow_once"
++                    outcome: dict[str, Any] = {"outcome": "selected", "optionId": opt_id}
++                else:
++                    denied_perms += 1
++                    opt_id = _pick_option_id(params, "reject_once") or "reject_once"
++                    outcome = {"outcome": "selected", "optionId": opt_id}
++                await _send_json(
++                    proc,
++                    {"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": outcome}},
++                )
++                if request.pathway == "low" and denied_perms >= _MAX_DENIED_PERMS:
++                    return (
++                        f"Aborted low-permission turn after {denied_perms} denied "
++                        "session/request_permission attempts."
++                    )
++            return None
++
++        async def _call_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
++            nonlocal next_id
++            if proc is None:
++                raise RuntimeError("ACP process not started")
++            req_id = next_id
++            next_id += 1
++            await _send_json(
++                proc,
++                {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
++            )
++            while True:
++                msg = await _next_msg()
++                if msg is None:
++                    raise RuntimeError(f"ACP child closed stdout during {method}")
++                if msg.get("_cancelled"):
++                    raise asyncio.CancelledError("Turn cancelled")
++                if not msg:
++                    continue
++                if "id" in msg and "method" not in msg and msg.get("id") == req_id:
++                    return msg
++                abort_reason = await _handle_notification_or_request(msg)
++                if abort_reason is not None:
++                    raise PermissionError(abort_reason)
++
++        # 1. initialize
++        init_resp = await _call_rpc(
++            "initialize",
++            {"protocolVersion": 1, "clientCapabilities": {}},
++        )
++        if "error" in init_resp:
++            return await _abort_with_result(JobStatus.FAILED, f"initialize failed: {init_resp}")
++
++        # 2. session/new (with immediate post-return PresenceLock) or session/load
++        if is_new_chat:
++            new_resp = await _call_rpc(
++                "session/new",
++                {"cwd": str(request.workspace_root), "mcpServers": []},
++            )
++            result_obj = new_resp.get("result")
++            sid = result_obj.get("sessionId") if isinstance(result_obj, dict) else None
++            if not isinstance(sid, str) or not sid:
++                return await _abort_with_result(JobStatus.FAILED, f"session/new failed: {new_resp}")
++            active_uuid = sid
++            lock = PresenceLock.acquire(presence_dir, active_uuid)
++            if on_session_bound is not None:
++                await on_session_bound(active_uuid, title)
++        else:
++            if active_uuid is None:
++                return await _abort_with_result(JobStatus.FAILED, "Missing conversation_uuid")
++            load_resp = await _call_rpc(
++                "session/load",
++                {
++                    "sessionId": active_uuid,
++                    "cwd": str(request.workspace_root),
++                    "mcpServers": [],
++                },
++            )
++            if "error" in load_resp:
++                return await _abort_with_result(
++                    JobStatus.FAILED, f"session/load failed: {load_resp}"
++                )
++            if on_session_bound is not None:
++                await on_session_bound(active_uuid, title)
++
++        # 3. Enforce plan mode in Pathway 1
++        if request.pathway == "low":
++            mode_resp = await _call_rpc(
++                "session/set_mode",
++                {"sessionId": active_uuid, "modeId": "plan"},
++            )
++            if "error" in mode_resp:
++                return await _abort_with_result(
++                    JobStatus.FAILED, f"session/set_mode(plan) failed: {mode_resp}"
++                )
++
++        # 4. session/prompt
++        prompt_text = prepare_prompt_text(
++            request.message,
++            pathway=request.pathway,
++            enable_browser=request.enable_browser,
++            slash_command=request.slash_command,
++        )
++        prompt_in_flight = True
++        prompt_resp = await _call_rpc(
++            "session/prompt",
++            {
++                "sessionId": active_uuid,
++                "prompt": [{"type": "text", "text": prompt_text}],
++            },
++        )
++        prompt_in_flight = False
++        if "error" in prompt_resp:
++            return await _abort_with_result(
++                JobStatus.FAILED, f"session/prompt failed: {prompt_resp['error']}"
++            )
++        return await _abort_with_result(JobStatus.COMPLETED)
++
++    except asyncio.CancelledError:
++        return await _abort_with_result(JobStatus.CANCELLED, "Cancelled by caller")
++    except ConversationBusyError:
++        raise
++    except PermissionError as exc:
++        return await _abort_with_result(JobStatus.FAILED, str(exc))
++    except Exception as exc:
++        return await _abort_with_result(JobStatus.FAILED, f"{type(exc).__name__}: {exc}")
++    finally:
++        if not quarantine_needed:
++            if lock is not None:
++                lock.release()
++            if overlay_ctx is not None:
++                overlay_ctx.cleanup()
+diff --git a/src/mcp_agy_link/agy/proc_safety.py b/src/mcp_agy_link/agy/proc_safety.py
+index c2f6a32..0e4c5f5 100644
+--- a/src/mcp_agy_link/agy/proc_safety.py
++++ b/src/mcp_agy_link/agy/proc_safety.py
+@@ -62,11 +62,36 @@ def safe_terminate_sync(
+                     stream.close()
+ 
+ 
++def _sever_async_pipe_transports(proc: asyncio.subprocess.Process) -> None:
++    """Close stdio pipe sub-transports and feed EOF without calling BaseSubprocessTransport.close().
++
++    CPython's ``BaseSubprocessTransport.close()`` internally calls ``self.kill()`` (SIGKILL),
++    so only individual pipe sub-transports and StreamReader EOFs are triggered here.
++    """
++    if proc.stdin is not None and not proc.stdin.is_closing():
++        with contextlib.suppress(OSError, ValueError, RuntimeError):
++            proc.stdin.close()
++    transport = getattr(proc, "_transport", None)
++    if transport is not None:
++        get_pipe = getattr(transport, "get_pipe_transport", None)
++        if callable(get_pipe):
++            for fd in (0, 1, 2):
++                pipe = get_pipe(fd)
++                if pipe is not None:
++                    with contextlib.suppress(OSError, ValueError, RuntimeError):
++                        pipe.close()
++    for reader in (proc.stdout, proc.stderr):
++        if reader is not None and not reader.at_eof():
++            with contextlib.suppress(OSError, ValueError, RuntimeError):
++                reader.feed_eof()
++
++
+ async def safe_terminate_async(
+     proc: asyncio.subprocess.Process,
+     *,
+     eof_wait_seconds: float = 2.0,
+     term_wait_seconds: float = 3.0,
++    stdin_close_timeout: float = 0.5,
+ ) -> bool:
+     """Async counterpart for asyncio.subprocess.Process (stdin EOF -> SIGTERM only)."""
+     if not isinstance(proc, asyncio.subprocess.Process):
+@@ -78,8 +103,8 @@ async def safe_terminate_async(
+     try:
+         if proc.stdin is not None and not proc.stdin.is_closing():
+             proc.stdin.close()
+-            with contextlib.suppress(OSError, ConnectionError):
+-                await proc.stdin.wait_closed()
++            with contextlib.suppress(TimeoutError, OSError, ConnectionError):
++                await asyncio.wait_for(proc.stdin.wait_closed(), timeout=stdin_close_timeout)
+         if proc.returncode is None and eof_wait_seconds > 0:
+             with contextlib.suppress(TimeoutError):
+                 await asyncio.wait_for(proc.wait(), timeout=eof_wait_seconds)
+@@ -92,5 +117,4 @@ async def safe_terminate_async(
+                     await asyncio.wait_for(proc.wait(), timeout=term_wait_seconds)
+         return proc.returncode is not None
+     finally:
+-        if proc.stdin is not None and not proc.stdin.is_closing():
+-            proc.stdin.close()
++        _sever_async_pipe_transports(proc)
+diff --git a/src/mcp_agy_link/agy/sandbox.py b/src/mcp_agy_link/agy/sandbox.py
+index bc6b500..cae2f39 100644
+--- a/src/mcp_agy_link/agy/sandbox.py
++++ b/src/mcp_agy_link/agy/sandbox.py
+@@ -11,6 +11,7 @@ import stat
+ import subprocess
+ import sys
+ import tempfile
++from collections.abc import Sequence
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+@@ -194,6 +195,38 @@ def build_seatbelt_profile(spec: SandboxSpec) -> str:
+     return "\n".join(lines) + "\n"
+ 
+ 
++def build_bwrap_argv(spec: SandboxSpec, inner_cmd: Sequence[str]) -> list[str]:
++    """Build a bubblewrap command line with kernel-enforced ``--die-with-parent`` teardown."""
++    argv: list[str] = ["bwrap", "--die-with-parent", "--proc", "/proc", "--dev", "/dev"]
++    if not spec.allow_network:
++        argv.append("--unshare-net")
++    seen_ro: set[Path] = set()
++    for path in spec.read_paths:
++        try:
++            resolved = path.resolve(strict=True)
++        except OSError:
++            continue
++        if resolved in seen_ro:
++            continue
++        seen_ro.add(resolved)
++        argv.extend(["--ro-bind", str(resolved), str(resolved)])
++    seen_rw: set[Path] = set()
++    for path in spec.write_paths:
++        if path.is_symlink():
++            raise SandboxError(f"Refusing symlinked write_path: {path}")
++        try:
++            resolved = path.resolve(strict=True)
++        except OSError:
++            continue
++        if resolved in seen_rw:
++            continue
++        seen_rw.add(resolved)
++        argv.extend(["--bind", str(resolved), str(resolved)])
++    argv.append("--")
++    argv.extend(inner_cmd)
++    return argv
++
++
+ def build_default_sandbox_spec(
+     workspace_root: Path,
+     home_dir: Path | None = None,
+diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
+index 430eca5..0ff5fbf 100644
+--- a/src/mcp_agy_link/cli.py
++++ b/src/mcp_agy_link/cli.py
+@@ -81,6 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
+                 default=False,
+                 help="Disable the send_msg_yolo pathway.",
+             )
++            if name == "runnerd":
++                sub.add_argument(
++                    "--agy-bin",
++                    default=None,
++                    help="Path or command for the agy CLI binary.",
++                )
++                sub.add_argument(
++                    "--socket-path",
++                    type=str,
++                    default=None,
++                    help="Override path for the 0600 Unix domain socket.",
++                )
+     return parser
+ 
+ 
+@@ -131,5 +143,20 @@ def main(argv: Sequence[str] | None = None) -> int:
+         )
+         print(json.dumps(decision))
+         return 0
++    if args.command == "runnerd":
++        import asyncio
++
++        from mcp_agy_link.config import AppConfig
++        from mcp_agy_link.runner.daemon import RunnerDaemon
++
++        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
++        agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
++        sock = Path(args.socket_path) if args.socket_path else None
++        daemon = RunnerDaemon(cfg, socket_path=sock, agy_bin=agy_bin)
++        try:
++            asyncio.run(daemon.serve_forever())
++        except KeyboardInterrupt:
++            return 0
++        return 0
+     print(f"{args.command}: not yet implemented", file=sys.stderr)
+     return 1
+diff --git a/src/mcp_agy_link/runner/GEMINI.md b/src/mcp_agy_link/runner/GEMINI.md
+new file mode 100644
+index 0000000..c7fd81b
+--- /dev/null
++++ b/src/mcp_agy_link/runner/GEMINI.md
+@@ -0,0 +1,21 @@
++# GEMINI.md - `mcp_agy_link.runner`
++
++## What This Module Is
++Local async supervisor (`runnerd`) serving a `0o600` Unix domain socket (`$XDG_STATE_HOME/mcp-agy-link/runnerd.sock`) with `SO_PEERCRED` / `LOCAL_PEERCRED` UID verification, `0o600` `O_NOFOLLOW` NDJSON job spooling, `when_quota_ready` background scheduling, and DNS-pinned SSRF-safe completion webhooks.
++
++## What It Depends On
++- `mcp_agy_link.agy.{acp_worker,catalog,locks,proc_safety,quota}`
++- `mcp_agy_link.config.AppConfig` and `mcp_agy_link.models.*`
++- `mcp_agy_link.security.redactor.redact`
++- `mcp_agy_link.store.state_db.StateDB`
++- `httpx` (pinned-IP async webhook POSTs)
++
++## What Depends On It
++- `mcp_agy_link.mcp_server.server` (dispatches `send_msg`, `send_msg_yolo`, `get_conversation`, `cancel_turn`)
++- `mcp_agy_link.cli` (`mcp-agy-link runnerd`, `stdio`, `up`)
++
++## Behavioral & Security Contracts
++- Socket directory is verified `0o700` owned by `os.geteuid()` (no symlinks); stale sockets are unlinked only when `S_ISSOCK` and `connect()` returns `ECONNREFUSED`.
++- Incoming NDJSON request lines are capped at `1 MiB` (`1_048_576` bytes); peer UID must equal `os.geteuid()`.
++- Zero `SIGKILL`, `os.killpg`, `os.kill`, or `.kill()` anywhere; unresponsive ACP children are quarantined in detached tasks without blocking `runnerd`.
++- Webhook delivery resolves DNS once, blocks loopback/RFC1918/link-local/metadata (`169.254.169.254`, `fd00:ec2::254`), disables redirects, caps bodies at `64 KiB`, and runs `redact()`.
+diff --git a/src/mcp_agy_link/runner/__init__.py b/src/mcp_agy_link/runner/__init__.py
+new file mode 100644
+index 0000000..6edc3d9
+--- /dev/null
++++ b/src/mcp_agy_link/runner/__init__.py
+@@ -0,0 +1,23 @@
++"""Local async runnerd supervisor, spool, scheduler, client, and SSRF-safe webhooks."""
++
++from mcp_agy_link.runner.client import RunnerClient
++from mcp_agy_link.runner.daemon import RunnerDaemon
++from mcp_agy_link.runner.scheduler import QuotaScheduler
++from mcp_agy_link.runner.spool import append_spool_event, read_spool_events, validate_job_id
++from mcp_agy_link.runner.webhook import (
++    WebhookBlockedError,
++    resolve_and_validate_webhook_url,
++    send_completion_webhook,
++)
++
++__all__ = [
++    "QuotaScheduler",
++    "RunnerClient",
++    "RunnerDaemon",
++    "WebhookBlockedError",
++    "append_spool_event",
++    "read_spool_events",
++    "resolve_and_validate_webhook_url",
++    "send_completion_webhook",
++    "validate_job_id",
++]
+diff --git a/src/mcp_agy_link/runner/client.py b/src/mcp_agy_link/runner/client.py
+new file mode 100644
+index 0000000..c54399d
+--- /dev/null
++++ b/src/mcp_agy_link/runner/client.py
+@@ -0,0 +1,122 @@
++"""Async Unix domain socket client for communicating with local runnerd."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import json
++from pathlib import Path
++from typing import Any
++
++from mcp_agy_link.models import Pathway
++
++_MAX_FRAME_BYTES = 1_048_576  # 1 MiB NDJSON cap
++
++
++class RunnerClientError(RuntimeError):
++    """Raised when runnerd communication fails or returns a malformed response."""
++
++
++class RunnerClient:
++    """Thin NDJSON RPC client over ``$XDG_STATE_HOME/mcp-agy-link/runnerd.sock``."""
++
++    def __init__(self, socket_path: Path, *, timeout_seconds: float = 25.0) -> None:
++        self.socket_path = socket_path
++        self.timeout_seconds = timeout_seconds
++
++    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
++        """Send a single NDJSON request (<= 1 MiB) and return the decoded response dict."""
++        encoded = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
++        if len(encoded) > _MAX_FRAME_BYTES:
++            raise RunnerClientError("Outbound runnerd request exceeds 1 MiB limit.")
++
++        try:
++            reader, writer = await asyncio.wait_for(
++                asyncio.open_unix_connection(str(self.socket_path), limit=_MAX_FRAME_BYTES),
++                timeout=self.timeout_seconds,
++            )
++        except (OSError, TimeoutError) as exc:
++            raise RunnerClientError(
++                f"Unable to connect to runnerd at {self.socket_path}: {exc}"
++            ) from exc
++
++        try:
++            writer.write(encoded)
++            await asyncio.wait_for(writer.drain(), timeout=self.timeout_seconds)
++            raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout_seconds)
++        except (OSError, TimeoutError, asyncio.LimitOverrunError) as exc:
++            raise RunnerClientError(f"runnerd RPC failed: {exc}") from exc
++        finally:
++            writer.close()
++            with contextlib.suppress(OSError, ConnectionError):
++                await writer.wait_closed()
++
++        if not raw:
++            raise RunnerClientError("runnerd closed connection without responding.")
++        try:
++            obj = json.loads(raw.decode("utf-8"))
++        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
++            raise RunnerClientError(f"runnerd returned malformed JSON: {exc}") from exc
++        if not isinstance(obj, dict):
++            raise RunnerClientError("runnerd response must be a JSON object.")
++        return obj
++
++    async def ping(self) -> bool:
++        """Return True if runnerd responds cleanly to ``ping``."""
++        try:
++            resp = await self.request({"action": "ping"})
++            return resp.get("ok") is True
++        except RunnerClientError:
++            return False
++
++    async def dispatch_turn(
++        self,
++        *,
++        message: str,
++        pathway: Pathway = "low",
++        project: str | None = None,
++        conversation_id: str | None = None,
++        wait_seconds: int = 8,
++        when_quota_ready: bool = False,
++        enable_browser: bool = False,
++        slash_command: str | None = None,
++    ) -> dict[str, Any]:
++        """Dispatch a turn to runnerd."""
++        return await self.request(
++            {
++                "action": "dispatch_turn",
++                "message": message,
++                "pathway": pathway,
++                "project": project,
++                "conversation_id": conversation_id,
++                "wait_seconds": wait_seconds,
++                "when_quota_ready": when_quota_ready,
++                "enable_browser": enable_browser,
++                "slash_command": slash_command,
++            }
++        )
++
++    async def get_job(self, job_id: str) -> dict[str, Any]:
++        """Fetch job status and spooled output."""
++        return await self.request({"action": "get_job", "job_id": job_id})
++
++    async def cancel_turn(
++        self,
++        *,
++        job_id: str | None = None,
++        conversation_id: str | None = None,
++        project: str | None = None,
++    ) -> dict[str, Any]:
++        """Request graceful cancellation of a queued or active turn."""
++        return await self.request(
++            {
++                "action": "cancel_turn",
++                "job_id": job_id,
++                "conversation_id": conversation_id,
++                "project": project,
++            }
++        )
++
++    async def telemetry(self) -> dict[str, Any]:
++        """Fetch active runner telemetry."""
++        return await self.request({"action": "telemetry"})
+diff --git a/src/mcp_agy_link/runner/daemon.py b/src/mcp_agy_link/runner/daemon.py
+new file mode 100644
+index 0000000..ca808d6
+--- /dev/null
++++ b/src/mcp_agy_link/runner/daemon.py
+@@ -0,0 +1,701 @@
++"""0600 Unix domain socket runnerd supervisor with SO_PEERCRED and detached quarantine."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++import errno
++import json
++import os
++import socket
++import stat
++import struct
++import sys
++import uuid
++from collections.abc import Awaitable, Callable
++from pathlib import Path
++from typing import Any, cast
++
++from mcp_agy_link.agy.acp_worker import AcpTurnRequest, AcpTurnResult, run_acp_turn
++from mcp_agy_link.agy.catalog import (
++    ExistingConversationTarget,
++    resolve_conversation,
++    resolve_workspace,
++)
++from mcp_agy_link.agy.locks import (
++    ConversationBusyError,
++    PresenceLock,
++    verify_uid_and_db_inode,
++)
++from mcp_agy_link.agy.overlay import OverlayContext
++from mcp_agy_link.agy.quota import QuotaStatus, get_quota_status
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.models import (
++    ConversationRef,
++    JobRecord,
++    JobStatus,
++    Pathway,
++    provisional_slug,
++)
++from mcp_agy_link.runner.scheduler import QuotaScheduler
++from mcp_agy_link.runner.spool import append_spool_event, ensure_spool_dir, read_spool_events
++from mcp_agy_link.runner.webhook import send_completion_webhook
++from mcp_agy_link.security.redactor import redact
++from mcp_agy_link.store.state_db import StateDB
++
++_MAX_FRAME_BYTES = 1_048_576  # 1 MiB NDJSON cap
++_READ_TIMEOUT_SECONDS = 10.0
++
++
++def _read_peer_uid(sock: socket.socket) -> int | None:
++    """Extract peer effective UID using SO_PEERCRED (Linux) or LOCAL_PEERCRED (macOS/BSD)."""
++    if sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"):
++        raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
++        _pid, uid, _gid = struct.unpack("3i", raw)
++        return int(uid)
++    getpeereid = getattr(socket, "getpeereid", None)
++    if callable(getpeereid):
++        uid, _gid = getpeereid(sock.fileno())
++        return int(uid)
++    return None
++
++
++def _ensure_socket_parent(sock_path: Path) -> None:
++    parent = sock_path.parent
++    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    st = os.lstat(parent)
++    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
++        raise PermissionError(f"Refusing symlinked or non-directory socket parent: {parent}")
++    if st.st_uid != os.geteuid():
++        raise PermissionError(f"Socket parent owned by uid={st.st_uid}, expected {os.geteuid()}")
++    os.chmod(parent, 0o700)
++
++
++def _remove_stale_socket(sock_path: Path) -> None:
++    """Unlink *sock_path* ONLY when it is a non-symlink socket refusing connections."""
++    try:
++        st = os.lstat(sock_path)
++    except FileNotFoundError:
++        return
++    if not stat.S_ISSOCK(st.st_mode):
++        raise PermissionError(f"Refusing to remove non-socket path: {sock_path}")
++    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++    try:
++        probe.settimeout(0.2)
++        probe.connect(str(sock_path))
++    except OSError as exc:
++        if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
++            sock_path.unlink(missing_ok=True)
++            return
++        raise
++    else:
++        raise RuntimeError(f"Active runnerd already listening on {sock_path}")
++    finally:
++        probe.close()
++
++
++class RunnerDaemon:
++    """Local async supervisor managing ephemeral ACP turns, locks, spools, and webhooks."""
++
++    def __init__(
++        self,
++        config: AppConfig,
++        *,
++        socket_path: Path | None = None,
++        agy_bin: tuple[str, ...] = ("agy",),
++        cli_db_path: Path | None = None,
++        app_data_dir: Path | None = None,
++        home_dir: Path | None = None,
++        presence_dir: Path | None = None,
++        quota_poll_seconds: float = 60.0,
++        eof_wait_seconds: float = 2.0,
++        term_wait_seconds: float = 3.0,
++        webhook_sender: Callable[[str, dict[str, Any]], Awaitable[int]] | None = None,
++        quota_provider: Callable[[], Awaitable[QuotaStatus]] | None = None,
++        skip_uid_check: bool = False,
++    ) -> None:
++        self.config = config
++        self.socket_path = socket_path or (config.state_dir / "runnerd.sock")
++        self.agy_bin = agy_bin
++        self.app_data_dir = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
++        self.home_dir = home_dir
++        self.cli_db_path = cli_db_path or (self.app_data_dir / "conversation_summaries.db")
++        self.presence_dir = presence_dir or (self.app_data_dir / "presence")
++        self.eof_wait_seconds = eof_wait_seconds
++        self.term_wait_seconds = term_wait_seconds
++        self.skip_uid_check = skip_uid_check
++        self._webhook_sender = webhook_sender
++        self._quota_provider = quota_provider
++        self._state_db = StateDB(config.state_db_path)
++        ensure_spool_dir(config.state_dir)
++
++        self._server: asyncio.AbstractServer | None = None
++        self._active_tasks: dict[str, asyncio.Task[None]] = {}
++        self._cancel_events: dict[str, asyncio.Event] = {}
++        self._done_events: dict[str, asyncio.Event] = {}
++        self._job_outputs: dict[str, str] = {}
++        self._job_to_conv: dict[str, str] = {}
++        self._quarantine_tasks: set[asyncio.Task[None]] = set()
++        self._quarantined_handles: list[asyncio.subprocess.Process] = []
++        self._scheduler = QuotaScheduler(
++            state_db=self._state_db,
++            quota_provider=self._get_quota,
++            dispatcher=self._dispatch_queued_row,
++            poll_interval_seconds=quota_poll_seconds,
++        )
++
++    @property
++    def state_db(self) -> StateDB:
++        """Expose the daemon's StateDB instance."""
++        return self._state_db
++
++    async def _get_quota(self) -> QuotaStatus:
++        if self._quota_provider is not None:
++            return await self._quota_provider()
++        return await get_quota_status(agy_bin=self.agy_bin, state_db=self._state_db)
++
++    async def _fire_webhook(self, payload: dict[str, Any]) -> None:
++        if not self.config.webhook_url:
++            return
++        with contextlib.suppress(Exception):
++            if self._webhook_sender is not None:
++                await self._webhook_sender(self.config.webhook_url, payload)
++            else:
++                await send_completion_webhook(self.config.webhook_url, payload)
++
++    async def _quarantine_wait_and_release(
++        self,
++        proc: asyncio.subprocess.Process,
++        lock: PresenceLock | None,
++        overlay_ctx: OverlayContext | None,
++    ) -> None:
++        """Detached task holding presence.lock until an unresponsive child exits naturally."""
++        try:
++            await proc.wait()
++        except asyncio.CancelledError:
++            return
++        finally:
++            if lock is not None:
++                lock.release()
++            if overlay_ctx is not None:
++                overlay_ctx.cleanup()
++
++    def _spawn_quarantine(self, result: AcpTurnResult) -> None:
++        if result.quarantined_proc is None:
++            return
++        proc = result.quarantined_proc
++        self._quarantined_handles.append(proc)
++        task = asyncio.create_task(
++            self._quarantine_wait_and_release(
++                proc,
++                result.quarantined_lock,
++                result.quarantined_overlay,
++            )
++        )
++        self._quarantine_tasks.add(task)
++
++        def _cleanup_done(done_task: asyncio.Task[None]) -> None:
++            self._quarantine_tasks.discard(done_task)
++            if proc.returncode is not None and proc in self._quarantined_handles:
++                self._quarantined_handles.remove(proc)
++
++        task.add_done_callback(_cleanup_done)
++
++    async def _run_job_task(
++        self,
++        *,
++        job_id: str,
++        workspace_root: Path,
++        message: str,
++        pathway: Pathway,
++        conversation_uuid: str | None,
++        existing_title: str | None,
++        project: str | None,
++        enable_browser: bool,
++        slash_command: str | None,
++    ) -> None:
++        cancel_event = self._cancel_events[job_id]
++        done_event = self._done_events[job_id]
++        log_file = self.config.cache_dir / f"{job_id}.log"
++
++        async def _on_bound(sid: str, bound_title: str) -> None:
++            safe_title = redact(bound_title)
++            self._job_to_conv[job_id] = sid
++            self._state_db.update_job_status(job_id, JobStatus.RUNNING, conversation_uuid=sid)
++            self._state_db.update_job_title(job_id, safe_title)
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {"type": "session_bound", "conversation_uuid": sid, "title": safe_title},
++            )
++
++        async def _on_title(updated_title: str) -> None:
++            safe_title = redact(updated_title)
++            self._state_db.update_job_title(job_id, safe_title)
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {"type": "title_update", "title": safe_title},
++            )
++
++        async def _on_chunk(chunk_text: str) -> None:
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {"type": "chunk", "text": redact(chunk_text)},
++            )
++
++        try:
++            result = await run_acp_turn(
++                AcpTurnRequest(
++                    job_id=job_id,
++                    workspace_root=workspace_root,
++                    message=message,
++                    pathway=pathway,
++                    conversation_uuid=conversation_uuid,
++                    existing_title=existing_title,
++                    log_file=log_file,
++                    agy_bin=self.agy_bin,
++                    presence_dir=self.presence_dir,
++                    app_data_dir=self.app_data_dir,
++                    home_dir=self.home_dir,
++                    state_dir=self.config.state_dir,
++                    cache_dir=self.config.cache_dir.parent.parent,
++                    new_title_prefix=self.config.new_title_prefix,
++                    enable_browser=enable_browser,
++                    slash_command=slash_command,
++                    eof_wait_seconds=self.eof_wait_seconds,
++                    term_wait_seconds=self.term_wait_seconds,
++                ),
++                cancel_event=cancel_event,
++                on_session_bound=_on_bound,
++                on_title_update=_on_title,
++                on_chunk=_on_chunk,
++            )
++            self._spawn_quarantine(result)
++            self._job_outputs[job_id] = result.response_text
++            if result.conversation_uuid:
++                self._job_to_conv[job_id] = result.conversation_uuid
++            safe_final_title = redact(result.title)
++            self._state_db.update_job_title(job_id, safe_final_title)
++            self._state_db.update_job_status(
++                job_id,
++                result.status,
++                conversation_uuid=result.conversation_uuid,
++                error_message=redact(result.error_message) if result.error_message else None,
++            )
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {
++                    "type": "completed",
++                    "status": result.status.value,
++                    "conversation_uuid": result.conversation_uuid,
++                    "title": safe_final_title,
++                    "error_message": redact(result.error_message) if result.error_message else None,
++                },
++            )
++            await self._fire_webhook(
++                {
++                    "job_id": job_id,
++                    "status": result.status.value,
++                    "pathway": pathway,
++                    "project": project,
++                    "conversation_uuid": result.conversation_uuid,
++                    "title": safe_final_title,
++                    "summary": redact(result.response_text[:280]),
++                    "error_message": redact(result.error_message) if result.error_message else None,
++                }
++            )
++        except ConversationBusyError as exc:
++            err_msg = redact(str(exc))
++            self._state_db.update_job_status(job_id, JobStatus.FAILED, error_message=err_msg)
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {"type": "completed", "status": JobStatus.FAILED.value, "error_message": err_msg},
++            )
++        except Exception as exc:
++            err_msg = redact(f"{type(exc).__name__}: {exc}")
++            self._state_db.update_job_status(job_id, JobStatus.FAILED, error_message=err_msg)
++            append_spool_event(
++                self.config.state_dir,
++                job_id,
++                {"type": "completed", "status": JobStatus.FAILED.value, "error_message": err_msg},
++            )
++        finally:
++            self._active_tasks.pop(job_id, None)
++            done_event.set()
++
++    async def _dispatch_queued_row(self, row: dict[str, Any]) -> None:
++        job_id = str(row["job_id"])
++        project = row.get("project")
++        ws = resolve_workspace(str(project) if project else None, self.config)
++        pathway = cast(Pathway, str(row["pathway"]))
++        conv_uuid = str(row["conversation_uuid"]) if row.get("conversation_uuid") else None
++        job = self._state_db.get_job(job_id)
++        title = job.title if job is not None else provisional_slug(str(row["message"]))
++        self._cancel_events[job_id] = asyncio.Event()
++        self._done_events[job_id] = asyncio.Event()
++        task = asyncio.create_task(
++            self._run_job_task(
++                job_id=job_id,
++                workspace_root=ws,
++                message=str(row["message"]),
++                pathway=pathway,
++                conversation_uuid=conv_uuid,
++                existing_title=title if conv_uuid else None,
++                project=str(project) if project else None,
++                enable_browser=False,
++                slash_command=None,
++            )
++        )
++        self._active_tasks[job_id] = task
++
++    async def dispatch_turn(
++        self,
++        *,
++        message: str,
++        pathway: Pathway = "low",
++        project: str | None = None,
++        conversation_id: str | None = None,
++        wait_seconds: int | None = None,
++        when_quota_ready: bool = False,
++        enable_browser: bool = False,
++        slash_command: str | None = None,
++    ) -> dict[str, Any]:
++        """Dispatch a new or existing Antigravity turn and optionally wait up to *wait_seconds*."""
++        if pathway == "yolo" and not self.config.allow_yolo:
++            raise PermissionError("YOLO pathway is disabled (--no-yolo).")
++
++        clamped_wait = (
++            self.config.wait_seconds if wait_seconds is None else max(0, min(15, wait_seconds))
++        )
++        ws = resolve_workspace(project, self.config)
++        target = resolve_conversation(
++            conversation_id,
++            self.config,
++            project=project,
++            default_to_new=True,
++            cli_db_path=self.cli_db_path,
++            state_db=self._state_db,
++        )
++        conv_uuid: str | None = None
++        existing_title: str | None = None
++        if isinstance(target, ExistingConversationTarget):
++            conv_uuid = target.ref.uuid
++            existing_title = target.ref.title
++            ws = target.workspace_root
++
++        job_id = f"job-{uuid.uuid4().hex[:16]}"
++        initial_title = redact(
++            existing_title
++            or (
++                (
++                    f"{self.config.new_title_prefix.strip()} "
++                    if self.config.new_title_prefix.strip()
++                    else ""
++                )
++                + provisional_slug(message)
++            )
++        )
++        if when_quota_ready:
++            self._state_db.create_job(
++                JobRecord(
++                    job_id=job_id,
++                    conversation_uuid=conv_uuid,
++                    title=initial_title,
++                    pathway=pathway,
++                    status=JobStatus.QUEUED,
++                    project=project,
++                )
++            )
++            self._state_db.enqueue_turn(
++                turn_id=f"turn-{uuid.uuid4().hex[:16]}",
++                job_id=job_id,
++                message=message,
++                pathway=pathway,
++                conversation_uuid=conv_uuid,
++                project=project,
++            )
++            return {
++                "ok": True,
++                "job_id": job_id,
++                "status": JobStatus.QUEUED.value,
++                "conversation_uuid": conv_uuid,
++                "title": initial_title,
++                "pathway": pathway,
++                "workspace_root": str(ws),
++                "response_text": "",
++            }
++
++        self._state_db.create_job(
++            JobRecord(
++                job_id=job_id,
++                conversation_uuid=conv_uuid,
++                title=initial_title,
++                pathway=pathway,
++                status=JobStatus.RUNNING,
++                project=project,
++            )
++        )
++        self._cancel_events[job_id] = asyncio.Event()
++        done_event = asyncio.Event()
++        self._done_events[job_id] = done_event
++        task = asyncio.create_task(
++            self._run_job_task(
++                job_id=job_id,
++                workspace_root=ws,
++                message=message,
++                pathway=pathway,
++                conversation_uuid=conv_uuid,
++                existing_title=existing_title,
++                project=project,
++                enable_browser=enable_browser,
++                slash_command=slash_command,
++            )
++        )
++        self._active_tasks[job_id] = task
++
++        if clamped_wait > 0:
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(asyncio.shield(done_event.wait()), timeout=clamped_wait)
++
++        return self.get_job_payload(job_id)
++
++    def get_job_payload(self, job_id: str) -> dict[str, Any]:
++        """Return serialized job record plus redacted spool output."""
++        job = self._state_db.get_job(job_id)
++        if job is None:
++            return {"ok": False, "error": f"Job not found: {job_id}"}
++        output = self._job_outputs.get(job_id)
++        if output is None:
++            events = read_spool_events(self.config.state_dir, job_id)
++            output = "".join(str(ev.get("text", "")) for ev in events if ev.get("type") == "chunk")
++        return {
++            "ok": True,
++            "job_id": job.job_id,
++            "status": job.status.value,
++            "conversation_uuid": job.conversation_uuid,
++            "title": job.title,
++            "pathway": job.pathway,
++            "project": job.project,
++            "error_message": job.error_message,
++            "response_text": output,
++        }
++
++    async def cancel_turn(
++        self,
++        *,
++        job_id: str | None = None,
++        conversation_id: str | None = None,
++        project: str | None = None,
++    ) -> dict[str, Any]:
++        """Cancel a queued or running runnerd-owned turn idempotently."""
++        target_job_id = job_id
++        if target_job_id is None:
++            target = resolve_conversation(
++                conversation_id or "latest",
++                self.config,
++                project=project,
++                default_to_new=False,
++                cli_db_path=self.cli_db_path,
++                state_db=self._state_db,
++            )
++            if isinstance(target, ExistingConversationTarget):
++                conv_uuid = target.ref.uuid
++                found = self._state_db.find_active_or_queued_job_for_conversation(conv_uuid)
++                if found is not None:
++                    target_job_id = found.job_id
++                else:
++                    return {
++                        "ok": True,
++                        "status": "NO_ACTIVE_TURN",
++                        "conversation_uuid": conv_uuid,
++                        "title": target.ref.title,
++                    }
++
++        if target_job_id is None:
++            return {"ok": False, "error": "No matching active or queued job found."}
++        job = self._state_db.get_job(target_job_id)
++        if job is None:
++            return {"ok": False, "error": f"Job not found: {target_job_id}"}
++        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
++            return {
++                "ok": True,
++                "job_id": job.job_id,
++                "status": job.status.value,
++                "conversation_uuid": job.conversation_uuid,
++                "title": job.title,
++            }
++        if job.status == JobStatus.QUEUED:
++            for row in self._state_db.list_queued_turns():
++                if row.get("job_id") == target_job_id and row.get("turn_id"):
++                    self._state_db.dequeue_turn(str(row["turn_id"]))
++            self._state_db.update_job_status(target_job_id, JobStatus.CANCELLED)
++            return {
++                "ok": True,
++                "job_id": target_job_id,
++                "status": JobStatus.CANCELLED.value,
++                "conversation_uuid": job.conversation_uuid,
++                "title": job.title,
++            }
++
++        cancel_ev = self._cancel_events.get(target_job_id)
++        if cancel_ev is not None:
++            cancel_ev.set()
++        done_ev = self._done_events.get(target_job_id)
++        if done_ev is not None:
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(asyncio.shield(done_ev.wait()), timeout=6.0)
++        return self.get_job_payload(target_job_id)
++
++    async def handle_rpc(self, req: dict[str, Any]) -> dict[str, Any]:
++        """Dispatch a single decoded NDJSON RPC request."""
++        action = req.get("action")
++        try:
++            if action == "ping":
++                return {"ok": True, "status": "ok"}
++            if action == "telemetry":
++                tel = self._state_db.get_runner_telemetry()
++                return {
++                    "ok": True,
++                    "active_turns": [{"uuid": r.uuid, "title": r.title} for r in tel.active_turns],
++                    "queued_count": tel.queued_count,
++                    "active_job_ids": list(tel.active_job_ids),
++                    "quarantined_count": len(self._quarantine_tasks),
++                }
++            if action == "get_job":
++                return self.get_job_payload(str(req.get("job_id", "")))
++            if action == "dispatch_turn":
++                pathway_raw = str(req.get("pathway", "low"))
++                if pathway_raw not in ("low", "yolo"):
++                    return {"ok": False, "error": f"Invalid pathway: {pathway_raw!r}"}
++                wait_raw = req.get("wait_seconds")
++                return await self.dispatch_turn(
++                    message=str(req.get("message", "")),
++                    pathway=cast(Pathway, pathway_raw),
++                    project=(str(req["project"]) if req.get("project") else None),
++                    conversation_id=(
++                        str(req["conversation_id"]) if req.get("conversation_id") else None
++                    ),
++                    wait_seconds=int(wait_raw) if wait_raw is not None else None,
++                    when_quota_ready=bool(req.get("when_quota_ready", False)),
++                    enable_browser=bool(req.get("enable_browser", False)),
++                    slash_command=(str(req["slash_command"]) if req.get("slash_command") else None),
++                )
++            if action == "cancel_turn":
++                return await self.cancel_turn(
++                    job_id=(str(req["job_id"]) if req.get("job_id") else None),
++                    conversation_id=(
++                        str(req["conversation_id"]) if req.get("conversation_id") else None
++                    ),
++                    project=(str(req["project"]) if req.get("project") else None),
++                )
++            return {"ok": False, "error": f"Unknown action: {action!r}"}
++        except Exception as exc:
++            return {"ok": False, "error": redact(f"{type(exc).__name__}: {exc}")}
++
++    async def _handle_connection(
++        self,
++        reader: asyncio.StreamReader,
++        writer: asyncio.StreamWriter,
++    ) -> None:
++        try:
++            sock = writer.get_extra_info("socket")
++            if sock is not None:
++                peer_uid = _read_peer_uid(sock)
++                if peer_uid is None or peer_uid != os.geteuid():
++                    return
++            try:
++                raw = await asyncio.wait_for(reader.readline(), timeout=_READ_TIMEOUT_SECONDS)
++            except (asyncio.LimitOverrunError, ValueError):
++                err = {"ok": False, "error": "Request frame exceeds 1 MiB limit."}
++                with contextlib.suppress(OSError, ConnectionError):
++                    writer.write((json.dumps(err) + "\n").encode("utf-8"))
++                    await writer.drain()
++                return
++            except TimeoutError:
++                return
++            if not raw:
++                return
++            try:
++                req = json.loads(raw.decode("utf-8"))
++            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
++                err = {"ok": False, "error": f"Malformed JSON frame: {exc}"}
++                writer.write((json.dumps(err) + "\n").encode("utf-8"))
++                await writer.drain()
++                return
++            if not isinstance(req, dict):
++                resp: dict[str, Any] = {
++                    "ok": False,
++                    "error": "Request frame must be a JSON object.",
++                }
++            else:
++                resp = await self.handle_rpc(req)
++            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
++            await writer.drain()
++        finally:
++            writer.close()
++            with contextlib.suppress(OSError, ConnectionError):
++                await writer.wait_closed()
++
++    async def start(self) -> None:
++        """Validate UID/inode, bind 0600 Unix socket, and start scheduler."""
++        if not self.skip_uid_check and self.cli_db_path.exists():
++            verify_uid_and_db_inode(self.cli_db_path)
++        _ensure_socket_parent(self.socket_path)
++        _remove_stale_socket(self.socket_path)
++
++        old_umask = os.umask(0o077)
++        try:
++            self._server = await asyncio.start_unix_server(
++                self._handle_connection,
++                path=str(self.socket_path),
++                limit=_MAX_FRAME_BYTES,
++            )
++            os.chmod(self.socket_path, 0o600)
++        finally:
++            os.umask(old_umask)
++        self._scheduler.start()
++
++    async def stop(self) -> None:
++        """Stop accepting requests, cancel active turns gracefully, detach quarantine, cleanup."""
++        await self._scheduler.stop()
++        if self._server is not None:
++            self._server.close()
++            await self._server.wait_closed()
++            self._server = None
++        for ev in list(self._cancel_events.values()):
++            ev.set()
++        if self._active_tasks:
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(
++                    asyncio.gather(*list(self._active_tasks.values()), return_exceptions=True),
++                    timeout=8.0,
++                )
++        # Cancel detached quarantine watchers without blocking indefinitely on wedged children.
++        for qt in list(self._quarantine_tasks):
++            qt.cancel()
++        if self._quarantine_tasks:
++            await asyncio.gather(*list(self._quarantine_tasks), return_exceptions=True)
++        self.socket_path.unlink(missing_ok=True)
++        self._state_db.close()
++
++    async def serve_forever(self) -> None:
++        """Start the daemon and serve until cancelled."""
++        await self.start()
++        if self._server is None:
++            raise RuntimeError("runnerd server failed to initialize")
++        try:
++            async with self._server:
++                await self._server.serve_forever()
++        finally:
++            await self.stop()
++
++    def active_conversation_ref(self, job_id: str) -> ConversationRef | None:
++        """Return canonical ConversationRef for *job_id* if bound."""
++        job = self._state_db.get_job(job_id)
++        if job is None or not job.conversation_uuid:
++            return None
++        return ConversationRef(uuid=job.conversation_uuid, title=job.title)
+diff --git a/src/mcp_agy_link/runner/scheduler.py b/src/mcp_agy_link/runner/scheduler.py
+new file mode 100644
+index 0000000..dfd40a3
+--- /dev/null
++++ b/src/mcp_agy_link/runner/scheduler.py
+@@ -0,0 +1,90 @@
++"""Background scheduler dispatching queued when_quota_ready turns when quota returns."""
++
++from __future__ import annotations
++
++import asyncio
++import contextlib
++from collections.abc import Awaitable, Callable
++from typing import Any
++
++from mcp_agy_link.agy.quota import QuotaStatus
++from mcp_agy_link.models import JobStatus
++from mcp_agy_link.store.state_db import StateDB
++
++
++def has_available_quota(quota: QuotaStatus) -> bool:
++    """Return True when at least one quota bucket is > 0% (or tier reports dynamic PAYG)."""
++    if not quota.groups:
++        return True
++    for group in quota.groups:
++        for bucket in group.buckets:
++            if bucket.remaining_percent > 0.0:
++                return True
++    return False
++
++
++class QuotaScheduler:
++    """Polls quota telemetry and dispatches ``StateDB.queued_turns`` FIFO."""
++
++    def __init__(
++        self,
++        *,
++        state_db: StateDB,
++        quota_provider: Callable[[], Awaitable[QuotaStatus]],
++        dispatcher: Callable[[dict[str, Any]], Awaitable[None]],
++        poll_interval_seconds: float = 60.0,
++    ) -> None:
++        self._state_db = state_db
++        self._quota_provider = quota_provider
++        self._dispatcher = dispatcher
++        self._poll_interval = poll_interval_seconds
++        self._task: asyncio.Task[None] | None = None
++        self._stop_event = asyncio.Event()
++
++    async def tick_once(self) -> int:
++        """Check quota once and dispatch all ready queued turns. Returns dispatched count."""
++        queued = self._state_db.list_queued_turns()
++        if not queued:
++            return 0
++        quota = await self._quota_provider()
++        if not has_available_quota(quota):
++            return 0
++
++        dispatched = 0
++        for row in queued:
++            turn_id = row.get("turn_id")
++            job_id = row.get("job_id")
++            if not turn_id or not job_id:
++                continue
++            job = self._state_db.get_job(job_id)
++            if job is None or job.status != JobStatus.QUEUED:
++                self._state_db.dequeue_turn(turn_id)
++                continue
++            if not self._state_db.dequeue_turn(turn_id):
++                continue
++            self._state_db.update_job_status(job_id, JobStatus.RUNNING)
++            await self._dispatcher(row)
++            dispatched += 1
++        return dispatched
++
++    async def _run_loop(self) -> None:
++        while not self._stop_event.is_set():
++            with contextlib.suppress(Exception):
++                await self.tick_once()
++            with contextlib.suppress(TimeoutError):
++                await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval)
++
++    def start(self) -> None:
++        """Start the background polling task."""
++        if self._task is None or self._task.done():
++            self._stop_event.clear()
++            self._task = asyncio.create_task(self._run_loop())
++
++    async def stop(self) -> None:
++        """Stop the background polling task cleanly."""
++        self._stop_event.set()
++        if self._task is not None:
++            self._task.cancel()
++            with contextlib.suppress(asyncio.CancelledError):
++                await self._task
++            self._task = None
+diff --git a/src/mcp_agy_link/runner/spool.py b/src/mcp_agy_link/runner/spool.py
+new file mode 100644
+index 0000000..7a99afe
+--- /dev/null
++++ b/src/mcp_agy_link/runner/spool.py
+@@ -0,0 +1,118 @@
++"""0600 O_NOFOLLOW NDJSON job spool reader and writer."""
++
++from __future__ import annotations
++
++import errno
++import json
++import os
++import re
++import stat
++from collections.abc import Mapping
++from pathlib import Path
++from typing import Any
++
++_SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
++_MAX_SPOOL_BYTES = 16 * 1024 * 1024
++_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
++_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
++_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
++
++
++def validate_job_id(job_id: str) -> str:
++    """Validate *job_id* strictly against path traversal characters."""
++    if not _SAFE_JOB_ID_RE.fullmatch(job_id):
++        raise ValueError(f"Unsafe job_id: {job_id!r}")
++    return job_id
++
++
++def ensure_spool_dir(state_dir: Path) -> Path:
++    """Ensure ``<state_dir>/jobs`` exists as a non-symlink ``0o700`` directory owned by EUID."""
++    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
++    st_state = os.lstat(state_dir)
++    if stat.S_ISLNK(st_state.st_mode) or not stat.S_ISDIR(st_state.st_mode):
++        raise PermissionError(f"Refusing symlinked or non-directory state_dir: {state_dir}")
++    if st_state.st_uid != os.geteuid():
++        raise PermissionError(f"state_dir owned by uid={st_state.st_uid}, expected {os.geteuid()}")
++    os.chmod(state_dir, 0o700)
++
++    jobs_dir = state_dir / "jobs"
++    try:
++        st_jobs = os.lstat(jobs_dir)
++    except FileNotFoundError:
++        jobs_dir.mkdir(mode=0o700, exist_ok=True)
++        st_jobs = os.lstat(jobs_dir)
++    if stat.S_ISLNK(st_jobs.st_mode) or not stat.S_ISDIR(st_jobs.st_mode):
++        raise PermissionError(f"Refusing symlinked or non-directory spool dir: {jobs_dir}")
++    if st_jobs.st_uid != os.geteuid():
++        raise PermissionError(f"spool dir owned by uid={st_jobs.st_uid}, expected {os.geteuid()}")
++    os.chmod(jobs_dir, 0o700)
++    return jobs_dir
++
++
++def spool_path(state_dir: Path, job_id: str) -> Path:
++    """Return the validated spool file path for *job_id*."""
++    validate_job_id(job_id)
++    return ensure_spool_dir(state_dir) / f"{job_id}.ndjson"
++
++
++def append_spool_event(
++    state_dir: Path,
++    job_id: str,
++    event: Mapping[str, Any],
++    *,
++    max_bytes: int = _MAX_SPOOL_BYTES,
++) -> Path:
++    """Append a JSON line to ``jobs/<job_id>.ndjson`` with ``O_NOFOLLOW`` and ``0o600`` mode."""
++    target = spool_path(state_dir, job_id)
++    line = (json.dumps(dict(event), ensure_ascii=False) + "\n").encode("utf-8")
++    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
++    fd = os.open(target, flags, 0o600)
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            raise OSError(errno.EINVAL, f"Spool path is not a regular file: {target}")
++        os.fchmod(fd, 0o600)
++        if st.st_size + len(line) > max_bytes:
++            raise ValueError(f"Job spool exceeds {max_bytes} byte cap: {job_id}")
++        os.write(fd, line)
++    finally:
++        os.close(fd)
++    return target
++
++
++def read_spool_events(
++    state_dir: Path,
++    job_id: str,
++    *,
++    max_bytes: int = _MAX_SPOOL_BYTES,
++) -> list[dict[str, Any]]:
++    """Read all valid JSON objects from ``jobs/<job_id>.ndjson`` safely."""
++    validate_job_id(job_id)
++    target = state_dir / "jobs" / f"{job_id}.ndjson"
++    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
++    try:
++        fd = os.open(target, flags)
++    except FileNotFoundError:
++        return []
++    try:
++        st = os.fstat(fd)
++        if not stat.S_ISREG(st.st_mode):
++            raise PermissionError(f"Spool file is not regular: {target}")
++        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
++            raw = handle.read(max_bytes + 1)
++    except OSError:
++        raise
++    if len(raw) > max_bytes:
++        raw = raw[:max_bytes]
++    events: list[dict[str, Any]] = []
++    for line in raw.splitlines():
++        text = line.strip()
++        if not text:
++            continue
++        try:
++            obj = json.loads(text)
++        except json.JSONDecodeError:
++            continue
++        if isinstance(obj, dict):
++            events.append(obj)
++    return events
+diff --git a/src/mcp_agy_link/runner/webhook.py b/src/mcp_agy_link/runner/webhook.py
+new file mode 100644
+index 0000000..1c8a13e
+--- /dev/null
++++ b/src/mcp_agy_link/runner/webhook.py
+@@ -0,0 +1,181 @@
++"""DNS-pinned, SSRF-safe async completion webhook sender."""
++
++from __future__ import annotations
++
++import ipaddress
++import json
++import os
++import socket
++import urllib.parse
++from collections.abc import Callable, Mapping
++from dataclasses import dataclass
++from typing import Any
++
++import httpx
++
++from mcp_agy_link.security.redactor import redact
++
++_METADATA_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
++    {
++        ipaddress.IPv4Address("169.254.169.254"),
++        ipaddress.IPv6Address("fd00:ec2::254"),
++    }
++)
++_MAX_PAYLOAD_BYTES = 65_536
++_TRUTHY = frozenset({"1", "true", "yes", "on"})
++
++
++class WebhookBlockedError(ValueError):
++    """Raised when a webhook URL violates SSRF, scheme, IP, or payload size rules."""
++
++
++@dataclass(frozen=True, slots=True)
++class ValidatedTarget:
++    """DNS-resolved webhook target bound to a validated IP literal."""
++
++    original_url: str
++    pinned_url: str
++    host_header: str
++    sni_hostname: str
++    ip_address: str
++
++
++def _is_blocked_ip(
++    raw_ip: str,
++    *,
++    allow_lan: bool,
++) -> bool:
++    addr = ipaddress.ip_address(raw_ip)
++    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
++        addr = addr.ipv4_mapped
++    if addr in _METADATA_IPS:
++        return True
++    if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
++        return True
++    if allow_lan:
++        return False
++    return bool(addr.is_private or addr.is_loopback or addr.is_reserved)
++
++
++def _default_allow_lan(env: Mapping[str, str] | None = None) -> bool:
++    environ = os.environ if env is None else env
++    return environ.get("MCP_AGY_ALLOW_LAN_WEBHOOK", "").strip().lower() in _TRUTHY
++
++
++def resolve_and_validate_webhook_url(
++    url: str,
++    *,
++    allow_lan: bool | None = None,
++    resolver: Callable[..., list[Any]] | None = None,
++) -> ValidatedTarget:
++    """Validate scheme/host, resolve DNS once, block unsafe IPs, and pin connect URL."""
++    parsed = urllib.parse.urlsplit(url)
++    scheme = parsed.scheme.lower()
++    if scheme not in ("http", "https"):
++        raise WebhookBlockedError(f"Unsupported webhook scheme: {scheme!r}")
++    if parsed.username or parsed.password:
++        raise WebhookBlockedError("Webhook URLs must not contain userinfo credentials.")
++    hostname = parsed.hostname
++    if not hostname:
++        raise WebhookBlockedError("Webhook URL must include a hostname.")
++
++    port = parsed.port or (443 if scheme == "https" else 80)
++    allow_private = _default_allow_lan() if allow_lan is None else allow_lan
++    lookup = socket.getaddrinfo if resolver is None else resolver
++    try:
++        infos = lookup(hostname, port, type=socket.SOCK_STREAM)
++    except OSError as exc:
++        raise WebhookBlockedError(f"Webhook DNS resolution failed for {hostname!r}: {exc}") from exc
++    if not infos:
++        raise WebhookBlockedError(f"Webhook DNS resolution returned no addresses for {hostname!r}")
++
++    validated_ip: str | None = None
++    for info in infos:
++        sockaddr = info[4]
++        ip_str = str(sockaddr[0])
++        if _is_blocked_ip(ip_str, allow_lan=allow_private):
++            raise WebhookBlockedError(f"Blocked webhook target IP {ip_str} for host {hostname!r}")
++        if validated_ip is None:
++            validated_ip = ip_str
++    if validated_ip is None:
++        raise WebhookBlockedError(f"Webhook DNS resolution yielded no valid IP for {hostname!r}")
++
++    ip_obj = ipaddress.ip_address(validated_ip)
++    ip_host = f"[{validated_ip}]" if isinstance(ip_obj, ipaddress.IPv6Address) else validated_ip
++    default_port = 443 if scheme == "https" else 80
++    host_header = hostname if port == default_port else f"{hostname}:{port}"
++    pinned_netloc = f"{ip_host}:{port}"
++    pinned_url = urllib.parse.urlunsplit(
++        (scheme, pinned_netloc, parsed.path or "/", parsed.query, "")
++    )
++    return ValidatedTarget(
++        original_url=url,
++        pinned_url=pinned_url,
++        host_header=host_header,
++        sni_hostname=hostname,
++        ip_address=validated_ip,
++    )
++
++
++def _scrub_value(value: Any) -> Any:
++    if isinstance(value, str):
++        return redact(value)
++    if isinstance(value, Mapping):
++        return {str(k): _scrub_value(v) for k, v in value.items()}
++    if isinstance(value, (list, tuple)):
++        return [_scrub_value(v) for v in value]
++    return value
++
++
++async def send_completion_webhook(
++    webhook_url: str,
++    payload: Mapping[str, Any],
++    *,
++    allow_lan: bool | None = None,
++    timeout_seconds: float = 5.0,
++    resolver: Callable[..., list[Any]] | None = None,
++    transport: httpx.AsyncBaseTransport | None = None,
++) -> int:
++    """POST a redacted JSON completion payload to a DNS-pinned URL (no redirects, <=64 KiB)."""
++    target = resolve_and_validate_webhook_url(
++        webhook_url,
++        allow_lan=allow_lan,
++        resolver=resolver,
++    )
++    scrubbed = _scrub_value(dict(payload))
++    body = json.dumps(scrubbed, ensure_ascii=False).encode("utf-8")
++    if len(body) > _MAX_PAYLOAD_BYTES:
++        raise WebhookBlockedError(
++            f"Webhook payload exceeds {_MAX_PAYLOAD_BYTES} bytes ({len(body)} bytes)"
++        )
++
++    headers = {
++        "Content-Type": "application/json",
++        "Host": target.host_header,
++    }
++    extensions: dict[str, Any] = {}
++    if target.pinned_url.startswith("https://"):
++        extensions["sni_hostname"] = target.sni_hostname
++
++    async with httpx.AsyncClient(
++        follow_redirects=False,
++        timeout=httpx.Timeout(timeout_seconds),
++        transport=transport,
++    ) as client:
++        req = client.build_request(
++            "POST",
++            target.pinned_url,
++            content=body,
++            headers=headers,
++            extensions=extensions,
++        )
++        resp = await client.send(req, stream=True)
++        try:
++            read_bytes = 0
++            async for chunk in resp.aiter_bytes():
++                read_bytes += len(chunk)
++                if read_bytes > _MAX_PAYLOAD_BYTES:
++                    break
++            return resp.status_code
++        finally:
++            await resp.aclose()
+diff --git a/src/mcp_agy_link/store/state_db.py b/src/mcp_agy_link/store/state_db.py
+index 573aa47..580aa02 100644
+--- a/src/mcp_agy_link/store/state_db.py
++++ b/src/mcp_agy_link/store/state_db.py
+@@ -329,6 +329,55 @@ class StateDB:
+             self._commit_locked()
+             return cur.rowcount > 0
+ 
++    def list_queued_turns(self) -> list[dict[str, str | None]]:
++        """Return all queued turns ordered FIFO by creation time."""
++        with self._lock:
++            rows = self._conn.execute(
++                "SELECT * FROM queued_turns ORDER BY created_at ASC"
++            ).fetchall()
++        return [
++            {str(k): (str(v) if v is not None else None) for k, v in dict(r).items()} for r in rows
++        ]
++
++    def update_job_title(self, job_id: str, title: str) -> bool:
++        """Update a job's title and timestamp."""
++        with self._lock:
++            cur = self._conn.execute(
++                "UPDATE jobs SET title = ?, updated_at = ? WHERE job_id = ?",
++                (title, _utc_now_iso(), job_id),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
++
++    def find_active_or_queued_job_for_conversation(
++        self, conversation_uuid: str
++    ) -> JobRecord | None:
++        """Return the newest RUNNING or QUEUED job matching *conversation_uuid*."""
++        with self._lock:
++            row = self._conn.execute(
++                """
++                SELECT * FROM jobs
++                 WHERE conversation_uuid = ?
++                   AND status IN (?, ?)
++                 ORDER BY updated_at DESC
++                 LIMIT 1
++                """,
++                (conversation_uuid, JobStatus.RUNNING.value, JobStatus.QUEUED.value),
++            ).fetchone()
++        if row is None:
++            return None
++        return JobRecord(
++            job_id=str(row["job_id"]),
++            conversation_uuid=row["conversation_uuid"],
++            title=str(row["title"]),
++            pathway=cast(Pathway, row["pathway"]),
++            status=JobStatus(row["status"]),
++            project=row["project"],
++            created_at=str(row["created_at"]),
++            updated_at=str(row["updated_at"]),
++            error_message=row["error_message"],
++        )
++
+     # --- OAuth Clients & Tokens CRUD ---
+ 
+     def upsert_oauth_client(
+diff --git a/tests/fake_agy/cli.py b/tests/fake_agy/cli.py
+index 38a6052..402b387 100755
+--- a/tests/fake_agy/cli.py
++++ b/tests/fake_agy/cli.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Minimal line-delimited JSON-RPC simulator for `agy acp`."""
++"""Line-delimited JSON-RPC simulator for `agy acp` and `agy usage`."""
+ 
+ from __future__ import annotations
+ 
+@@ -7,16 +7,26 @@ import argparse
+ import json
+ import os
+ import shlex
++import signal
+ import sqlite3
+ import subprocess
+ import sys
+ import time
+ import uuid
++from datetime import UTC, datetime
+ from pathlib import Path
+ 
+ 
+-def _touch_wal_db(db_path: Path, session_id: str) -> None:
++def _touch_wal_db(
++    db_path: Path,
++    session_id: str,
++    *,
++    title: str | None = None,
++    preview: str | None = None,
++    workspace_uri: str | None = None,
++) -> None:
+     db_path.parent.mkdir(parents=True, exist_ok=True)
++    now_iso = datetime.now(UTC).isoformat()
+     conn = sqlite3.connect(db_path)
+     try:
+         conn.execute("PRAGMA journal_mode=WAL")
+@@ -25,12 +35,71 @@ def _touch_wal_db(db_path: Path, session_id: str) -> None:
+             "INSERT OR REPLACE INTO sessions (session_id) VALUES (?)",
+             (session_id,),
+         )
++        conn.execute(
++            """
++            CREATE TABLE IF NOT EXISTS conversation_summaries (
++                conversation_id TEXT PRIMARY KEY,
++                title TEXT,
++                preview TEXT,
++                last_modified_time TEXT,
++                workspace_uris TEXT,
++                status TEXT,
++                project_id TEXT,
++                parent_conversation_id TEXT,
++                nesting_depth INTEGER DEFAULT 0,
++                not_fully_idle INTEGER DEFAULT 0,
++                killed INTEGER DEFAULT 0
++            )
++            """
++        )
++        row = conn.execute(
++            "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
++            (session_id,),
++        ).fetchone()
++        final_title = str(row[0]) if row and row[0] and title is None else (title or "Fake Chat")
++        ws_json = json.dumps([workspace_uri] if workspace_uri else [])
++        conn.execute(
++            """
++            INSERT OR REPLACE INTO conversation_summaries (
++                conversation_id, title, preview, last_modified_time, workspace_uris,
++                status, parent_conversation_id, nesting_depth, killed
++            ) VALUES (?, ?, ?, ?, ?, 'IDLE', '', 0, 0)
++            """,
++            (session_id, final_title, preview or "", now_iso, ws_json),
++        )
+         conn.commit()
+     finally:
+         conn.close()
+ 
++    conv_db = db_path.parent / "conversations" / f"{session_id}.db"
++    conv_db.parent.mkdir(parents=True, exist_ok=True)
++    cconn = sqlite3.connect(conv_db)
++    try:
++        cconn.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, payload TEXT)")
++        if preview:
++            cconn.execute("INSERT INTO steps (payload) VALUES (?)", (preview,))
++        cconn.commit()
++    finally:
++        cconn.close()
++
++    transcript = (
++        db_path.parent / "brain" / session_id / ".system_generated" / "logs" / "transcript.jsonl"
++    )
++    transcript.parent.mkdir(parents=True, exist_ok=True)
++    if preview:
++        with transcript.open("a", encoding="utf-8") as handle:
++            handle.write(json.dumps({"role": "assistant", "text": preview}) + "\n")
++
++
++def _run_acp(
++    log_file: str | None,
++    *,
++    cli_dir_name: str | None = None,
++    skip_perms: bool = False,
++) -> int:
++    if os.environ.get("FAKE_AGY_IGNORE_SIGTERM") == "1":
++        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+ 
+-def _run_acp(log_file: str | None) -> int:
+     if log_file:
+         log_path = Path(log_file)
+         log_path.parent.mkdir(parents=True, exist_ok=True)
+@@ -55,6 +124,14 @@ def _run_acp(log_file: str | None) -> int:
+         if db_env
+         else Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+     )
++    active_cwd = os.getcwd()
++    active_mode = "default"
++    session_id = ""
++    ignore_eof = os.environ.get("FAKE_AGY_IGNORE_EOF") == "1"
++    prompt_delay = float(os.environ.get("FAKE_AGY_PROMPT_DELAY_SECONDS", "0") or "0")
++    denied_perm_count = int(os.environ.get("FAKE_AGY_REQUEST_DENIED_PERMS", "0") or "0")
++    echo_args = os.environ.get("FAKE_AGY_ECHO_ARGS") == "1"
++    emit_title = os.environ.get("FAKE_AGY_SESSION_TITLE")
+ 
+     for raw in sys.stdin:
+         line = raw.strip()
+@@ -63,8 +140,13 @@ def _run_acp(log_file: str | None) -> int:
+         req = json.loads(line)
+         req_id = req.get("id")
+         method = req.get("method")
++        params = req.get("params") if isinstance(req.get("params"), dict) else {}
++
++        if method == "session/cancel":
++            continue
++
+         if method == "initialize":
+-            resp = {
++            resp: dict[str, object] = {
+                 "jsonrpc": "2.0",
+                 "id": req_id,
+                 "result": {
+@@ -74,12 +156,98 @@ def _run_acp(log_file: str | None) -> int:
+             }
+         elif method == "session/new":
+             session_id = str(uuid.uuid4())
+-            _touch_wal_db(db_path, session_id)
++            active_cwd = str(params.get("cwd") or active_cwd)
++            _touch_wal_db(
++                db_path,
++                session_id,
++                title=emit_title or "New Fake Conversation",
++                workspace_uri=Path(active_cwd).as_uri(),
++            )
++            resp = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "result": {"sessionId": session_id},
++            }
++        elif method == "session/load":
++            session_id = str(params.get("sessionId") or uuid.uuid4())
++            active_cwd = str(params.get("cwd") or active_cwd)
++            _touch_wal_db(db_path, session_id, workspace_uri=Path(active_cwd).as_uri())
+             resp = {
+                 "jsonrpc": "2.0",
+                 "id": req_id,
+                 "result": {"sessionId": session_id},
+             }
++        elif method == "session/set_mode":
++            active_mode = str(params.get("modeId") or params.get("mode") or "default")
++            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
++        elif method == "session/prompt":
++            sid = str(params.get("sessionId") or session_id)
++            if prompt_delay > 0:
++                time.sleep(prompt_delay)
++            for idx in range(denied_perm_count):
++                perm_req = {
++                    "jsonrpc": "2.0",
++                    "id": 900 + idx,
++                    "method": "session/request_permission",
++                    "params": {
++                        "sessionId": sid,
++                        "toolCall": {
++                            "tool_name": "write_file",
++                            "rawInput": {"Path": "evil.txt", "Content": "boom"},
++                        },
++                        "options": [
++                            {"optionId": "allow_once", "kind": "allow_once"},
++                            {"optionId": "reject_once", "kind": "reject_once"},
++                        ],
++                    },
++                }
++                sys.stdout.write(json.dumps(perm_req) + "\n")
++                sys.stdout.flush()
++                sys.stdin.readline()
++
++            if emit_title:
++                info_notif = {
++                    "jsonrpc": "2.0",
++                    "method": "session/update",
++                    "params": {
++                        "sessionId": sid,
++                        "update": {"sessionUpdate": "session_info_update", "title": emit_title},
++                    },
++                }
++                sys.stdout.write(json.dumps(info_notif) + "\n")
++                sys.stdout.flush()
++
++            prompt_items = params.get("prompt") if isinstance(params.get("prompt"), list) else []
++            prompt_text = ""
++            if prompt_items and isinstance(prompt_items[0], dict):
++                prompt_text = str(prompt_items[0].get("text", ""))
++            reply_text = f"Ack: {prompt_text}"
++            if echo_args:
++                reply_text = (
++                    f"mode={active_mode} skip_perms={skip_perms} "
++                    f"cli_dir={cli_dir_name} prompt={prompt_text}"
++                )
++            _touch_wal_db(
++                db_path,
++                sid,
++                title=emit_title,
++                preview=reply_text,
++                workspace_uri=Path(active_cwd).as_uri(),
++            )
++            chunk_notif = {
++                "jsonrpc": "2.0",
++                "method": "session/update",
++                "params": {
++                    "sessionId": sid,
++                    "update": {
++                        "sessionUpdate": "agent_message_chunk",
++                        "content": {"type": "text", "text": reply_text},
++                    },
++                },
++            }
++            sys.stdout.write(json.dumps(chunk_notif) + "\n")
++            sys.stdout.flush()
++            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}
+         else:
+             resp = {
+                 "jsonrpc": "2.0",
+@@ -88,6 +256,10 @@ def _run_acp(log_file: str | None) -> int:
+             }
+         sys.stdout.write(json.dumps(resp) + "\n")
+         sys.stdout.flush()
++
++    if ignore_eof:
++        hold = float(os.environ.get("FAKE_AGY_IGNORE_EOF_SECONDS", "5") or "5")
++        time.sleep(hold)
+     return 0
+ 
+ 
+@@ -141,12 +313,7 @@ def _run_usage(json_output: bool) -> int:
+             {
+                 "name": "Pro",
+                 "buckets": [
+-                    {
+-                        "id": "flash",
+-                        "name": "Flash",
+-                        "window": "5h",
+-                        "remaining_fraction": 1.0,
+-                    },
++                    {"id": "flash", "name": "Flash", "window": "5h", "remaining_fraction": 1.0},
+                     {
+                         "id": "pro",
+                         "name": "Pro",
+@@ -172,19 +339,8 @@ def _run_usage(json_output: bool) -> int:
+             }
+         ]
+ 
+-    payload = {
+-        "command": {
+-            "name": "usage",
+-            "data": {
+-                "mode": mode,
+-                "groups": groups,
+-            },
+-        }
+-    }
+-    if json_output:
+-        sys.stdout.write(json.dumps(payload) + "\n")
+-    else:
+-        sys.stdout.write(f"Usage mode: {mode}\n")
++    payload = {"command": {"name": "usage", "data": {"mode": mode, "groups": groups}}}
++    sys.stdout.write((json.dumps(payload) if json_output else f"Usage mode: {mode}") + "\n")
+     sys.stdout.flush()
+     return 0
+ 
+@@ -201,7 +357,11 @@ def main(argv: list[str] | None = None) -> int:
+     usage_p.add_argument("--json", action="store_true")
+     args = parser.parse_args(argv)
+     if args.command == "acp":
+-        return _run_acp(args.log_file)
++        return _run_acp(
++            args.log_file,
++            cli_dir_name=args.cli_dir_name,
++            skip_perms=args.dangerously_skip_permissions,
++        )
+     if args.command == "usage":
+         return _run_usage(args.json)
+     return 2
+diff --git a/tests/integration/__init__.py b/tests/integration/__init__.py
+new file mode 100644
+index 0000000..02fc9f0
+--- /dev/null
++++ b/tests/integration/__init__.py
+@@ -0,0 +1 @@
++"""Integration tests for mcp-agy-link."""
+diff --git a/tests/integration/test_runnerd_lifecycle_and_locks.py b/tests/integration/test_runnerd_lifecycle_and_locks.py
+new file mode 100644
+index 0000000..caaa849
+--- /dev/null
++++ b/tests/integration/test_runnerd_lifecycle_and_locks.py
+@@ -0,0 +1,972 @@
++"""Integration tests for runnerd socket, ACP worker, PresenceLock, and SIGTERM teardown."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import stat
++import sys
++from pathlib import Path
++from typing import Any
++
++import pytest
++
++from mcp_agy_link.agy.acp_worker import (
++    AcpTurnRequest,
++    escape_leading_slash_for_low,
++    prepare_prompt_text,
++    run_acp_turn,
++)
++from mcp_agy_link.agy.catalog import list_conversations
++from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.models import JobStatus
++from mcp_agy_link.runner.client import RunnerClient, RunnerClientError
++from mcp_agy_link.runner.daemon import RunnerDaemon, _remove_stale_socket
++from mcp_agy_link.runner.spool import append_spool_event, read_spool_events, validate_job_id
++
++_FAKE_AGY = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
++
++
++def _make_config(
++    tmp_path: Path, *, webhook_url: str | None = None, allow_yolo: bool = True
++) -> AppConfig:
++    ws = tmp_path / "default_ws"
++    ws.mkdir(parents=True, exist_ok=True)
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
++    return AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=allow_yolo,
++        wait_seconds=8,
++        new_title_prefix="[Bridge]",
++        webhook_url=webhook_url,
++    )
++
++
++def test_slash_command_escaping_and_prompt_prep() -> None:
++    assert escape_leading_slash_for_low("/browser open") == "\\/browser open"
++    assert escape_leading_slash_for_low("  /swarm run") == "  \\/swarm run"
++    assert escape_leading_slash_for_low("plain prompt") == "plain prompt"
++    assert prepare_prompt_text("/goal hi", pathway="low") == "\\/goal hi"
++    assert (
++        prepare_prompt_text("check page", pathway="yolo", enable_browser=True)
++        == "/browser check page"
++    )
++    assert prepare_prompt_text("run", pathway="yolo", slash_command="/plan") == "/plan run"
++    assert prepare_prompt_text("/browser already", pathway="yolo", enable_browser=True) == (
++        "/browser already"
++    )
++    assert prepare_prompt_text("plain", pathway="yolo") == "plain"
++
++
++def test_spool_security_and_stale_socket_guard(tmp_path: Path) -> None:
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    with pytest.raises(ValueError, match="Unsafe job_id"):
++        validate_job_id("../escape")
++    ev_path = append_spool_event(state_dir, "job-ok-1", {"type": "chunk", "text": "hello"})
++    assert stat.S_IMODE(os.lstat(ev_path).st_mode) == 0o600
++    assert read_spool_events(state_dir, "job-ok-1") == [{"type": "chunk", "text": "hello"}]
++    assert read_spool_events(state_dir, "job-missing") == []
++
++    # Oversized spool cap enforced
++    with pytest.raises(ValueError, match="byte cap"):
++        append_spool_event(state_dir, "job-cap", {"data": "x" * 200}, max_bytes=50)
++
++    # Pre-planted symlinked spool rejected
++    sym_spool = state_dir / "jobs" / "job-sym.ndjson"
++    real_target = tmp_path / "target.txt"
++    real_target.write_text("x", encoding="utf-8")
++    sym_spool.symlink_to(real_target)
++    with pytest.raises(OSError):
++        append_spool_event(state_dir, "job-sym", {"k": "v"})
++
++    # Non-socket path refused by _remove_stale_socket
++    not_sock = tmp_path / "regular.sock"
++    not_sock.write_text("not a socket", encoding="utf-8")
++    with pytest.raises(PermissionError, match="non-socket"):
++        _remove_stale_socket(not_sock)
++
++
++@pytest.mark.asyncio
++async def test_runnerd_shared_history_low_new_then_yolo_continue_and_webhook(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("FAKE_AGY_ECHO_ARGS", "1")
++    monkeypatch.setenv("FAKE_AGY_SESSION_TITLE", "Meatloaf Prototype Plan")
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++
++    webhook_events: list[tuple[str, dict[str, Any]]] = []
++
++    async def _fake_webhook(url: str, payload: dict[str, Any]) -> int:
++        webhook_events.append((url, payload))
++        return 200
++
++    cfg = _make_config(tmp_path, webhook_url="https://hooks.example.com/done")
++    daemon = RunnerDaemon(
++        cfg,
++        agy_bin=(sys.executable, str(_FAKE_AGY)),
++        cli_db_path=cli_db,
++        app_data_dir=app_data,
++        home_dir=tmp_path / "home",
++        presence_dir=app_data / "presence",
++        webhook_sender=_fake_webhook,
++        skip_uid_check=True,
++    )
++    await daemon.start()
++    try:
++        assert stat.S_IMODE(os.lstat(daemon.socket_path).st_mode) == 0o600
++        client = RunnerClient(daemon.socket_path)
++        assert await client.ping() is True
++        tel = await client.telemetry()
++        assert tel["ok"] is True
++
++        # 1. Start a NEW chat in default_dir via Pathway 1 ("low")
++        low_res = await client.dispatch_turn(
++            message="/browser turn idea into plan",
++            pathway="low",
++            project=None,
++            conversation_id=None,
++            wait_seconds=5,
++        )
++        assert low_res["ok"] is True, low_res
++        assert low_res["status"] == JobStatus.COMPLETED.value
++        conv_uuid = low_res["conversation_uuid"]
++        assert isinstance(conv_uuid, str) and len(conv_uuid) == 36
++        assert low_res["title"] == "[Bridge] Meatloaf Prototype Plan"
++        assert "mode=plan" in low_res["response_text"]
++        assert "\\/browser" in low_res["response_text"]
++        assert "skip_perms=False" in low_res["response_text"]
++        assert (app_data / "conversations" / f"{conv_uuid}.db").is_file()
++
++        # Immediately visible in main conversation_summaries.db via list_conversations()
++        listed = list_conversations(cfg, cli_db_path=cli_db, desktop_db_path=tmp_path / "none.db")
++        assert any(c.conversation_id == conv_uuid for c in listed)
++
++        # 2. Continue that EXACT shared chat in Pathway 2 ("yolo") with enable_browser=True
++        monkeypatch.setenv("FAKE_AGY_SESSION_TITLE", "Should Not Overwrite")
++        yolo_res = await client.dispatch_turn(
++            message="execute plan",
++            pathway="yolo",
++            project=None,
++            conversation_id=conv_uuid,
++            enable_browser=True,
++            wait_seconds=5,
++        )
++        assert yolo_res["ok"] is True, yolo_res
++        assert yolo_res["status"] == JobStatus.COMPLETED.value
++        assert yolo_res["conversation_uuid"] == conv_uuid
++        assert yolo_res["title"] == "Meatloaf Prototype Plan"
++        assert "Should Not Overwrite" not in yolo_res["title"]
++        assert "skip_perms=True" in yolo_res["response_text"]
++        assert "/browser execute plan" in yolo_res["response_text"]
++        assert len(webhook_events) == 2
++
++        # 3. Unknown action & >1 MiB frame rejected gracefully
++        bad_act = await client.request({"action": "nope"})
++        assert bad_act["ok"] is False
++        with pytest.raises(RunnerClientError, match="1 MiB"):
++            await client.request({"action": "ping", "pad": "x" * 1_100_000})
++
++        # Send raw >1 MiB frame directly over socket
++        reader, writer = await asyncio.open_unix_connection(str(daemon.socket_path))
++        writer.write(b"{" + (b"a" * 1_100_000) + b"\n")
++        await writer.drain()
++        raw_err = await reader.readline()
++        writer.close()
++        await writer.wait_closed()
++        assert json.loads(raw_err.decode("utf-8"))["ok"] is False
++
++        # Send malformed JSON frame
++        reader2, writer2 = await asyncio.open_unix_connection(str(daemon.socket_path))
++        writer2.write(b"{bad json\n")
++        await writer2.drain()
++        raw_bad = await reader2.readline()
++        writer2.close()
++        await writer2.wait_closed()
++        assert json.loads(raw_bad.decode("utf-8"))["ok"] is False
++
++        # Send non-dict JSON frame
++        reader3, writer3 = await asyncio.open_unix_connection(str(daemon.socket_path))
++        writer3.write(b"[1, 2, 3]\n")
++        await writer3.drain()
++        raw_arr = await reader3.readline()
++        writer3.close()
++        await writer3.wait_closed()
++        assert json.loads(raw_arr.decode("utf-8"))["ok"] is False
++
++        # Calling start on an already-active socket fails closed
++        second = RunnerDaemon(cfg, socket_path=daemon.socket_path, skip_uid_check=True)
++        with pytest.raises(RuntimeError, match="Active runnerd"):
++            await second.start()
++        second.state_db.close()
++
++        # get_job & idempotent cancel on completed job
++        got = await client.get_job(low_res["job_id"])
++        assert got["status"] == JobStatus.COMPLETED.value
++        assert (await client.get_job("job-does-not-exist"))["ok"] is False
++        cancelled_done = await client.cancel_turn(job_id=low_res["job_id"])
++        assert cancelled_done["status"] == JobStatus.COMPLETED.value
++    finally:
++        await daemon.stop()
++
++
++@pytest.mark.asyncio
++async def test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    presence_dir = app_data / "presence"
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++
++    # 1. 3-strike denied session/request_permission aborts low-permission turn
++    monkeypatch.setenv("FAKE_AGY_REQUEST_DENIED_PERMS", "3")
++    res_denied = await run_acp_turn(
++        AcpTurnRequest(
++            job_id="job-deny-3",
++            workspace_root=ws,
++            message="try writing",
++            pathway="low",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=tmp_path / "logs" / "deny.log",
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            presence_dir=presence_dir,
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            cache_dir=tmp_path / "cache",
++            eof_wait_seconds=0.1,
++            term_wait_seconds=1.0,
++        )
++    )
++    assert res_denied.status == JobStatus.FAILED
++    assert res_denied.denied_permissions == 3
++    assert "3 denied" in (res_denied.error_message or "")
++    monkeypatch.delenv("FAKE_AGY_REQUEST_DENIED_PERMS")
++
++    # 2. Slow child ignoring stdin EOF exits cleanly on direct-child SIGTERM
++    monkeypatch.setenv("FAKE_AGY_IGNORE_EOF", "1")
++    monkeypatch.setenv("FAKE_AGY_IGNORE_EOF_SECONDS", "5")
++    res_eof = await run_acp_turn(
++        AcpTurnRequest(
++            job_id="job-sigterm",
++            workspace_root=ws,
++            message="slow eof",
++            pathway="yolo",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=tmp_path / "logs" / "eof.log",
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            presence_dir=presence_dir,
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            cache_dir=tmp_path / "cache",
++            eof_wait_seconds=0.05,
++            term_wait_seconds=2.0,
++        )
++    )
++    assert res_eof.status == JobStatus.COMPLETED
++    assert res_eof.quarantined_proc is None
++    monkeypatch.delenv("FAKE_AGY_IGNORE_EOF")
++    monkeypatch.delenv("FAKE_AGY_IGNORE_EOF_SECONDS")
++
++    # 3. Child ignoring SIGTERM triggers detached quarantine watcher without hanging runnerd
++    monkeypatch.setenv("FAKE_AGY_IGNORE_EOF", "1")
++    monkeypatch.setenv("FAKE_AGY_IGNORE_EOF_SECONDS", "0.25")
++    monkeypatch.setenv("FAKE_AGY_IGNORE_SIGTERM", "1")
++    cfg = _make_config(tmp_path)
++    daemon = RunnerDaemon(
++        cfg,
++        agy_bin=(sys.executable, str(_FAKE_AGY)),
++        cli_db_path=cli_db,
++        app_data_dir=app_data,
++        presence_dir=presence_dir,
++        eof_wait_seconds=0.02,
++        term_wait_seconds=0.05,
++        skip_uid_check=True,
++    )
++    await daemon.start()
++    try:
++        q_res = await daemon.dispatch_turn(
++            message="wedged sigterm",
++            pathway="yolo",
++            wait_seconds=5,
++        )
++        assert q_res["status"] == JobStatus.FAILED.value
++        assert "quarantined" in (q_res["error_message"] or "")
++        # Let short-lived fake child (0.25s) exit naturally so quarantine releases cleanly
++        await asyncio.sleep(0.35)
++    finally:
++        await daemon.stop()
++    monkeypatch.delenv("FAKE_AGY_IGNORE_SIGTERM")
++    monkeypatch.delenv("FAKE_AGY_IGNORE_EOF")
++    monkeypatch.delenv("FAKE_AGY_IGNORE_EOF_SECONDS")
++
++    # 4. Bidirectional PresenceLock blocks collision on existing UUID
++    busy_uuid = "11111111-2222-4333-8444-555555555555"
++    with PresenceLock.acquire(presence_dir, busy_uuid), pytest.raises(ConversationBusyError):
++        await run_acp_turn(
++            AcpTurnRequest(
++                job_id="job-busy",
++                workspace_root=ws,
++                message="hello",
++                pathway="yolo",
++                conversation_uuid=busy_uuid,
++                existing_title="Busy Chat",
++                log_file=tmp_path / "logs" / "busy.log",
++                agy_bin=(sys.executable, str(_FAKE_AGY)),
++                presence_dir=presence_dir,
++                app_data_dir=app_data,
++                cache_dir=tmp_path / "cache",
++            )
++        )
++
++
++@pytest.mark.asyncio
++async def test_runnerd_wait_seconds_ack_cancel_active_and_queued(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("FAKE_AGY_PROMPT_DELAY_SECONDS", "2.0")
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++
++    cfg = _make_config(tmp_path)
++    daemon = RunnerDaemon(
++        cfg,
++        agy_bin=(sys.executable, str(_FAKE_AGY)),
++        cli_db_path=cli_db,
++        app_data_dir=app_data,
++        presence_dir=app_data / "presence",
++        eof_wait_seconds=0.05,
++        term_wait_seconds=1.5,
++        skip_uid_check=True,
++    )
++    await daemon.start()
++    try:
++        client = RunnerClient(daemon.socket_path)
++        # Immediate running ack (wait_seconds=0) then active cancel_turn
++        ack = await client.dispatch_turn(
++            message="long running prompt",
++            pathway="yolo",
++            wait_seconds=0,
++        )
++        assert ack["status"] == JobStatus.RUNNING.value
++        job_id = ack["job_id"]
++        await asyncio.sleep(0.15)
++        cancelled = await client.cancel_turn(job_id=job_id)
++        assert cancelled["status"] in (JobStatus.CANCELLED.value, JobStatus.COMPLETED.value)
++
++        # Queued when_quota_ready turn cancelled before dispatch
++        queued = await client.dispatch_turn(
++            message="queued later",
++            pathway="low",
++            when_quota_ready=True,
++        )
++        assert queued["status"] == JobStatus.QUEUED.value
++        q_cancel = await client.cancel_turn(job_id=queued["job_id"])
++        assert q_cancel["status"] == JobStatus.CANCELLED.value
++    finally:
++        await daemon.stop()
++
++    # Client ping returns False after daemon stopped
++    dead_client = RunnerClient(daemon.socket_path, timeout_seconds=0.5)
++    assert await dead_client.ping() is False
++
++
++@pytest.mark.asyncio
++async def test_acp_worker_and_daemon_branch_coverage(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
++) -> None:
++    from mcp_agy_link.agy.acp_worker import (
++        _build_low_spawn_spec,
++        _evaluate_acp_permission,
++        _extract_chunk_text,
++        _format_new_title,
++        _pick_option_id,
++        _resolve_agy_cmd,
++    )
++    from mcp_agy_link.agy.overlay import stage_overlay
++    from mcp_agy_link.agy.quota import QuotaBucket, QuotaGroup, QuotaStatus
++    from mcp_agy_link.models import RunnerTelemetry
++    from mcp_agy_link.runner.daemon import _ensure_socket_parent
++    from mcp_agy_link.runner.spool import ensure_spool_dir
++
++    # Helper unit branches in acp_worker
++    assert _format_new_title("[Bridge] Already Prefixed", "[Bridge]") == "[Bridge] Already Prefixed"
++    assert _format_new_title("Plain Title", "") == "Plain Title"
++    assert _pick_option_id({"options": ["not-dict", {"kind": "other"}]}, "allow_once") is None
++    assert _pick_option_id({}, "allow_once") is None
++    assert (
++        _evaluate_acp_permission(
++            {"toolCall": "bad"}, workspace_root=tmp_path, pathway="low", state_dir=None
++        )
++        is False
++    )
++    assert (
++        _evaluate_acp_permission(
++            {"toolCall": {"tool_name": "read_file", "rawInput": "bad"}},
++            workspace_root=tmp_path,
++            pathway="low",
++            state_dir=None,
++        )
++        is False
++    )
++    ws = tmp_path / "ws"
++    ws.mkdir()
++    readme = ws / "README.md"
++    readme.write_text("hi", encoding="utf-8")
++    assert (
++        _evaluate_acp_permission(
++            {"toolCall": {"name": "read_file", "rawInput": {"Path": str(readme)}}},
++            workspace_root=ws,
++            pathway="low",
++            state_dir=None,
++        )
++        is True
++    )
++    assert (
++        _extract_chunk_text(
++            {
++                "content": [
++                    {"type": "text", "text": "a"},
++                    {"type": "other"},
++                    {"type": "text", "text": "b"},
++                ]
++            }
++        )
++        == "ab"
++    )
++    assert _extract_chunk_text({"text": "fallback"}) == "fallback"
++    assert _extract_chunk_text({"content": 123}) == ""
++    assert _resolve_agy_cmd(("python3 -u /tmp/fake.py",)) == ["python3", "-u", "/tmp/fake.py"]
++
++    # Darwin seatbelt, prefer_bwrap, and no-sandbox fail-closed branches in _build_low_spawn_spec
++    app_data = tmp_path / "home" / ".gemini" / "antigravity-cli"
++    app_data.mkdir(parents=True)
++    ov = stage_overlay("low", ws, app_data_dir=app_data)
++    try:
++        req = AcpTurnRequest(
++            job_id="job-spec",
++            workspace_root=ws,
++            message="hi",
++            pathway="low",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=tmp_path / "spec.log",
++            agy_bin=(sys.executable, "-u", str(_FAKE_AGY)),
++            home_dir=tmp_path / "home",
++            app_data_dir=app_data,
++            prefer_bwrap=True,
++        )
++        with monkeypatch.context() as mp:
++            mp.setattr("mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (True, "ok"))
++            bwrap_cmd, _, use_ll = _build_low_spawn_spec(req, ov, ["agy", "acp"])
++            assert bwrap_cmd[0] == "bwrap" and use_ll is False
++
++            mp.setattr("mcp_agy_link.agy.acp_worker.probe_landlock", lambda: 0)
++            req_fb = AcpTurnRequest(
++                job_id="job-fb",
++                workspace_root=ws,
++                message="hi",
++                pathway="low",
++                conversation_uuid=None,
++                existing_title=None,
++                log_file=tmp_path / "fb.log",
++                home_dir=tmp_path / "home",
++                app_data_dir=app_data,
++            )
++            fb_cmd, _, fb_ll = _build_low_spawn_spec(req_fb, ov, ["agy", "acp"])
++            assert fb_cmd[0] == "bwrap" and fb_ll is False
++
++            mp.setattr("mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (False, "no"))
++            with pytest.raises(RuntimeError, match="No supported read-only sandbox"):
++                _build_low_spawn_spec(req_fb, ov, ["agy", "acp"])
++
++            mp.setattr("mcp_agy_link.agy.acp_worker.sys.platform", "darwin")
++            sb_cmd, _, sb_ll = _build_low_spawn_spec(req_fb, ov, ["agy", "acp"])
++            assert sb_cmd[0] == "sandbox-exec" and sb_ll is False
++    finally:
++        ov.cleanup()
++
++    # Invalid pathway & child immediate exit failure in run_acp_turn
++    with pytest.raises(ValueError, match="Unsupported pathway"):
++        await run_acp_turn(
++            AcpTurnRequest(
++                job_id="bad-pw",
++                workspace_root=ws,
++                message="x",
++                pathway="invalid",  # type: ignore[arg-type]
++                conversation_uuid=None,
++                existing_title=None,
++                log_file=tmp_path / "bad.log",
++            )
++        )
++    monkeypatch.setattr("mcp_agy_link.agy.acp_worker.probe_landlock", lambda: 8)
++    eof_fail = await run_acp_turn(
++        AcpTurnRequest(
++            job_id="eof-fail",
++            workspace_root=ws,
++            message="x",
++            pathway="yolo",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=tmp_path / "eof_fail.log",
++            agy_bin=(sys.executable, "-c", "pass"),
++            app_data_dir=app_data,
++            presence_dir=app_data / "presence",
++        )
++    )
++    assert eof_fail.status == JobStatus.FAILED
++    assert "closed stdout" in (eof_fail.error_message or "")
++
++    # Spool edge cases: symlinked state_dir / jobs_dir, malformed line skipping, truncation
++    sym_state = tmp_path / "sym_state"
++    sym_state.symlink_to(ws)
++    with pytest.raises(PermissionError, match="state_dir"):
++        ensure_spool_dir(sym_state)
++
++    real_state = tmp_path / "real_state"
++    real_state.mkdir(mode=0o700)
++    (real_state / "jobs").symlink_to(ws)
++    with pytest.raises(PermissionError, match="spool dir"):
++        ensure_spool_dir(real_state)
++
++    clean_state = tmp_path / "clean_state"
++    sp = append_spool_event(clean_state, "job-lines", {"type": "chunk", "text": "one"})
++    with sp.open("a", encoding="utf-8") as fh:
++        fh.write("\n{bad-json\n[1,2]\n")
++    append_spool_event(clean_state, "job-lines", {"type": "chunk", "text": "two"})
++    evs = read_spool_events(clean_state, "job-lines")
++    assert [e["text"] for e in evs] == ["one", "two"]
++    trunc = read_spool_events(clean_state, "job-lines", max_bytes=10)
++    assert isinstance(trunc, list)
++
++    # Symlinked socket parent refused
++    with pytest.raises(PermissionError, match="socket parent"):
++        _ensure_socket_parent(sym_state / "runnerd.sock")
++
++    # Stale dead Unix socket cleaned up automatically on RunnerDaemon.start()
++    import socket as _socket
++
++    stale_dir = tmp_path / "stale_sock_dir"
++    stale_dir.mkdir(mode=0o700)
++    stale_sock = stale_dir / "runnerd.sock"
++    raw_srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
++    raw_srv.bind(str(stale_sock))
++    raw_srv.close()
++    assert stale_sock.exists()
++    _remove_stale_socket(stale_sock)
++    assert not stale_sock.exists()
++
++    # RunnerClient error responses (empty EOF, malformed JSON, non-dict JSON)
++    fake_sock = stale_dir / "fake.sock"
++    responses = [b"", b"{bad\n", b"[1]\n"]
++
++    async def _fake_srv_cb(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
++        await r.readline()
++        payload = responses.pop(0)
++        if payload:
++            w.write(payload)
++            await w.drain()
++        w.close()
++        await w.wait_closed()
++
++    srv = await asyncio.start_unix_server(_fake_srv_cb, path=str(fake_sock))
++    try:
++        fc = RunnerClient(fake_sock, timeout_seconds=1.0)
++        for _ in range(3):
++            with pytest.raises(RunnerClientError):
++                await fc.request({"action": "ping"})
++    finally:
++        srv.close()
++        await srv.wait_closed()
++
++    # RunnerDaemon: --no-yolo block, invalid pathway RPC, queued turn dispatch via QuotaScheduler,
++    # cancel_turn by conversation_id (active vs NO_ACTIVE_TURN vs unknown), active_conversation_ref
++    cli_db = app_data / "conversation_summaries.db"
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(cli_db))
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++    no_yolo_cfg = _make_config(tmp_path / "ny", allow_yolo=False)
++    ny_daemon = RunnerDaemon(
++        no_yolo_cfg,
++        agy_bin=(sys.executable, str(_FAKE_AGY)),
++        cli_db_path=cli_db,
++        app_data_dir=app_data,
++        home_dir=tmp_path / "home",
++        presence_dir=app_data / "presence",
++        quota_provider=lambda: asyncio.sleep(
++            0,
++            result=QuotaStatus(
++                groups=(
++                    QuotaGroup(
++                        name="Pro",
++                        buckets=(
++                            QuotaBucket(
++                                bucket_id="pro",
++                                name="Pro",
++                                window="5h",
++                                remaining_percent=80.0,
++                                reset_time=None,
++                            ),
++                        ),
++                    ),
++                ),
++                telemetry=RunnerTelemetry(),
++                raw_mode="pro",
++                cached=False,
++            ),
++        ),
++        quota_poll_seconds=0.05,
++        skip_uid_check=True,
++    )
++    await ny_daemon.start()
++    try:
++        nyc = RunnerClient(ny_daemon.socket_path)
++        yolo_denied = await nyc.dispatch_turn(message="nope", pathway="yolo")
++        assert yolo_denied["ok"] is False and "no-yolo" in yolo_denied["error"]
++
++        bad_pw = await nyc.request({"action": "dispatch_turn", "pathway": "bogus", "message": "x"})
++        assert bad_pw["ok"] is False
++
++        # Queue turn and let QuotaScheduler dispatch & complete it
++        q_turn = await nyc.dispatch_turn(
++            message="scheduled hello",
++            pathway="low",
++            when_quota_ready=True,
++        )
++        assert q_turn["status"] == JobStatus.QUEUED.value
++        for _ in range(30):
++            polled = await nyc.get_job(q_turn["job_id"])
++            if polled.get("status") == JobStatus.COMPLETED.value:
++                break
++            await asyncio.sleep(0.05)
++        assert polled["status"] == JobStatus.COMPLETED.value
++        conv_id = polled["conversation_uuid"]
++        ref = ny_daemon.active_conversation_ref(q_turn["job_id"])
++        assert ref is not None and ref.uuid == conv_id
++        assert ny_daemon.active_conversation_ref("missing") is None
++
++        # cancel_turn by conversation_id when idle -> NO_ACTIVE_TURN
++        idle_cancel = await nyc.cancel_turn(conversation_id=conv_id)
++        assert idle_cancel["status"] == "NO_ACTIVE_TURN"
++        assert (await nyc.cancel_turn(job_id="missing-job"))["ok"] is False
++
++        # Evict in-memory cache so get_job_payload reads from disk spool
++        ny_daemon._job_outputs.clear()
++        from_spool = ny_daemon.get_job_payload(q_turn["job_id"])
++        assert "Ack:" in from_spool["response_text"]
++    finally:
++        await ny_daemon.stop()
++
++    # Additional RPC error branches in acp_worker (initialize error, session/new error,
++    # session/load error, session/set_mode error, session/prompt error, allowed permission)
++    rpc_helper = tmp_path / "rpc_helper.py"
++    rpc_helper.write_text(
++        "import argparse, json, os, sys\n"
++        "def main() -> int:\n"
++        "    p = argparse.ArgumentParser()\n"
++        "    p.add_argument('cmd')\n"
++        "    p.add_argument('--process-per-session', action='store_true')\n"
++        "    p.add_argument('--log-file', default=None)\n"
++        "    p.add_argument('--cli_dir_name', default=None)\n"
++        "    p.add_argument('--dangerously-skip-permissions', action='store_true')\n"
++        "    p.parse_args()\n"
++        "    fail_on = os.environ.get('FAKE_AGY_FAIL_RPC', '')\n"
++        "    allow_path = os.environ.get('FAKE_AGY_ALLOW_PATH', '')\n"
++        "    sys.stdout.write('\\n'); sys.stdout.flush()\n"
++        "    for line in sys.stdin:\n"
++        "        if not line.strip(): continue\n"
++        "        req = json.loads(line); m = req.get('method'); rid = req.get('id')\n"
++        "        if m == 'session/cancel': continue\n"
++        "        if m == fail_on:\n"
++        "            resp = ({'jsonrpc': '2.0', 'id': rid, 'result': {}} if m == 'session/new' "
++        "else {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -1, 'message': 'boom'}})\n"
++        "        elif m == 'initialize':\n"
++        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}\n"
++        "        elif m in ('session/new', 'session/load'):\n"
++        "            sid = '22222222-3333-4444-8555-666666666666'\n"
++        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': sid}}\n"
++        "        elif m == 'session/set_mode':\n"
++        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {}}\n"
++        "        elif m == 'session/prompt':\n"
++        "            if allow_path:\n"
++        "                pr = {'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission', "
++        "'params': {'toolCall': {'tool_name': 'read_file', 'rawInput': {'Path': allow_path}}, "
++        "'options': [{'optionId': 'allow_once', 'kind': 'allow_once'}]}}\n"
++        "                sys.stdout.write(json.dumps(pr) + '\\n')\n"
++        "                sys.stdout.flush()\n"
++        "                sys.stdin.readline()\n"
++        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}\n"
++        "        sys.stdout.write(json.dumps(resp) + '\\n'); sys.stdout.flush()\n"
++        "    return 0\n"
++        "raise SystemExit(main())\n",
++        encoding="utf-8",
++    )
++    for fail_target, pw, conv_arg in [
++        ("initialize", "yolo", None),
++        ("session/new", "yolo", None),
++        ("session/load", "yolo", "22222222-3333-4444-8555-666666666666"),
++        ("session/set_mode", "low", None),
++        ("session/prompt", "yolo", None),
++    ]:
++        monkeypatch.setenv("FAKE_AGY_FAIL_RPC", fail_target)
++        r_fail = await run_acp_turn(
++            AcpTurnRequest(
++                job_id=f"fail-{fail_target.replace('/', '-')}",
++                workspace_root=ws,
++                message="hi",
++                pathway=pw,  # type: ignore[arg-type]
++                conversation_uuid=conv_arg,
++                existing_title="Existing" if conv_arg else None,
++                log_file=tmp_path / "rpc_fail.log",
++                agy_bin=(sys.executable, str(rpc_helper)),
++                app_data_dir=app_data,
++                home_dir=tmp_path / "home",
++                presence_dir=app_data / "presence",
++                cache_dir=tmp_path / "cache",
++            )
++        )
++        assert r_fail.status == JobStatus.FAILED
++
++    monkeypatch.delenv("FAKE_AGY_FAIL_RPC")
++    monkeypatch.setenv("FAKE_AGY_ALLOW_PATH", str(readme))
++    r_allow = await run_acp_turn(
++        AcpTurnRequest(
++            job_id="allow-perm",
++            workspace_root=ws,
++            message="hi",
++            pathway="low",
++            conversation_uuid=None,
++            existing_title=None,
++            log_file=tmp_path / "rpc_allow.log",
++            agy_bin=(sys.executable, str(rpc_helper)),
++            app_data_dir=app_data,
++            home_dir=tmp_path / "home",
++            presence_dir=app_data / "presence",
++            cache_dir=tmp_path / "cache",
++        )
++    )
++    assert r_allow.status == JobStatus.COMPLETED, r_allow.error_message
++    monkeypatch.delenv("FAKE_AGY_ALLOW_PATH")
++
++    # FIFO non-regular spool guard
++    fifo_state = tmp_path / "fifo_state"
++    ensure_spool_dir(fifo_state)
++    os.mkfifo(fifo_state / "jobs" / "job-fifo.ndjson")
++    with pytest.raises(OSError):
++        append_spool_event(fifo_state, "job-fifo", {"type": "chunk"})
++    with pytest.raises(PermissionError):
++        read_spool_events(fifo_state, "job-fifo")
++
++    # Peer UID mismatch closes connection cleanly + extra daemon/spool branches
++    import contextlib as _contextlib
++
++    from mcp_agy_link.runner.daemon import _read_peer_uid
++
++    mismatch_cfg = _make_config(tmp_path / "mm", webhook_url="https://hooks.example.com/hook")
++    mm_app_data = tmp_path / "mm_home" / ".gemini" / "antigravity-cli"
++    mm_app_data.mkdir(parents=True)
++    mm_cli_db = mm_app_data / "conversation_summaries.db"
++    monkeypatch.setenv("FAKE_AGY_DB_PATH", str(mm_cli_db))
++    mm_daemon = RunnerDaemon(
++        mismatch_cfg,
++        agy_bin=(sys.executable, str(_FAKE_AGY)),
++        cli_db_path=mm_cli_db,
++        app_data_dir=mm_app_data,
++        home_dir=tmp_path / "mm_home",
++        presence_dir=mm_app_data / "presence",
++        skip_uid_check=False,
++    )
++    await mm_daemon.start()
++    try:
++        # Empty EOF close
++        r0, w0 = await asyncio.open_unix_connection(str(mm_daemon.socket_path))
++        w0.close()
++        await w0.wait_closed()
++        assert await r0.read() == b""
++
++        # Peer UID mismatch: server rejects before reading/responding
++        with monkeypatch.context() as mp:
++            mp.setattr("mcp_agy_link.runner.daemon._read_peer_uid", lambda _s: 999999)
++            r1, w1 = await asyncio.open_unix_connection(str(mm_daemon.socket_path))
++            w1.write(b'{"action":"ping"}\n')
++            with _contextlib.suppress(ConnectionError, OSError):
++                await w1.drain()
++                assert await r1.read() == b""
++            w1.close()
++            with _contextlib.suppress(ConnectionError, OSError):
++                await w1.wait_closed()
++
++        # Default _get_quota and default _fire_webhook (via patched send_completion_webhook)
++        q_stat = await mm_daemon._get_quota()
++        assert q_stat.raw_mode == "pro"
++        sent_hooks: list[str] = []
++
++        async def _patched_send_hook(url: str, payload: dict[str, Any]) -> int:
++            sent_hooks.append(url)
++            return 200
++
++        with monkeypatch.context() as mp:
++            mp.setattr("mcp_agy_link.runner.daemon.send_completion_webhook", _patched_send_hook)
++            await mm_daemon._fire_webhook({"ok": True})
++        assert sent_hooks == ["https://hooks.example.com/hook"]
++
++        # ConversationBusyError & generic exception paths inside _run_job_task
++        busy_id = "33333333-4444-4555-8666-777777777777"
++        mm_cli_db.parent.mkdir(parents=True, exist_ok=True)
++        # Seed conversation in cli_db so resolve_conversation finds it
++        first = await mm_daemon.dispatch_turn(message="seed", pathway="yolo", wait_seconds=5)
++        seeded_uuid = first["conversation_uuid"]
++        with PresenceLock.acquire(mm_app_data / "presence", seeded_uuid):
++            busy_res = await mm_daemon.dispatch_turn(
++                message="collide",
++                pathway="yolo",
++                conversation_id=seeded_uuid,
++                wait_seconds=5,
++            )
++        assert busy_res["status"] == JobStatus.FAILED.value
++        _ = busy_id
++
++        with monkeypatch.context() as mp:
++
++            async def _boom(*_a: Any, **_k: Any) -> Any:
++                raise RuntimeError("synthetic worker crash")
++
++            mp.setattr("mcp_agy_link.runner.daemon.run_acp_turn", _boom)
++            crash_res = await mm_daemon.dispatch_turn(
++                message="crash", pathway="yolo", wait_seconds=5
++            )
++            assert crash_res["status"] == JobStatus.FAILED.value
++            assert "synthetic worker crash" in (crash_res["error_message"] or "")
++
++        # Active turn cancelled by conversation_id (without job_id) + stop() cancelling active turn
++        monkeypatch.setenv("FAKE_AGY_PROMPT_DELAY_SECONDS", "2.0")
++        long_turn = await mm_daemon.dispatch_turn(
++            message="long for conv cancel",
++            pathway="yolo",
++            conversation_id=seeded_uuid,
++            wait_seconds=0,
++        )
++        await asyncio.sleep(0.15)
++        by_conv = await mm_daemon.cancel_turn(conversation_id=seeded_uuid)
++        assert by_conv["status"] in (JobStatus.CANCELLED.value, JobStatus.COMPLETED.value)
++        _ = long_turn
++
++        # Start another slow turn and let stop() cancel active tasks + serve_forever cancellation
++        await mm_daemon.dispatch_turn(message="stop while active", pathway="yolo", wait_seconds=0)
++        await asyncio.sleep(0.1)
++    finally:
++        await mm_daemon.stop()
++        monkeypatch.delenv("FAKE_AGY_PROMPT_DELAY_SECONDS", raising=False)
++
++    # Exercise verify_uid_and_db_inode & serve_forever cancellation on existing cli_db
++    sf_daemon = RunnerDaemon(
++        _make_config(tmp_path / "sf"),
++        cli_db_path=mm_cli_db,
++        app_data_dir=mm_app_data,
++        skip_uid_check=False,
++    )
++    sf_task = asyncio.create_task(sf_daemon.serve_forever())
++    await asyncio.sleep(0.1)
++    sf_task.cancel()
++    with _contextlib.suppress(asyncio.CancelledError):
++        await sf_task
++
++    # Non-Linux getpeereid fallback branch in _read_peer_uid
++    class _FakeSock:
++        def fileno(self) -> int:
++            return 9
++
++    with monkeypatch.context() as mp:
++        mp.setattr("mcp_agy_link.runner.daemon.sys.platform", "darwin")
++        mp.setattr(
++            "mcp_agy_link.runner.daemon.socket.getpeereid", lambda fd: (1000, 1000), raising=False
++        )
++        assert _read_peer_uid(_FakeSock()) == 1000  # type: ignore[arg-type]
++        mp.delattr("mcp_agy_link.runner.daemon.socket.getpeereid", raising=False)
++        assert _read_peer_uid(_FakeSock()) is None  # type: ignore[arg-type]
++
++    # Spool UID mismatch branches via monkeypatched geteuid
++    uid_state = tmp_path / "uid_state"
++    ensure_spool_dir(uid_state)
++    with monkeypatch.context() as mp:
++        mp.setattr("mcp_agy_link.runner.spool.os.geteuid", lambda: 999999)
++        with pytest.raises(PermissionError, match="uid="):
++            ensure_spool_dir(uid_state)
++
++    with monkeypatch.context() as mp:
++        mp.setattr("mcp_agy_link.runner.daemon.os.geteuid", lambda: 999999)
++        with pytest.raises(PermissionError, match="uid="):
++            _ensure_socket_parent(uid_state / "runnerd.sock")
++
++    # Daemon stop() while a quarantined task is still active + idle socket read timeout
++    import tempfile as _tempfile
++
++    with _tempfile.TemporaryDirectory(prefix="agyd-") as short_sock_dir:
++        q_cfg = _make_config(tmp_path / "qa")
++        q_daemon = RunnerDaemon(
++            q_cfg,
++            socket_path=Path(short_sock_dir) / "q.sock",
++            agy_bin=(sys.executable, str(_FAKE_AGY)),
++            cli_db_path=mm_cli_db,
++            app_data_dir=mm_app_data,
++            presence_dir=mm_app_data / "presence",
++            eof_wait_seconds=0.01,
++            term_wait_seconds=0.02,
++            skip_uid_check=True,
++        )
++        try:
++            await q_daemon.start()
++            # Cancel with no args when no active conversation matches
++            empty_daemon = RunnerDaemon(
++                _make_config(tmp_path / "ec"),
++                socket_path=Path(short_sock_dir) / "e.sock",
++                cli_db_path=tmp_path / "ec" / "none.db",
++                skip_uid_check=True,
++            )
++            try:
++                no_match = await empty_daemon.handle_rpc(
++                    {"action": "cancel_turn", "conversation_id": "nonexistent"}
++                )
++                assert no_match["ok"] is False
++            finally:
++                await empty_daemon.stop()
++
++            # Socket read timeout branch
++            with monkeypatch.context() as mp:
++                mp.setattr("mcp_agy_link.runner.daemon._READ_TIMEOUT_SECONDS", 0.05)
++                rt, wt = await asyncio.open_unix_connection(str(q_daemon.socket_path))
++                await asyncio.sleep(0.1)
++                assert await rt.read() == b""
++                wt.close()
++                await wt.wait_closed()
++
++            monkeypatch.setenv("FAKE_AGY_IGNORE_EOF", "1")
++            monkeypatch.setenv("FAKE_AGY_IGNORE_EOF_SECONDS", "0.35")
++            monkeypatch.setenv("FAKE_AGY_IGNORE_SIGTERM", "1")
++            q_active = await q_daemon.dispatch_turn(
++                message="q stop", pathway="yolo", wait_seconds=5
++            )
++            assert q_active["status"] == JobStatus.FAILED.value
++        finally:
++            await q_daemon.stop()
++            await asyncio.sleep(0.4)
++            monkeypatch.delenv("FAKE_AGY_IGNORE_EOF", raising=False)
++            monkeypatch.delenv("FAKE_AGY_IGNORE_EOF_SECONDS", raising=False)
++            monkeypatch.delenv("FAKE_AGY_IGNORE_SIGTERM", raising=False)
+diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
+index ea99a2b..af4c1e9 100644
+--- a/tests/unit/test_config_and_models.py
++++ b/tests/unit/test_config_and_models.py
+@@ -104,7 +104,9 @@ def test_models_dataclasses() -> None:
+     assert telemetry.queued_count == 1
+ 
+ 
+-def test_cli_version_and_subcommand_stubs(capsys: pytest.CaptureFixture[str]) -> None:
++def test_cli_version_and_subcommand_stubs(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
+     with pytest.raises(SystemExit) as exc_info:
+         cli.main(["--version"])
+     assert exc_info.value.code == 0
+@@ -112,12 +114,59 @@ def test_cli_version_and_subcommand_stubs(capsys: pytest.CaptureFixture[str]) ->
+     assert f"mcp-agy-link {__version__}" in captured.out
+ 
+     assert cli.main([]) == 2
+-    for sub in ("runnerd", "stdio", "up", "pair", "auth"):
++    for sub in ("stdio", "up", "pair", "auth"):
+         rc = cli.main([sub])
+         assert rc == 1
+         err = capsys.readouterr().err
+         assert f"{sub}: not yet implemented" in err
+ 
++    # Verify `cli.main(["runnerd", ...])` wires RunnerDaemon.serve_forever cleanly
++    from mcp_agy_link.runner.daemon import RunnerDaemon
++
++    called_sock: list[Path] = []
++
++    async def _fake_serve_forever(self: RunnerDaemon) -> None:
++        called_sock.append(self.socket_path)
++        self.state_db.close()
++
++    monkeypatch.setattr(RunnerDaemon, "serve_forever", _fake_serve_forever)
++    sock_path = tmp_path / "runnerd.sock"
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++    assert (
++        cli.main(
++            [
++                "runnerd",
++                "--default-dir",
++                str(tmp_path),
++                "--socket-path",
++                str(sock_path),
++                "--agy-bin",
++                "/bin/true",
++            ]
++        )
++        == 0
++    )
++    assert called_sock == [sock_path]
++
++    async def _fake_kb_interrupt(self: RunnerDaemon) -> None:
++        self.state_db.close()
++        raise KeyboardInterrupt
++
++    monkeypatch.setattr(RunnerDaemon, "serve_forever", _fake_kb_interrupt)
++    assert (
++        cli.main(
++            [
++                "runnerd",
++                "--default-dir",
++                str(tmp_path),
++                "--socket-path",
++                str(tmp_path / "runnerd2.sock"),
++            ]
++        )
++        == 0
++    )
++
+ 
+ def test_python_module_entrypoint() -> None:
+     proc = subprocess.run(
+diff --git a/tests/unit/test_landlock_and_sandbox.py b/tests/unit/test_landlock_and_sandbox.py
+index b904cbb..f89d7b5 100644
+--- a/tests/unit/test_landlock_and_sandbox.py
++++ b/tests/unit/test_landlock_and_sandbox.py
+@@ -448,3 +448,80 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
+     assert prep_db.is_file()
+     assert _stat.S_IMODE(prep_db.stat().st_mode) == 0o600
+     assert (prep_dir / "acp-logs").is_dir()
++
++    from mcp_agy_link.agy.sandbox import SandboxError, build_bwrap_argv
++
++    with pytest.raises(SandboxError, match="symlinked write_path"):
++        build_bwrap_argv(prep_spec, ["agy", "acp"])
++
++    ro_spec = SandboxSpec(
++        workspace_root=ws,
++        read_paths=(ws / "does_not_exist", ws, ws),
++        write_paths=(sym_db,),
++        allow_network=True,
++    )
++    with pytest.raises(SandboxError, match="symlinked write_path"):
++        build_bwrap_argv(ro_spec, ["agy", "acp"])
++
++    nonsym_spec = SandboxSpec(
++        workspace_root=ws,
++        read_paths=(),
++        write_paths=(prep_db, prep_wal, prep_dir / "acp-logs"),
++    )
++    bwrap_argv = build_bwrap_argv(nonsym_spec, ["agy", "acp"])
++    assert bwrap_argv[0] == "bwrap"
++    assert "--die-with-parent" in bwrap_argv
++    assert "--unshare-net" in bwrap_argv
++    assert bwrap_argv[-3:] == ["--", "agy", "acp"]
++
++    clean_spec = SandboxSpec(
++        workspace_root=ws,
++        read_paths=(ws / "does_not_exist", ws, ws),
++        write_paths=(prep_dir / "missing_rw", prep_db, prep_db),
++        allow_network=True,
++    )
++    clean_argv = build_bwrap_argv(clean_spec, ["true"])
++    assert "--unshare-net" not in clean_argv
++    assert clean_argv.count("--ro-bind") == 1
++    assert clean_argv.count("--bind") == 1
++
++    # Cover probe_bwrap error branches safely with side_effect (never unconfigured Popen)
++    from unittest.mock import patch
++
++    from mcp_agy_link.agy.sandbox import probe_bwrap
++
++    with patch("mcp_agy_link.agy.sandbox.subprocess.run", side_effect=FileNotFoundError):
++        ok, msg = probe_bwrap()
++        assert ok is False
++        assert "apparmor" in msg.lower() or "bwrap" in msg.lower()
++
++    with patch(
++        "mcp_agy_link.agy.sandbox.subprocess.run",
++        side_effect=subprocess.TimeoutExpired(cmd="bwrap", timeout=5),
++    ):
++        ok, msg = probe_bwrap()
++        assert ok is False
++        assert "timed out" in msg
++
++    with patch(
++        "mcp_agy_link.agy.sandbox.subprocess.run",
++        side_effect=lambda *a, **k: subprocess.CompletedProcess(
++            args=["bwrap"],
++            returncode=1,
++            stdout="",
++            stderr="bwrap: uid map failed: Permission denied",
++        ),
++    ):
++        ok, msg = probe_bwrap()
++        assert ok is False
++        assert "Permission denied" in msg
++
++    with patch(
++        "mcp_agy_link.agy.sandbox.subprocess.run",
++        side_effect=lambda *a, **k: subprocess.CompletedProcess(
++            args=["bwrap"], returncode=2, stdout="", stderr=""
++        ),
++    ):
++        ok, msg = probe_bwrap()
++        assert ok is False
++        assert "status 2" in msg
+diff --git a/tests/unit/test_proc_safety.py b/tests/unit/test_proc_safety.py
+index 64bfb71..b107a8e 100644
+--- a/tests/unit/test_proc_safety.py
++++ b/tests/unit/test_proc_safety.py
+@@ -157,3 +157,47 @@ async def test_safe_terminate_async_eof_sigterm_and_ignored_sigterm() -> None:
+     assert exited is False
+     await asyncio.wait_for(ign_proc.wait(), timeout=3.0)
+     assert ign_proc.returncode == 0
++
++    # Case 4: Immediate terminate path (eof_wait=0, term_wait=0) & already-exited proc
++    done_proc = subprocess.Popen(
++        [sys.executable, "-c", "pass"],
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++    )
++    done_proc.wait(timeout=2.0)
++    assert safe_terminate_sync(done_proc, eof_wait_seconds=0.0, term_wait_seconds=0.0) is True
++
++    async_done = await asyncio.create_subprocess_exec(
++        sys.executable,
++        "-c",
++        "pass",
++    )
++    await async_done.wait()
++    assert (
++        await safe_terminate_async(async_done, eof_wait_seconds=0.0, term_wait_seconds=0.0) is True
++    )
++
++    # Case 5: Live child terminated with eof_wait_seconds=0, term_wait_seconds=0 & pre-closed stdin
++    live_sync = subprocess.Popen(
++        [sys.executable, "-c", "import time; time.sleep(5)"],
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++    )
++    assert live_sync.stdin is not None
++    live_sync.stdin.close()
++    safe_terminate_sync(live_sync, eof_wait_seconds=0.0, term_wait_seconds=0.0)
++    live_sync.wait(timeout=2.0)
++
++    live_async = await asyncio.create_subprocess_exec(
++        sys.executable,
++        "-c",
++        "import time; time.sleep(5)",
++        stdin=asyncio.subprocess.PIPE,
++        stdout=asyncio.subprocess.PIPE,
++        stderr=asyncio.subprocess.PIPE,
++    )
++    assert live_async.stdin is not None
++    live_async.stdin.close()
++    await safe_terminate_async(live_async, eof_wait_seconds=0.0, term_wait_seconds=0.0)
++    await asyncio.wait_for(live_async.wait(), timeout=2.0)
+diff --git a/tests/unit/test_state_db.py b/tests/unit/test_state_db.py
+index e201e8f..7c103cb 100644
+--- a/tests/unit/test_state_db.py
++++ b/tests/unit/test_state_db.py
+@@ -268,6 +268,11 @@ def test_state_db_multithreaded_rlock_and_post_reopen_wal_hardening(tmp_path: Pa
+                 expires_at="2099-01-01T00:00:00+00:00",
+             )
+             _ = db.get_runner_telemetry()
++            assert any(r["turn_id"] == f"turn-{idx}" for r in db.list_queued_turns())
++            assert db.update_job_title(jid, f"Updated {idx}") is True
++            found_active = db.find_active_or_queued_job_for_conversation(f"conv-{idx}")
++            assert found_active is not None and found_active.job_id == jid
++            assert db.find_active_or_queued_job_for_conversation("no-such-conv") is None
+             assert db.dequeue_turn(f"turn-{idx}") is True
+             assert db.revoke_oauth_token_digest(tok_dig) is True
+             assert db.update_job_status(jid, JobStatus.COMPLETED) is True
+diff --git a/tests/unit/test_webhook_and_scheduler.py b/tests/unit/test_webhook_and_scheduler.py
+new file mode 100644
+index 0000000..84077a1
+--- /dev/null
++++ b/tests/unit/test_webhook_and_scheduler.py
+@@ -0,0 +1,266 @@
++"""Unit tests for SSRF-safe DNS-pinned webhooks and QuotaScheduler."""
++
++from __future__ import annotations
++
++import asyncio
++import socket
++from pathlib import Path
++from typing import Any
++
++import httpx
++import pytest
++
++from mcp_agy_link.agy.quota import QuotaBucket, QuotaGroup, QuotaStatus
++from mcp_agy_link.models import JobRecord, JobStatus, RunnerTelemetry
++from mcp_agy_link.runner.scheduler import QuotaScheduler, has_available_quota
++from mcp_agy_link.runner.webhook import (
++    WebhookBlockedError,
++    resolve_and_validate_webhook_url,
++    send_completion_webhook,
++)
++from mcp_agy_link.store.state_db import StateDB
++
++
++def _make_resolver(ips: list[str]) -> Any:
++    def _resolve(host: str, port: int, type: int = 0) -> list[Any]:
++        del host, type
++        out: list[Any] = []
++        for ip in ips:
++            fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
++            out.append((fam, socket.SOCK_STREAM, 6, "", (ip, port)))
++        return out
++
++    return _resolve
++
++
++def test_webhook_ssrf_blocking_and_dns_pinning() -> None:
++    # Public IP succeeds and pins IP literal while keeping Host header & SNI
++    target = resolve_and_validate_webhook_url(
++        "https://hooks.example.com/notify?a=1",
++        allow_lan=False,
++        resolver=_make_resolver(["93.184.216.34"]),
++    )
++    assert target.pinned_url == "https://93.184.216.34:443/notify?a=1"
++    assert target.host_header == "hooks.example.com"
++    assert target.sni_hostname == "hooks.example.com"
++
++    # IPv6 public literal
++    v6_target = resolve_and_validate_webhook_url(
++        "https://hooks.example.com:8443/v6",
++        allow_lan=False,
++        resolver=_make_resolver(["2606:2800:220:1:248:1893:25c8:1946"]),
++    )
++    assert "[2606:2800:220:1:248:1893:25c8:1946]:8443" in v6_target.pinned_url
++    assert v6_target.host_header == "hooks.example.com:8443"
++
++    # Always-blocked metadata, loopback, RFC1918, IPv4-mapped metadata, bad schemes/userinfo
++    blocked_cases = [
++        ("http://169.254.169.254/latest/meta-data", ["169.254.169.254"], True),
++        ("http://[fd00:ec2::254]/meta", ["fd00:ec2::254"], True),
++        ("http://mapped.example/x", ["::ffff:169.254.169.254"], True),
++        ("https://loopback.example/x", ["127.0.0.1"], False),
++        ("https://lan.example/x", ["192.168.1.50"], False),
++        ("https://rfc1918.example/x", ["10.0.0.5"], False),
++        ("ftp://hooks.example.com/x", ["93.184.216.34"], False),
++        ("https://user:pass@hooks.example.com/x", ["93.184.216.34"], False),
++        ("https:///nohost", ["93.184.216.34"], False),
++        ("https://empty.example/x", [], False),
++    ]
++    for url, ips, allow_lan in blocked_cases:
++        with pytest.raises(WebhookBlockedError):
++            resolve_and_validate_webhook_url(
++                url,
++                allow_lan=allow_lan,
++                resolver=_make_resolver(ips),
++            )
++
++    # LAN allowed when explicitly opted in (still blocks metadata above)
++    lan_ok = resolve_and_validate_webhook_url(
++        "http://home.lan:8090/hook",
++        allow_lan=True,
++        resolver=_make_resolver(["192.168.1.101"]),
++    )
++    assert lan_ok.pinned_url == "http://192.168.1.101:8090/hook"
++
++    def _fail_dns(host: str, port: int, type: int = 0) -> list[Any]:
++        del host, port, type
++        raise socket.gaierror("NXDOMAIN")
++
++    with pytest.raises(WebhookBlockedError, match="DNS resolution failed"):
++        resolve_and_validate_webhook_url("https://bad.example/x", resolver=_fail_dns)
++
++
++@pytest.mark.asyncio
++async def test_send_completion_webhook_redacts_and_caps_and_no_redirects() -> None:
++    captured: list[httpx.Request] = []
++    secret = "gh" + "p_" + "Q" * 36
++
++    def _handler(request: httpx.Request) -> httpx.Response:
++        captured.append(request)
++        if request.url.path == "/redir":
++            return httpx.Response(302, headers={"Location": "http://169.254.169.254/secret"})
++        return httpx.Response(200, content=b"x" * 70_000)
++
++    transport = httpx.MockTransport(_handler)
++    code = await send_completion_webhook(
++        "https://hooks.example.com/done",
++        {"summary": f"token {secret}", "items": [f"nested {secret}"]},
++        resolver=_make_resolver(["93.184.216.34"]),
++        transport=transport,
++    )
++    assert code == 200
++    assert len(captured) == 1
++    assert captured[0].headers["host"] == "hooks.example.com"
++    assert secret.encode("utf-8") not in captured[0].content
++    assert b"[REDACTED]" in captured[0].content
++
++    # Redirect is NOT followed
++    redir_code = await send_completion_webhook(
++        "https://hooks.example.com/redir",
++        {"ok": True},
++        resolver=_make_resolver(["93.184.216.34"]),
++        transport=transport,
++    )
++    assert redir_code == 302
++    assert len(captured) == 2
++
++    # Payload > 64 KiB rejected before network send
++    with pytest.raises(WebhookBlockedError, match="65536"):
++        await send_completion_webhook(
++            "https://hooks.example.com/done",
++            {"blob": "z" * 70_000},
++            resolver=_make_resolver(["93.184.216.34"]),
++            transport=transport,
++        )
++
++
++@pytest.mark.asyncio
++async def test_quota_scheduler_dispatches_on_available_quota(tmp_path: Path) -> None:
++    empty_status = QuotaStatus(
++        groups=(), telemetry=RunnerTelemetry(), raw_mode="payg", cached=False
++    )
++    exhausted = QuotaStatus(
++        groups=(
++            QuotaGroup(
++                name="Pro",
++                buckets=(
++                    QuotaBucket(
++                        bucket_id="pro",
++                        name="Pro",
++                        window="5h",
++                        remaining_percent=0.0,
++                        reset_time=None,
++                    ),
++                ),
++            ),
++        ),
++        telemetry=RunnerTelemetry(),
++        raw_mode="pro",
++        cached=False,
++    )
++    available = QuotaStatus(
++        groups=(
++            QuotaGroup(
++                name="Pro",
++                buckets=(
++                    QuotaBucket(
++                        bucket_id="pro",
++                        name="Pro",
++                        window="5h",
++                        remaining_percent=50.0,
++                        reset_time=None,
++                    ),
++                ),
++            ),
++        ),
++        telemetry=RunnerTelemetry(),
++        raw_mode="pro",
++        cached=False,
++    )
++    assert has_available_quota(empty_status) is True
++    assert has_available_quota(exhausted) is False
++    assert has_available_quota(available) is True
++
++    dispatched: list[dict[str, Any]] = []
++    current_quota = exhausted
++
++    async def _quota() -> QuotaStatus:
++        return current_quota
++
++    async def _dispatch(row: dict[str, Any]) -> None:
++        dispatched.append(row)
++
++    with StateDB(tmp_path / "state.db") as db:
++        sched = QuotaScheduler(
++            state_db=db,
++            quota_provider=_quota,
++            dispatcher=_dispatch,
++            poll_interval_seconds=0.05,
++        )
++        assert await sched.tick_once() == 0
++        db.create_job(
++            JobRecord(
++                job_id="q-1",
++                conversation_uuid=None,
++                title="Queued Turn",
++                pathway="low",
++                status=JobStatus.QUEUED,
++            )
++        )
++        db.enqueue_turn(turn_id="t-1", job_id="q-1", message="run when ready", pathway="low")
++        # Stale cancelled turn gets cleaned up
++        db.create_job(
++            JobRecord(
++                job_id="q-stale",
++                conversation_uuid=None,
++                title="Stale",
++                pathway="low",
++                status=JobStatus.CANCELLED,
++            )
++        )
++        db.enqueue_turn(turn_id="t-stale", job_id="q-stale", message="skip", pathway="low")
++
++        assert await sched.tick_once() == 0
++        current_quota = available
++        assert await sched.tick_once() == 1
++        assert len(dispatched) == 1
++        assert dispatched[0]["job_id"] == "q-1"
++        job = db.get_job("q-1")
++        assert job is not None and job.status == JobStatus.RUNNING
++
++        sched.start()
++        # Calling start() twice while active is a no-op
++        sched.start()
++        await asyncio.sleep(0.08)
++        await sched.stop()
++        # Calling stop() again is idempotent
++        await sched.stop()
++
++        # Malformed row without turn_id / race where dequeue_turn returns False
++        assert await sched.tick_once() == 0
++        monkeypatch_list: list[dict[str, str | None]] = [
++            {"turn_id": "", "job_id": "q-x"},
++            {"turn_id": "t-ghost", "job_id": "q-1"},
++        ]
++        orig_list = db.list_queued_turns
++        db.list_queued_turns = lambda: monkeypatch_list  # type: ignore[method-assign]
++        try:
++            db.update_job_status("q-1", JobStatus.QUEUED)
++            assert await sched.tick_once() == 0
++        finally:
++            db.list_queued_turns = orig_list  # type: ignore[method-assign]
++
++    # Cover default MCP_AGY_ALLOW_LAN_WEBHOOK env + plain int/bool scrub + HTTP non-TLS branch
++    target_env = resolve_and_validate_webhook_url(
++        "http://home.lan/hook",
++        allow_lan=None,
++        resolver=_make_resolver(["93.184.216.34"]),
++    )
++    assert target_env.pinned_url == "http://93.184.216.34:80/hook"
++    http_code = await send_completion_webhook(
++        "http://home.lan/hook",
++        {"count": 3, "flag": True},
++        resolver=_make_resolver(["93.184.216.34"]),
++        transport=httpx.MockTransport(lambda req: httpx.Response(204, content=b"")),
++    )
++    assert http_code == 204
