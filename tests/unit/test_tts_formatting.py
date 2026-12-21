@@ -82,3 +82,25 @@ def test_format_tts_reply_drops_table_rows_and_fenced_code_bodies() -> None:
     assert "Col1" not in lead_line
     assert "val1" not in lead_line
     assert "secret_code_body" not in lead_line
+
+
+def test_format_tts_reply_redos_immunity_and_midline_code_fence() -> None:
+    """Adversarial dashed banners, spaced dashes, mid-line fences, and 1 MiB run in O(N)."""
+    import time
+
+    ref = ConversationRef(uuid="11111111-2222-4333-8444-555555555555", title="ReDoS Check")
+    midline = "Sentence one. ```python\nprint('hidden_inline_code')\n```\nSentence two."
+    out_mid = format_tts_reply(midline, ref)
+    assert "hidden_inline_code" not in out_mid
+    assert "Sentence one." in out_mid
+
+    for adversarial in (
+        "-" * 500 + " Summary banner.",
+        "---   " * 200 + "X",
+        ("Plain summary line. " * 55_000)[:1_048_576],
+    ):
+        t0 = time.perf_counter()
+        res = format_tts_reply(adversarial, ref)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert "11111111-2222-4333-8444-555555555555" in res
+        assert elapsed_ms < 200.0

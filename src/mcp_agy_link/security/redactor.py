@@ -25,9 +25,10 @@ _AI_KEY_PREFIXES = ("sk-" + "ant-", "sk-" + "proj-", "sk" + "-")
 _SLACK_PREFIXES = ("xox" + "b-", "xox" + "p-", "xox" + "a-")
 _AWS_PREFIXES = ("AK" + "IA", "AS" + "IA")
 
-# Stage 1: Linear-time patterns for headers, well-known token prefixes, and URL credentials.
+# Stage 1: Linear-time patterns for headers (plain, JSON, and escaped JSON), token prefixes, URLs.
 _AUTH_HEADER_RE = re.compile(
-    r'(?i)\b("?Authorization"?\s*:\s*"?(?:Bearer|Basic|Token)\s+)[^\s"\r\n\\]+'
+    r'(?i)((?:\\"|")?\bAuthorization\b(?:\\"|")?\s*:\s*(?:\\"|")?(?:Bearer|Basic|Token)\s+)'
+    r'[^\s"\r\n\\]+'
 )
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b((?:Set-Cookie|Cookie)\s*:\s*)[^\r\n]+")
 
@@ -99,7 +100,21 @@ _UUID_V4_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 )
 _HEX_HASH_RE = re.compile(r"^(?:[0-9a-fA-F]{40,64}|[0-9a-fA-F]{128})$")
-_HASH_KEY_NAMES = frozenset({"sha", "sha1", "sha256", "sha512", "commit", "commit_sha"})
+_HASH_KEY_NAMES = frozenset(
+    {
+        "sha",
+        "sha1",
+        "sha256",
+        "sha512",
+        "commit",
+        "commit_sha",
+        "commit_ref",
+        "ref",
+        "git_ref",
+        "git_sha",
+        "git_commit",
+    }
+)
 
 
 def _shannon_entropy(value: str) -> float:
@@ -173,6 +188,8 @@ def _redact_base64_match(match: re.Match[str]) -> str:
     lowered = decoded.lower()
     if any(kw in lowered for kw in _SENSITIVE_DECODED_KEYWORDS):
         return _REDACTED
+    if _KNOWN_TOKEN_RE.search(decoded) is not None or _AWS_KEY_RE.search(decoded) is not None:
+        return _REDACTED
     return token
 
 
@@ -183,7 +200,7 @@ def _redact_env_match(match: re.Match[str]) -> str:
         quote, value = match.group(3), match.group(4)
     else:
         quote, value = match.group(5), match.group(6)
-    if value == _REDACTED or len(value) < 20:
+    if value == _REDACTED:
         return match.group(0)
     if _UUID_V4_RE.match(value):
         return match.group(0)

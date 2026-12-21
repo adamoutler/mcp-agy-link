@@ -8,10 +8,18 @@ from mcp_agy_link.models import ConversationRef
 from mcp_agy_link.security.redactor import redact
 from mcp_agy_link.security.spotlight import wrap_untrusted
 
-_FENCED_BLOCK_RE = re.compile(r"(?ms)^[ \t]*(?:```|~~~)[^\n]*\n.*?(?:^[ \t]*(?:```|~~~)[ \t]*$|\Z)")
+# Linear-time fenced code block removal (handles start-of-line and mid-line opening fences).
+_TILDE_FENCED_BLOCK_RE = re.compile(r"(?s)~~~[^\n]*\n.*?(?:~~~|\Z)")
+_BACKTICK_FENCED_BLOCK_RE = re.compile(r"(?s)```[^\n]*\n.*?(?:```|\Z)")
 _CODE_FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*|~~~[a-zA-Z0-9_-]*")
+
+# ReDoS-free Markdown table row, table separator, inline pipe-cell, and horizontal rule patterns.
 _TABLE_ROW_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
-_TABLE_SEP_RE = re.compile(r"(?m)^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|?)+[ \t]*$")
+_TABLE_SEP_RE = re.compile(
+    r"(?m)^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$"
+)
+_INLINE_PIPE_TABLE_RE = re.compile(r"\|(?:[^|\n]*\|)+")
+_HRULE_RE = re.compile(r"(?m)^[ \t]*-{3,}[ \t]*$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _MAX_LEAD_CHARS = 280
@@ -21,10 +29,13 @@ _MAX_LEAD_SENTENCES = 2
 def _clean_lead(lead_summary: str) -> str:
     """Redact, normalize dashes, drop fenced code/tables, and cap to <=2 sentences / <=280 chars."""
     cleaned = redact(lead_summary)
-    cleaned = _FENCED_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _BACKTICK_FENCED_BLOCK_RE.sub(" ", cleaned)
+    cleaned = _TILDE_FENCED_BLOCK_RE.sub(" ", cleaned)
     cleaned = _CODE_FENCE_RE.sub(" ", cleaned)
     cleaned = _TABLE_ROW_RE.sub(" ", cleaned)
     cleaned = _TABLE_SEP_RE.sub(" ", cleaned)
+    cleaned = _HRULE_RE.sub(" ", cleaned)
+    cleaned = _INLINE_PIPE_TABLE_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("\u2014", " - ").replace("\u2013", " - ")
     cleaned = cleaned.replace("|", " ")
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()

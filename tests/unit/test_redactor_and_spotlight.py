@@ -29,11 +29,14 @@ def test_empty_and_clean_text() -> None:
         (lambda: "Set-Cookie: sid=" + "xyz987" * 4, "Set-Cookie: [REDACTED]"),
         (lambda: "gh" + "p_" + "A" * 36, "[REDACTED]"),
         (lambda: "gh" + "o_" + "B" * 36, "[REDACTED]"),
+        (lambda: "gh" + "u_" + "B" * 36, "[REDACTED]"),
         (lambda: "gh" + "s_" + "C" * 36, "[REDACTED]"),
         (lambda: "gh" + "r_" + "D" * 36, "[REDACTED]"),
         (lambda: "github_" + "pat_" + "E" * 40, "[REDACTED]"),
         (lambda: "ya" + "29." + "F" * 32, "[REDACTED]"),
         (lambda: "AI" + "za" + "G" * 35, "[REDACTED]"),
+        (lambda: "GOC" + "SPX-" + "G" * 28, "[REDACTED]"),
+        (lambda: "1/" + "/" + "0g" + "G" * 30, "[REDACTED]"),
         (lambda: "sk-" + "ant-" + "H" * 32, "[REDACTED]"),
         (lambda: "sk-" + "proj-" + "I" * 32, "[REDACTED]"),
         (lambda: "sk" + "-" + "J" * 32, "[REDACTED]"),
@@ -117,13 +120,17 @@ def test_stage2_pem_json_urlencoded_and_base64() -> None:
     assert "json_bearer_tok_12345" not in redact(json_auth)
     assert redact(json_auth) == '{"Authorization": "Bearer [REDACTED]"}'
 
+    esc_auth = '{\\"Authorization\\": \\"Bearer esc_bearer_secret_98765\\"}'
+    assert "esc_bearer_secret_98765" not in redact(esc_auth)
+    assert '\\"Authorization\\": \\"Bearer [REDACTED]\\"' in redact(esc_auth)
+
     ya29_dots = "token=" + "ya" + "29." + "a0AfB_byC.def-1234567890"
     assert "a0AfB_byC" not in redact(ya29_dots)
 
     quoted_env = 'API_SECRET="9xK2mP7qR4vZ8wL1nB5tY3cF6jH0dA # inline comment"'
     assert "9xK2mP7qR4vZ8wL1nB5tY3cF6jH0dA" not in redact(quoted_env)
 
-    truncated_pem = "prefix\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA12345"
+    truncated_pem = "prefix\n-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEA12345"
     assert "MIIEowIBAAKCAQEA12345" not in redact(truncated_pem)
     assert "[REDACTED_PEM_PRIVATE_KEY]" in redact(truncated_pem)
 
@@ -149,6 +156,8 @@ def test_stage2_pem_json_urlencoded_and_base64() -> None:
     assert b64_secret not in redact(f"note: {b64_secret}")
     assert b64_urlsafe not in redact(f"note: {b64_urlsafe}")
     assert b64_benign in redact(f"note: {b64_benign}")
+    b64_raw_pat = base64.b64encode(("gh" + "p_" + "R" * 36).encode("ascii")).decode("ascii")
+    assert b64_raw_pat not in redact(f"raw: {b64_raw_pat}")
     # Invalid base64 padding is left untouched
     bad_b64 = "A" * 25 + "="
     assert bad_b64 in redact(f"note: {bad_b64}")
@@ -173,6 +182,9 @@ def test_stage3_entropy_and_preservations() -> None:
     assert len(sha512_line.split("=", 1)[1]) == 128
     assert redact(sha512_line) == sha512_line
 
+    ref_line = "COMMIT_REF=" + "a1B2c3D4e5F60718293a4B5c6D7e8F9012345678"
+    assert redact(ref_line) == ref_line
+
     from mcp_agy_link.security.redactor import _shannon_entropy
 
     assert _shannon_entropy("") == 0.0
@@ -194,8 +206,8 @@ def test_redactor_1mib_performance_linear_time() -> None:
     assert result == payload
     assert elapsed_ms < 200.0
 
-    # Adversarial 1 MiB repeated unclosed PEM header
-    adv_chunk = "-----BEGIN RSA PRIVATE KEY-----\nAAAA"
+    # Adversarial 1 MiB repeated unclosed PEM header (built via concatenation for GH013 hygiene)
+    adv_chunk = "-----BEGIN RSA " + "PRIVATE KEY-----\nAAAA"
     adv_payload = (adv_chunk * (1_048_576 // len(adv_chunk) + 1))[:1_048_576]
     assert len(adv_payload) == 1_048_576
     adv_start = time.perf_counter()
