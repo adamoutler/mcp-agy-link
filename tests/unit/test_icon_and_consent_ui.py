@@ -129,7 +129,7 @@ def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> Non
     assert set(written.keys()) == {"icon-64.png", "favicon.ico"}
     assert written["icon-64.png"].read_bytes() == read_asset_bytes("icon-64.png")
 
-    # 3. Verify SEP-973 build_server_icons for both stdio (data: URI) and HTTP (public URL)
+    # 3. Verify SEP-973 build_server_icons for stdio, HTTP, and CSP-approved external logo_url
     stdio_icons = build_server_icons(None)
     assert len(stdio_icons) == 2
     assert stdio_icons[0].src.startswith("data:image/svg+xml;base64,")
@@ -138,6 +138,15 @@ def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> Non
     assert http_icons[0].src.startswith("data:image/svg+xml;base64,")
     assert http_icons[2].src == "https://agy.hackedyour.info/icon.svg"
     assert http_icons[4].sizes == ["512x512"]
+    gcs_png = "https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png"
+    gcs_icons = build_server_icons("https://agy.hackedyour.info/", logo_url=gcs_png)
+    assert len(gcs_icons) == 6
+    assert gcs_icons[0].src == gcs_png
+    assert gcs_icons[0].mimeType == "image/png"
+    gcs_ico = build_server_icons(None, logo_url="https://storage.googleapis.com/b/favicon.ico")
+    assert gcs_ico[0].mimeType == "image/x-icon"
+    gcs_svg = build_server_icons(None, logo_url="https://storage.googleapis.com/b/icon.svg")
+    assert gcs_svg[0].mimeType == "image/svg+xml"
 
 
 @pytest.mark.asyncio
@@ -188,6 +197,53 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
             asm = (await cl.get("/.well-known/oauth-authorization-server")).json()
             assert asm["logo_uri"] == "https://agy.hackedyour.info/icon.svg"
 
+        # Verify MCP_AGY_LOGO_URL / logo_url overrides RFC 8414 logo_uri for Gemini img-src CSP
+        cfg_gcs = AppConfig.from_env(
+            default_dir=ws,
+            env={
+                "XDG_STATE_HOME": str(tmp_path / "state_gcs"),
+                "XDG_CACHE_HOME": str(tmp_path / "cache_gcs"),
+                "MCP_AGY_PUBLIC_URL": "https://agy.hackedyour.info",
+                "MCP_AGY_LOGO_URL": (
+                    "https://storage.googleapis.com/dash-hackedyour-info-assets/"
+                    "mcp-agy-link/icon-192.png"
+                ),
+            },
+        )
+        app_gcs = create_http_app(
+            cfg_gcs,
+            public_url="https://agy.hackedyour.info",
+            trusted_proxies=("127.0.0.1",),
+            runner_client=rc,
+            state_db=sdb,
+        )
+        async with (
+            _lifespan_context(app_gcs),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_gcs, client=("127.0.0.1", 56001)),
+                base_url="https://agy.hackedyour.info",
+            ) as cl_gcs,
+        ):
+            asm_gcs = (await cl_gcs.get("/.well-known/oauth-authorization-server")).json()
+            assert asm_gcs["logo_uri"] == (
+                "https://storage.googleapis.com/dash-hackedyour-info-assets/"
+                "mcp-agy-link/icon-192.png"
+            )
+
+        app_reopen = create_http_app(
+            cfg,
+            public_url="https://agy.hackedyour.info",
+            trusted_proxies=("127.0.0.1",),
+            runner_client=rc,
+            state_db=sdb,
+        )
+        async with (
+            _lifespan_context(app_reopen),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_reopen, client=("127.0.0.1", 56000)),
+                base_url="https://agy.hackedyour.info",
+            ) as cl,
+        ):
             for route_path, asset_name in PUBLIC_ASSET_ROUTE_MAP.items():
                 # Cross-origin fetch from arbitrary third-party web UI succeeds with single ACAO: *
                 opt = await cl.options(

@@ -57,17 +57,36 @@ def icon_png64_data_uri() -> str:
     return f"data:image/png;base64,{b64}"
 
 
-def build_server_icons(public_issuer: str | None = None) -> list[types.Icon]:
+def _infer_icon_mime(url: str) -> str:
+    lower = url.split("?", 1)[0].lower()
+    if lower.endswith(".png"):
+        return "image/png"
+    if lower.endswith(".ico"):
+        return "image/x-icon"
+    return "image/svg+xml"
+
+
+def build_server_icons(
+    public_issuer: str | None = None,
+    *,
+    logo_url: str | None = None,
+) -> list[types.Icon]:
     """Build SEP-973 MCP ``Implementation.icons`` descriptors for stdio and HTTP transports.
 
-    Places ``data:`` URIs first because Google Gemini Web UI (``gemini.google.com``) enforces
-    a strict ``img-src https://*.google.com ... blob: data:`` CSP that blocks external domain
-    image URLs on ``/customize/connectors`` while rendering ``data:`` URIs everywhere.
+    When an external CSP-approved ``logo_url`` (such as ``https://storage.googleapis.com/...``)
+    is configured, it is placed first so Google Gemini Web UI (``gemini.google.com``) renders it
+    under its strict ``img-src https://*.googleapis.com ... data:`` Content-Security-Policy,
+    followed by inline ``data:`` URIs and same-origin icon endpoints.
     """
-    icons: list[types.Icon] = [
-        types.Icon(src=icon_svg_data_uri(), mimeType="image/svg+xml", sizes=["any"]),
-        types.Icon(src=icon_png64_data_uri(), mimeType="image/png", sizes=["64x64"]),
-    ]
+    icons: list[types.Icon] = []
+    if logo_url:
+        icons.append(types.Icon(src=logo_url, mimeType=_infer_icon_mime(logo_url), sizes=["any"]))
+    icons.extend(
+        [
+            types.Icon(src=icon_svg_data_uri(), mimeType="image/svg+xml", sizes=["any"]),
+            types.Icon(src=icon_png64_data_uri(), mimeType="image/png", sizes=["64x64"]),
+        ]
+    )
     if public_issuer:
         base = public_issuer.rstrip("/")
         icons.extend(

@@ -815,6 +815,7 @@ def build_oauth_routes(
         )
 
     async def authorization_server_metadata(_request: Request) -> JSONResponse:
+        logo_uri = provider.config.logo_url or f"{issuer}/icon.svg"
         return JSONResponse(
             {
                 "issuer": issuer,
@@ -822,7 +823,7 @@ def build_oauth_routes(
                 "token_endpoint": f"{issuer}/oauth/token",
                 "registration_endpoint": f"{issuer}/oauth/register",
                 "revocation_endpoint": f"{issuer}/oauth/revoke",
-                "logo_uri": f"{issuer}/icon.svg",
+                "logo_uri": logo_uri,
                 "scopes_supported": provider.supported_scopes(),
                 "response_types_supported": ["code"],
                 "grant_types_supported": ["authorization_code", "refresh_token"],

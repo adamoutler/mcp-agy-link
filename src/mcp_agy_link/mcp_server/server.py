@@ -542,7 +542,10 @@ def create_mcp_server(
     server: Server[object, object] = Server(
         "mcp-agy-link",
         version=__version__,
-        icons=build_server_icons(public_issuer=public_issuer or config.public_url),
+        icons=build_server_icons(
+            public_issuer=public_issuer or config.public_url,
+            logo_url=config.logo_url,
+        ),
     )
     cli_home = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
     desk_home = desktop_data_dir or (Path.home() / ".gemini" / "antigravity")

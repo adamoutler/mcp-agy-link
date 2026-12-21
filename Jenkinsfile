@@ -25,6 +25,7 @@ pipeline {
         AGY_HOST_HOME            = '/home/adamoutler'
         TARGET_DEFAULT_DIR       = '/home/adamoutler/MeatloafBot'
         MCP_AGY_PUBLIC_URL       = 'https://agylink.hackedyour.info'
+        MCP_AGY_LOGO_URL         = 'https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png'
         MCP_AGY_PORT             = '8787'
         HEALTH_CHECK_RETRIES     = '20'
         HEALTH_CHECK_INTERVAL    = '2'

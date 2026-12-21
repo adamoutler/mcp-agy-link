@@ -87,6 +87,15 @@ def build_parser() -> argparse.ArgumentParser:
                     default=None,
                     help="Path or command for the agy CLI binary.",
                 )
+                sub.add_argument(
+                    "--logo-url",
+                    type=str,
+                    default=None,
+                    help=(
+                        "CSP-approved external HTTPS icon URL for Gemini UI "
+                        "(e.g. https://storage.googleapis.com/.../icon.svg)."
+                    ),
+                )
             if name in ("runnerd", "stdio", "up"):
                 sub.add_argument(
                     "--socket-path",
@@ -217,7 +226,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from mcp_agy_link.config import AppConfig
         from mcp_agy_link.runner.daemon import RunnerDaemon
 
-        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        cfg = AppConfig.from_env(
+            default_dir=args.default_dir,
+            no_yolo=args.no_yolo,
+            logo_url=args.logo_url,
+        )
         agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
         sock = Path(args.socket_path) if args.socket_path else None
         daemon = RunnerDaemon(cfg, socket_path=sock, agy_bin=agy_bin)
@@ -232,7 +245,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from mcp_agy_link.config import AppConfig
         from mcp_agy_link.mcp_server.server import run_stdio_server
 
-        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        cfg = AppConfig.from_env(
+            default_dir=args.default_dir,
+            no_yolo=args.no_yolo,
+            logo_url=args.logo_url,
+        )
         agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
         sock = Path(args.socket_path) if args.socket_path else None
         try:
@@ -246,7 +263,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from mcp_agy_link.config import AppConfig
         from mcp_agy_link.mcp_server.http_app import create_http_app
 
-        cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+        cfg = AppConfig.from_env(
+            default_dir=args.default_dir,
+            no_yolo=args.no_yolo,
+            logo_url=args.logo_url,
+        )
         proxies: list[str] = list(cfg.trusted_proxies)
         if args.trusted_proxy:
             for item in args.trusted_proxy:
@@ -313,7 +334,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         from mcp_agy_link.oauth.pairing import run_pair_wizard
 
         try:
-            cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
+            cfg = AppConfig.from_env(
+                default_dir=args.default_dir,
+                no_yolo=args.no_yolo,
+                logo_url=args.logo_url,
+            )
         except ValueError as exc:
             print(f"Configuration error: {exc}", file=sys.stderr)
             return 2

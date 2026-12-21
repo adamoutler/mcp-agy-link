@@ -33,6 +33,7 @@ class AppConfig:
     new_title_prefix: str = ""
     webhook_url: str | None = None
     public_url: str | None = None
+    logo_url: str | None = None
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
 
     def __post_init__(self) -> None:
@@ -51,6 +52,7 @@ class AppConfig:
         default_dir: Path | str | None = None,
         no_yolo: bool = False,
         wait_seconds: int | None = None,
+        logo_url: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> AppConfig:
         """Build an ``AppConfig`` from explicit overrides and environment variables."""
@@ -109,5 +111,6 @@ class AppConfig:
             ),
             webhook_url=environ.get("MCP_AGY_WEBHOOK_URL") or None,
             public_url=environ.get("MCP_AGY_PUBLIC_URL") or None,
+            logo_url=logo_url or environ.get("MCP_AGY_LOGO_URL") or None,
             trusted_proxies=trusted_proxies,
         )
