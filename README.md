@@ -58,12 +58,24 @@ Local `stdio` clients share live job state, `when_quota_ready` scheduling, and `
 
 ---
 
-## Rootless Docker Deployment (`USER 1000:1000`)
+## Rootless Docker & Jenkins CI/CD Deployment (`USER 1000:1000`)
+
+Use [docker-compose.yml](./docker-compose.yml) (`--restart unless-stopped`, `network_mode: host`, `cap_drop: [ALL]`) to run `mcp-agy-link` continuously with 1:1 host paths (`~/.gemini`, `~/.agents`, `~/.local/state/mcp-agy-link`, and your default workspace) so conversations created from Gemini App share native `agy` history and Linux Landlock ABI v8 sandboxing without `file://` URI split-brain:
+
+```bash
+docker compose up -d --build
+docker exec mcp-agy-link mcp-agy-link doctor --workspace ~/MeatloafBot
+```
+
+Automated validation, container rebuild, HTTP/OAuth 2.1 readiness checks, and in-container `doctor` verification are defined in [Jenkinsfile](./Jenkinsfile).
+
+Standalone `docker run` alternative:
 
 ```bash
 docker build -t mcp-agy-link:local .
 
 docker run -d --name mcp-agy-link \
+  --restart unless-stopped \
   --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:8787:8787 \
   -e MCP_AGY_PUBLIC_URL="https://agy.example.com" \

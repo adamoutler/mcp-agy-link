@@ -1,0 +1,77 @@
+# Hardened Rootless Docker Compose Deployment for mcp-agy-link
+#
+# Preserves 1:1 host paths (/home/adamoutler/MeatloafBot, ~/.gemini, ~/.agents) so
+# every conversation started or continued from Google Gemini App shares native
+# Antigravity / `agy` / `agy remote-control` history without file:// URI split-brain,
+# enforces Linux Landlock ABI v8 sandboxing on Pathway 1 (`send_msg`), and retains
+# persistent OAuth 2.1 tokens across container rebuilds and host reboots.
+
+services:
+  mcp-agy-link:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mcp-agy-link:latest
+    container_name: mcp-agy-link
+    restart: unless-stopped
+    network_mode: host
+    init: true
+    user: "${AGY_UID:-1000}:${AGY_GID:-1000}"
+    working_dir: "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
+    environment:
+      PYTHONSAFEPATH: "1"
+      PYTHONUNBUFFERED: "1"
+      HOME: "${AGY_HOST_HOME:-/home/adamoutler}"
+      PATH: "/opt/venv/bin:${AGY_HOST_HOME:-/home/adamoutler}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+      XDG_STATE_HOME: "${AGY_HOST_HOME:-/home/adamoutler}/.local/state"
+      XDG_CACHE_HOME: "/var/cache/mcp-agy-link"
+      MCP_AGY_DEFAULT_DIR: "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
+      MCP_AGY_PUBLIC_URL: "${MCP_AGY_PUBLIC_URL:-https://agylink.hackedyour.info}"
+      MCP_AGY_TRUSTED_PROXIES: "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107,192.168.1.0/24}"
+    volumes:
+      # 1. Local Antigravity CLI runtime (read-only; uv/uvx, git, node, npm baked into image)
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.local/bin/agy:${AGY_HOST_HOME:-/home/adamoutler}/.local/bin/agy:ro"
+      # 2. Shared Antigravity history, brain/, presence.lock, skills, and MCP server configs (1:1 path)
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.gemini:${AGY_HOST_HOME:-/home/adamoutler}/.gemini"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.agents:${AGY_HOST_HOME:-/home/adamoutler}/.agents:ro"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.local/share/antigravity:${AGY_HOST_HOME:-/home/adamoutler}/.local/share/antigravity:ro"
+      # 3. Persistent 0600 OAuth 2.1 Persistent Linking & runnerd state.db (survives container rebuilds)
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.local/state/mcp-agy-link:${AGY_HOST_HOME:-/home/adamoutler}/.local/state/mcp-agy-link"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.cache/mcp-agy-link:/var/cache/mcp-agy-link"
+      # 4. Default personal-assistant workspace + common project roots at identical host paths (zero file:// split-brain)
+      - "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}:${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/git:${AGY_HOST_HOME:-/home/adamoutler}/git"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/gemini-agy-link:${AGY_HOST_HOME:-/home/adamoutler}/gemini-agy-link"
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 4g
+    command:
+      - "up"
+      - "--default-dir"
+      - "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
+      - "--public-url"
+      - "${MCP_AGY_PUBLIC_URL:-https://agylink.hackedyour.info}"
+      - "--bind"
+      - "${MCP_AGY_BIND_HOST:-0.0.0.0}"
+      - "--port"
+      - "${MCP_AGY_PORT:-8787}"
+      - "--trusted-proxy"
+      - "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107,192.168.1.0/24}"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/opt/venv/bin/python"
+        - "-c"
+        - >-
+          import urllib.request;
+          req = urllib.request.Request(
+              'http://127.0.0.1:8787/.well-known/oauth-protected-resource',
+              headers={'Host': 'agylink.hackedyour.info', 'X-Forwarded-Proto': 'https'}
+          );
+          r = urllib.request.urlopen(req, timeout=4);
+          assert r.status == 200
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

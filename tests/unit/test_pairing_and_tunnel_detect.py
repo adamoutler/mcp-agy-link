@@ -508,3 +508,16 @@ def test_dockerfile_and_release_workflow_security_contracts() -> None:
     assert "platforms: linux/amd64,linux/arm64" in release_yml
     assert "PYPI_API_TOKEN" not in release_yml
     assert "TWINE_PASSWORD" not in release_yml
+
+    compose_yml = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "restart: unless-stopped" in compose_yml
+    assert "init: true" in compose_yml
+    assert "cap_drop:" in compose_yml
+    assert "/.local/bin/agy:" in compose_yml
+    assert "/.gemini:" in compose_yml
+    assert "https://agylink.hackedyour.info" in compose_yml
+
+    jenkinsfile = (repo_root / "Jenkinsfile").read_text(encoding="utf-8")
+    assert "hlab-a25 || 192.168.1.133" in jenkinsfile
+    assert "docker compose up -d --build --force-recreate --remove-orphans" in jenkinsfile
+    assert "docker exec mcp-agy-link mcp-agy-link doctor --json" in jenkinsfile

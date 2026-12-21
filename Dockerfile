@@ -42,12 +42,22 @@ ENV PYTHONSAFEPATH=1 \
     MCP_AGY_DEFAULT_DIR=/workspace \
     PATH="/opt/venv/bin:$PATH"
 
-RUN groupadd --gid 1000 agylink && \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      nodejs \
+      npm \
+      openssh-client && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 1000 agylink && \
     useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agylink --shell /usr/sbin/nologin agylink && \
     install -d -m 0700 -o 1000 -g 1000 /var/lib/mcp-agy-link/state /var/cache/mcp-agy-link && \
     install -d -m 0755 -o 1000 -g 1000 /workspace
 
 RUN python -m venv /opt/venv
+COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /uvx /usr/local/bin/
 COPY --from=builder /wheels /tmp/wheels
 COPY scripts/check_licenses.py /tmp/check_licenses.py
 RUN /opt/venv/bin/pip install \
