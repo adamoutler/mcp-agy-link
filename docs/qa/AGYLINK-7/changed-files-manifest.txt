@@ -4,3 +4,4 @@ a2c67acf14598a099ffb1e0023053b231c658873baf29e99ebfb75ecb7cb24a8  docs/qa/AGYLIN
 5dbb0292c9d58894cd9c03cc037925952131aa9e3ff6faea607ba7cf1fd0d1c5  docs/qa/AGYLINK-7/api-specialist-review.md
 776a582d06bd15aa84e9af9e6c3f8ac5f8a7f38d330aa7ed4099fa5bf1eaa46a  docs/qa/AGYLINK-7/ui-specialist-review.md
 43a59fd887eed14207d852afc3b1c7bfdb273e649e11c4c3a3220ca8b476e678  docs/qa/AGYLINK-7/message-to-reality-checker.md
+3c502bbe2806250f252769d0f2b535ab81e6969349428fc40b57940fa7ee8647  docs/qa/AGYLINK-7/reality-checker-report.md
