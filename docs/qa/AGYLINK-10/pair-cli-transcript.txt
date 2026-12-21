@@ -1,0 +1,11 @@
+=== mcp-agy-link Pre-Flight Summary ===
+  Default folder (--default-dir): /home/adamoutler/MeatloafBot
+  Discovered projects:            48 (plane-mcp-server, adamoutler, joplin-server-vector-memory-mcp, rpi-netboot, antigravity-qa-pipeline)
+  UID / Split-brain guard:        OK (uid=1000)
+  Pathway 1 (Low Permissions):    OK (Landlock ABI v8 + PreToolUse guard)
+  Pathway 2 (YOLO Mode):          ENABLED (re-approved every launch)
+  Antigravity ACP handshake:      OK (initialize + session/new ok (sessionId=b9a3309c-50c2-416a-8ee8-26c819048a24))
+  Ingress (explicit_https):      https://agy.hackedyour.info/mcp [PERSISTENT]
+  Note: Ensure your reverse proxy forwards Host: agy.hackedyour.info and X-Forwarded-Proto: https (and pass --trusted-proxy <proxy-ip> to `mcp-agy-link up`).
+
+Dry run complete: pre-flight checks passed (no pairing window opened).

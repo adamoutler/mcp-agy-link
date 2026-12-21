@@ -1,0 +1,1733 @@
+commit 9dfb02fb82228724d12d5a6684832346ac4b996b
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Mon Dec 21 09:49:28 2026 -0500
+
+    feat(pair,tunnel,docker): implement pair wizard, ingress detector, rootless Dockerfile, and release workflow (AGYLINK-10)
+
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..6fbcb82
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,18 @@
++.git
++.github
++.venv
++.isolated-venv
++.mypy_cache
++.pytest_cache
++.ruff_cache
++__pycache__
++*.pyc
++dist
++build
++*.egg-info
++tests
++docs
++.env*
++*.pem
++*.key
++state.db*
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+new file mode 100644
+index 0000000..4b046b3
+--- /dev/null
++++ b/.github/workflows/release.yml
+@@ -0,0 +1,182 @@
++name: Release
++
++on:
++  push:
++    tags:
++      - "v*"
++  workflow_dispatch:
++    inputs:
++      dry_run:
++        description: "Run quality gates, py3-none-any.whl verification, and multi-arch build without publishing"
++        required: false
++        default: true
++        type: boolean
++
++permissions:
++  contents: read
++
++jobs:
++  verify-and-build:
++    name: Quality Gate & Pure-Python Wheel
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Set up uv
++        uses: astral-sh/setup-uv@v6
++        with:
++          python-version: "3.12"
++          enable-cache: true
++
++      - name: Install locked dependencies
++        run: uv sync --frozen --dev
++
++      - name: Verify git tag matches package version
++        if: startsWith(github.ref, 'refs/tags/v')
++        env:
++          TAG_NAME: ${{ github.ref_name }}
++        run: |
++          pkg_ver="$(uv run python -P -s -c 'import mcp_agy_link; print(mcp_agy_link.__version__)')"
++          expected_ver="${TAG_NAME#v}"
++          if [[ "$pkg_ver" != "$expected_ver" ]]; then
++            echo "Tag/version mismatch: tag=${TAG_NAME} package=${pkg_ver}" >&2
++            exit 1
++          fi
++
++      - name: Static No-SIGKILL and No-killpg AST gate
++        run: uv run python scripts/check_no_sigkill.py
++
++      - name: Ruff lint
++        run: uv run ruff check src tests scripts
++
++      - name: Ruff format check
++        run: uv run ruff format --check src tests scripts
++
++      - name: Mypy strict type check
++        run: uv run mypy --strict src tests scripts
++
++      - name: Run unit and integration tests with coverage
++        run: uv run pytest -W error --cov=src/mcp_agy_link --cov=scripts --cov-report=term-missing
++
++      - name: Build pure-Python wheel
++        run: uv build --wheel
++
++      - name: Verify single py3-none-any.whl artifact
++        run: |
++          test "$(ls dist/*.whl | wc -l)" -eq 1
++          wheel_path="$(ls dist/*.whl | head -n 1)"
++          echo "Built wheel: $wheel_path"
++          [[ "$wheel_path" == *py3-none-any.whl ]]
++
++      - name: Verify --no-build wheel install and licenses in isolated venv
++        run: |
++          uv venv .isolated-venv --python "3.12"
++          uv pip install --python .isolated-venv/bin/python --no-build dist/*py3-none-any.whl
++          .isolated-venv/bin/mcp-agy-link --version
++          .isolated-venv/bin/python -P -s -m mcp_agy_link --version
++          .isolated-venv/bin/python scripts/check_licenses.py
++          rm -rf .isolated-venv
++
++      - name: Upload verified wheel artifact
++        uses: actions/upload-artifact@v4
++        with:
++          name: python-package-distributions
++          path: dist/*.whl
++          if-no-files-found: error
++          retention-days: 7
++
++  publish-pypi:
++    name: Publish to PyPI (OIDC Trusted Publishing)
++    needs: verify-and-build
++    if: startsWith(github.ref, 'refs/tags/v') && github.event.inputs.dry_run != 'true'
++    runs-on: ubuntu-latest
++    environment:
++      name: pypi
++      url: https://pypi.org/p/mcp-agy-link
++    permissions:
++      id-token: write
++      contents: read
++    steps:
++      - name: Download verified wheel artifact
++        uses: actions/download-artifact@v4
++        with:
++          name: python-package-distributions
++          path: dist/
++
++      - name: Publish distribution to PyPI via OIDC
++        uses: pypa/gh-action-pypi-publish@release/v1
++        with:
++          packages-dir: dist/
++          attestations: true
++
++  publish-ghcr:
++    name: Build & Push Multi-Arch GHCR Container
++    needs: verify-and-build
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++      packages: write
++      id-token: write
++      attestations: write
++    steps:
++      - name: Checkout repository
++        uses: actions/checkout@v4
++
++      - name: Determine push mode
++        id: mode
++        run: |
++          if [[ "${{ github.ref }}" == refs/tags/v* && "${{ github.event.inputs.dry_run }}" != "true" ]]; then
++            echo "push=true" >> "$GITHUB_OUTPUT"
++          else
++            echo "push=false" >> "$GITHUB_OUTPUT"
++          fi
++
++      - name: Set up QEMU
++        uses: docker/setup-qemu-action@v3
++
++      - name: Set up Docker Buildx
++        uses: docker/setup-buildx-action@v3
++
++      - name: Log in to GitHub Container Registry
++        if: steps.mode.outputs.push == 'true'
++        uses: docker/login-action@v3
++        with:
++          registry: ghcr.io
++          username: ${{ github.actor }}
++          password: ${{ secrets.GITHUB_TOKEN }}
++
++      - name: Extract OCI metadata and tags
++        id: meta
++        uses: docker/metadata-action@v5
++        with:
++          images: ghcr.io/${{ github.repository }}
++          tags: |
++            type=semver,pattern={{version}}
++            type=semver,pattern={{major}}.{{minor}}
++            type=sha,prefix=sha-
++
++      - name: Build and push multi-arch rootless image
++        id: build-and-push
++        uses: docker/build-push-action@v6
++        with:
++          context: .
++          file: ./Dockerfile
++          platforms: linux/amd64,linux/arm64
++          push: ${{ steps.mode.outputs.push == 'true' }}
++          tags: ${{ steps.meta.outputs.tags }}
++          labels: ${{ steps.meta.outputs.labels }}
++          provenance: mode=max
++          sbom: true
++          cache-from: type=gha
++          cache-to: type=gha,mode=max
++
++      - name: Attest GHCR container provenance
++        if: steps.mode.outputs.push == 'true'
++        uses: actions/attest-build-provenance@v2
++        with:
++          subject-name: ghcr.io/${{ github.repository }}
++          subject-digest: ${{ steps.build-and-push.outputs.digest }}
++          push-to-registry: true
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 0000000..55e15f1
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,70 @@
++# syntax=docker/dockerfile:1.7
++
++# ---- Stage 1: Pure-Python Wheel & Hashed Binary Dependency Builder ----
++FROM python:3.12-slim AS builder
++
++ENV PYTHONSAFEPATH=1 \
++    PYTHONUNBUFFERED=1 \
++    PYTHONDONTWRITEBYTECODE=1 \
++    UV_COMPILE_BYTECODE=0 \
++    UV_LINK_MODE=copy
++
++COPY --from=ghcr.io/astral-sh/uv:0.6 /uv /usr/local/bin/uv
++
++WORKDIR /build
++COPY pyproject.toml uv.lock README.md ./
++COPY src ./src
++
++# 1. Build pure-Python universal wheel and assert py3-none-any.whl
++RUN uv build --wheel --out-dir /wheels && \
++    test "$(ls /wheels/*py3-none-any.whl | wc -l)" -eq 1
++
++# 2. Export cryptographically hashed runtime dependencies and download binary wheels only
++RUN uv export --frozen --no-dev --no-emit-project --format requirements.txt -o /build/requirements.txt && \
++    python -m pip download \
++      --no-cache-dir \
++      --only-binary=:all: \
++      --require-hashes \
++      --dest /wheels \
++      -r /build/requirements.txt
++
++# ---- Stage 2: Hardened Rootless Runtime (USER 1000:1000, PYTHONSAFEPATH=1) ----
++FROM python:3.12-slim AS runtime
++
++ENV PYTHONSAFEPATH=1 \
++    PYTHONUNBUFFERED=1 \
++    PYTHONDONTWRITEBYTECODE=1 \
++    PIP_NO_CACHE_DIR=1 \
++    PIP_DISABLE_PIP_VERSION_CHECK=1 \
++    HOME=/home/agylink \
++    XDG_STATE_HOME=/var/lib/mcp-agy-link/state \
++    XDG_CACHE_HOME=/var/cache/mcp-agy-link \
++    MCP_AGY_DEFAULT_DIR=/workspace \
++    PATH="/opt/venv/bin:$PATH"
++
++RUN groupadd --gid 1000 agylink && \
++    useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agylink --shell /usr/sbin/nologin agylink && \
++    install -d -m 0700 -o 1000 -g 1000 /var/lib/mcp-agy-link/state /var/cache/mcp-agy-link && \
++    install -d -m 0755 -o 1000 -g 1000 /workspace
++
++RUN python -m venv /opt/venv
++COPY --from=builder /wheels /tmp/wheels
++COPY scripts/check_licenses.py /tmp/check_licenses.py
++RUN /opt/venv/bin/pip install \
++      --no-cache-dir \
++      --no-index \
++      --find-links=/tmp/wheels \
++      --only-binary=:all: \
++      --no-deps \
++      /tmp/wheels/*.whl && \
++    /opt/venv/bin/python -P -s /tmp/check_licenses.py && \
++    /opt/venv/bin/pip uninstall -y pip && \
++    rm -rf /tmp/wheels /tmp/check_licenses.py
++
++WORKDIR /workspace
++USER 1000:1000
++
++EXPOSE 8787
++
++ENTRYPOINT ["mcp-agy-link"]
++CMD ["up", "--bind", "0.0.0.0", "--port", "8787"]
+diff --git a/src/mcp_agy_link/GEMINI.md b/src/mcp_agy_link/GEMINI.md
+index 753c10c..ba7b809 100644
+--- a/src/mcp_agy_link/GEMINI.md
++++ b/src/mcp_agy_link/GEMINI.md
+@@ -9,7 +9,7 @@ Top-level package entrypoints, runtime configuration, and shared domain models f
+ 
+ ## What It Depends On
+ - Python stdlib (`argparse`, `dataclasses`, `enum`, `json`, `os`, `pathlib`, `re`, `sys`, `typing`).
+-- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.mcp_server`, `mcp_agy_link.security`, and `mcp_agy_link.store`.
++- Subpackages `mcp_agy_link.agy`, `mcp_agy_link.mcp_server`, `mcp_agy_link.oauth`, `mcp_agy_link.runner`, `mcp_agy_link.security`, `mcp_agy_link.store`, and `mcp_agy_link.tunnel`.
+ 
+ ## What Depends On It
+ - Console script `mcp-agy-link = "mcp_agy_link.cli:main"` (`pyproject.toml`), `python3 -m mcp_agy_link`, and all internal subpackages.
+diff --git a/src/mcp_agy_link/cli.py b/src/mcp_agy_link/cli.py
+index 37fb9a3..1771083 100644
+--- a/src/mcp_agy_link/cli.py
++++ b/src/mcp_agy_link/cli.py
+@@ -81,18 +81,38 @@ def build_parser() -> argparse.ArgumentParser:
+                 default=False,
+                 help="Disable the send_msg_yolo pathway.",
+             )
+-            if name in ("runnerd", "stdio", "up"):
++            if name in ("runnerd", "stdio", "up", "pair"):
+                 sub.add_argument(
+                     "--agy-bin",
+                     default=None,
+                     help="Path or command for the agy CLI binary.",
+                 )
++            if name in ("runnerd", "stdio", "up"):
+                 sub.add_argument(
+                     "--socket-path",
+                     type=str,
+                     default=None,
+                     help="Override path for the 0600 Unix domain socket.",
+                 )
++            if name == "pair":
++                sub.add_argument(
++                    "--public-url",
++                    type=str,
++                    default=None,
++                    help="Canonical external HTTPS URL (e.g. https://agy.example.com).",
++                )
++                sub.add_argument(
++                    "--dry-run",
++                    action="store_true",
++                    default=False,
++                    help="Run pre-flight checks without opening a pairing window.",
++                )
++                sub.add_argument(
++                    "--timeout",
++                    type=float,
++                    default=600.0,
++                    help="Seconds to wait for pairing completion (max 600, default 600).",
++                )
+             if name == "up":
+                 sub.add_argument(
+                     "--public-url",
+@@ -288,5 +308,20 @@ def main(argv: Sequence[str] | None = None) -> int:
+                     return 1
+                 print(f"Revoked {removed} client registration(s).")
+                 return 0
+-    print(f"{args.command}: not yet implemented", file=sys.stderr)
+-    return 1
++    if args.command == "pair":
++        from mcp_agy_link.config import AppConfig
++        from mcp_agy_link.oauth.pairing import run_pair_wizard
++
++        try:
++            cfg = AppConfig.from_env(default_dir=args.default_dir, no_yolo=args.no_yolo)
++        except ValueError as exc:
++            print(f"Configuration error: {exc}", file=sys.stderr)
++            return 2
++        return run_pair_wizard(
++            cfg,
++            public_url=args.public_url,
++            agy_bin=args.agy_bin,
++            dry_run=bool(args.dry_run),
++            timeout_seconds=float(args.timeout),
++        )
++    return 2
+diff --git a/src/mcp_agy_link/oauth/GEMINI.md b/src/mcp_agy_link/oauth/GEMINI.md
+index 6cf1a58..870738d 100644
+--- a/src/mcp_agy_link/oauth/GEMINI.md
++++ b/src/mcp_agy_link/oauth/GEMINI.md
+@@ -1,7 +1,7 @@
+ # GEMINI.md - `mcp_agy_link.oauth`
+ 
+ ## What This Module Is
+-Single-owner OAuth 2.1 Persistent Linking authorization server (`OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, and RFC 7009 revocation.
++Single-owner OAuth 2.1 Persistent Linking authorization server (`endpoints.py`: `OAuthAuthorizationServerProvider`), RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC discovery endpoints, pairing-window-gated 16-URI Dynamic Client Registration (DCR), DNS-pinned SSRF-safe Client ID Metadata Document (CIMD) fetcher, `__Host-agy_csrf` HMAC consent handler, S256 PKCE + RFC 8707 `aud` token exchange, non-rotating 256-bit refresh tokens, RFC 7009 revocation, and the 60-second `mcp-agy-link pair` pre-flight wizard + single-window 10-minute pairing manager (`pairing.py`).
+ 
+ ## What It Depends On
+ - `mcp.server.auth.provider` (`OAuthAuthorizationServerProvider`, `AuthorizationCode`, `RefreshToken`, `AccessToken`, `AuthorizationParams`) and `mcp.shared.auth` (`OAuthClientInformationFull`, `OAuthToken`)
+diff --git a/src/mcp_agy_link/oauth/pairing.py b/src/mcp_agy_link/oauth/pairing.py
+new file mode 100644
+index 0000000..93c6b51
+--- /dev/null
++++ b/src/mcp_agy_link/oauth/pairing.py
+@@ -0,0 +1,202 @@
++"""60-second `mcp-agy-link pair` pre-flight wizard and single-session 10-minute pairing manager."""
++
++from __future__ import annotations
++
++import secrets
++import sys
++import time
++from collections.abc import Callable
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++from typing import TextIO
++
++from mcp_agy_link.agy.catalog import discover_projects
++from mcp_agy_link.agy.doctor import DoctorReport, run_doctor
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.store.state_db import StateDB, hash_token
++from mcp_agy_link.tunnel.detect import IngressReport, detect_ingress
++
++PAIRING_TTL_SECONDS = 600.0
++_PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
++
++
++def generate_pairing_code() -> str:
++    """Generate an unambiguous 8-character CSPRNG pairing code formatted as ``XXXX-XXXX``."""
++    left = "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(4))
++    right = "".join(secrets.choice(_PAIRING_ALPHABET) for _ in range(4))
++    return f"{left}-{right}"
++
++
++def run_pair_wizard(
++    config: AppConfig,
++    *,
++    public_url: str | None = None,
++    agy_bin: str | None = None,
++    dry_run: bool = False,
++    timeout_seconds: float = PAIRING_TTL_SECONDS,
++    poll_interval: float = 0.5,
++    projects_dir: Path | None = None,
++    cli_db_path: Path | None = None,
++    doctor_fn: Callable[..., DoctorReport] = run_doctor,
++    ingress_fn: Callable[..., IngressReport] = detect_ingress,
++    sleep_fn: Callable[[float], None] = time.sleep,
++    monotonic_fn: Callable[[], float] = time.monotonic,
++    out: TextIO | None = None,
++    err: TextIO | None = None,
++) -> int:
++    """Run desk pre-flight checks and manage a single 10-minute OAuth 2.1 pairing window."""
++    out_stream = sys.stdout if out is None else out
++    err_stream = sys.stderr if err is None else err
++
++    if timeout_seconds <= 0:
++        print("Error: --timeout must be greater than 0 seconds.", file=err_stream)
++        return 2
++
++    # 1. Fail-closed UID/root, Landlock/bwrap, and live agy acp handshake pre-flight
++    doc = doctor_fn(
++        agy_bin=agy_bin,
++        workspace_root=config.default_dir,
++        cli_db_path=cli_db_path,
++    )
++    if doc.euid == 0 or not doc.uid_check_ok or not doc.healthy:
++        print("Pre-flight check FAILED (refusing to open pairing window):", file=err_stream)
++        print(doc.to_human(), file=err_stream)
++        return 1
++
++    # 2. Default workspace & discovered projects summary
++    target_projects_dir = (
++        projects_dir
++        if projects_dir is not None
++        else (Path.home() / ".gemini" / "config" / "projects")
++    )
++    projects = discover_projects(target_projects_dir, default_dir=config.default_dir)
++    yolo_label = (
++        "ENABLED (re-approved every launch)" if config.allow_yolo else "DISABLED (--no-yolo)"
++    )
++    sandbox_label = (
++        f"Landlock ABI v{doc.landlock_abi}"
++        if doc.landlock_abi > 0
++        else ("bubblewrap (bwrap)" if doc.bwrap_ok else "VFS sandbox")
++    )
++
++    print("=== mcp-agy-link Pre-Flight Summary ===", file=out_stream)
++    print(f"  Default folder (--default-dir): {config.default_dir}", file=out_stream)
++    print(
++        f"  Discovered projects:            {len(projects)}"
++        + (
++            f" ({', '.join(p.name for p in projects[:5])})"
++            if projects
++            else " (default folder ready)"
++        ),
++        file=out_stream,
++    )
++    print(f"  UID / Split-brain guard:        OK (uid={doc.euid})", file=out_stream)
++    print(
++        f"  Pathway 1 (Low Permissions):    OK ({sandbox_label} + PreToolUse guard)",
++        file=out_stream,
++    )
++    print(f"  Pathway 2 (YOLO Mode):          {yolo_label}", file=out_stream)
++    print(f"  Antigravity ACP handshake:      OK ({doc.acp_handshake_detail})", file=out_stream)
++
++    # 3. Persistent HTTPS ingress check
++    effective_url = public_url if public_url is not None else config.public_url
++    ingress = ingress_fn(effective_url)
++    for w in ingress.warnings:
++        print(
++            f"  WARNING: {w}",
++            file=err_stream if not ingress.ok or not ingress.persistent else out_stream,
++        )
++
++    if not ingress.ok or ingress.mcp_url is None or ingress.public_issuer is None:
++        print("\nIngress pre-flight FAILED: no valid remote HTTPS URL configured.", file=err_stream)
++        for rem in ingress.remediation:
++            print(f"  - {rem}", file=err_stream)
++        print(f"  - {ingress.local_stdio_hint}", file=err_stream)
++        return 1
++
++    persist_tag = "PERSISTENT" if ingress.persistent else "EPHEMERAL (WARNING: rotates on reboot)"
++    print(f"  Ingress ({ingress.kind}):      {ingress.mcp_url} [{persist_tag}]", file=out_stream)
++    for rem in ingress.remediation:
++        print(f"  Note: {rem}", file=out_stream)
++
++    if dry_run:
++        print(
++            "\nDry run complete: pre-flight checks passed (no pairing window opened).",
++            file=out_stream,
++        )
++        out_stream.flush()
++        return 0
++
++    # 4. Single active 10-minute pairing session in StateDB
++    ttl = min(float(timeout_seconds), PAIRING_TTL_SECONDS)
++    with StateDB(config.state_db_path) as sdb:
++        prior_closed = sdb.invalidate_active_pairing_sessions()
++        session_id = f"pair-{secrets.token_hex(16)}"
++        raw_code = generate_pairing_code()
++        code_digest = hash_token(raw_code, key=sdb.hmac_key)
++        expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).isoformat()
++        sdb.create_pairing_session(
++            session_id=session_id,
++            code_digest=code_digest,
++            expires_at=expires_at,
++        )
++
++        if prior_closed > 0:
++            print(
++                f"\nInvalidated {prior_closed} prior active pairing session(s) "
++                "(single active code enforced).",
++                file=out_stream,
++            )
++
++        print("\n=== 60-Second Gemini / MCP Pairing Window OPEN ===", file=out_stream)
++        print(f"  MCP Connector URL:   {ingress.mcp_url}", file=out_stream)
++        print(f"  One-Time Pair Code:  {raw_code}  (expires in {int(ttl)}s)", file=out_stream)
++        print("\nNext Steps:", file=out_stream)
++        print(
++            f"  1. Ensure HTTP server is running: mcp-agy-link up "
++            f"--public-url {ingress.public_issuer} --default-dir {config.default_dir}",
++            file=out_stream,
++        )
++        print(
++            "  2. In Google Gemini (https://gemini.google.com/devmode or Connected Apps), "
++            f"add custom MCP URL: {ingress.mcp_url}",
++            file=out_stream,
++        )
++        print(
++            f"  3. Enter pairing code {raw_code} on the consent screen and click Approve.",
++            file=out_stream,
++        )
++        print("\nWaiting for OAuth 2.1 authorization (press Ctrl+C to cancel)...", file=out_stream)
++        out_stream.flush()
++
++        deadline = monotonic_fn() + ttl
++        consumed = False
++        try:
++            while True:
++                if sdb.is_pairing_session_consumed(session_id):
++                    consumed = True
++                    break
++                remaining = deadline - monotonic_fn()
++                if remaining <= 0:
++                    break
++                sleep_fn(min(poll_interval, remaining))
++        except KeyboardInterrupt:
++            print("\nPairing cancelled via SIGINT; pairing window closed.", file=err_stream)
++            return 130
++        finally:
++            if not consumed:
++                sdb.invalidate_pairing_session(session_id)
++
++        if consumed:
++            print(
++                "\nPairing complete! Client linked persistently and pairing window closed.",
++                file=out_stream,
++            )
++            out_stream.flush()
++            return 0
++
++        print(
++            "\nPairing window timed out without authorization; pairing code invalidated.",
++            file=err_stream,
++        )
++        return 1
+diff --git a/src/mcp_agy_link/store/state_db.py b/src/mcp_agy_link/store/state_db.py
+index 2da507f..267630e 100644
+--- a/src/mcp_agy_link/store/state_db.py
++++ b/src/mcp_agy_link/store/state_db.py
+@@ -729,6 +729,9 @@ class StateDB:
+     ) -> bool:
+         """Constant-time verify *code* against active pairing sessions and consume it."""
+         clean_code = code.strip().upper()
++        compact = clean_code.replace("-", "").replace(" ", "")
++        if len(compact) == 8 and compact.isalnum():
++            clean_code = f"{compact[:4]}-{compact[4:]}"
+         digest = hash_token(clean_code or "EMPTY", key=self._hmac_key)
+         now_dt = datetime.fromisoformat(now_iso) if now_iso else datetime.now(UTC)
+         matched_session_id: str | None = None
+@@ -758,6 +761,32 @@ class StateDB:
+ 
+     # --- Pairing Sessions CRUD ---
+ 
++    def invalidate_active_pairing_sessions(self) -> int:
++        """Mark all unconsumed pairing sessions consumed so at most 1 code is active."""
++        with self._lock:
++            cur = self._conn.execute("UPDATE pairing_sessions SET consumed = 1 WHERE consumed = 0")
++            self._commit_locked()
++            return int(cur.rowcount)
++
++    def is_pairing_session_consumed(self, session_id: str) -> bool:
++        """Return True if *session_id* exists and has been consumed."""
++        with self._lock:
++            row = self._conn.execute(
++                "SELECT consumed FROM pairing_sessions WHERE session_id = ?",
++                (session_id,),
++            ).fetchone()
++        return bool(row is not None and int(row["consumed"]) != 0)
++
++    def invalidate_pairing_session(self, session_id: str) -> bool:
++        """Close/consume a specific pairing session on wizard timeout or SIGINT."""
++        with self._lock:
++            cur = self._conn.execute(
++                "UPDATE pairing_sessions SET consumed = 1 WHERE session_id = ? AND consumed = 0",
++                (session_id,),
++            )
++            self._commit_locked()
++            return cur.rowcount > 0
++
+     def create_pairing_session(
+         self,
+         *,
+diff --git a/src/mcp_agy_link/tunnel/GEMINI.md b/src/mcp_agy_link/tunnel/GEMINI.md
+new file mode 100644
+index 0000000..b0d044a
+--- /dev/null
++++ b/src/mcp_agy_link/tunnel/GEMINI.md
+@@ -0,0 +1,18 @@
++# GEMINI.md - `mcp_agy_link.tunnel`
++
++## What This Module Is
++Persistent HTTPS ingress detector (`detect.py`) for `mcp-agy-link pair` and remote OAuth 2.1 Persistent Linking. Classifies explicit `--public-url` configurations (Nginx Proxy Manager, Caddy, Named Cloudflare Tunnel, loopback HTTP, or ephemeral `*.trycloudflare.com` quick-tunnels) and auto-probes local `tailscale funnel status` and `cloudflared` configurations without emitting `SIGKILL` or process-group signals.
++
++## What It Depends On
++- Python stdlib (`dataclasses`, `json`, `os`, `pathlib`, `re`, `shutil`, `stat`, `subprocess`, `typing`, `urllib.parse`).
++- `mcp_agy_link.agy.proc_safety` (`safe_terminate_sync` for bounded `SIGTERM`-only subprocess timeout cleanup).
++- `mcp_agy_link.oauth.endpoints` (`canonical_mcp_resource`, `normalize_public_issuer`).
++
++## What Depends On It
++- `mcp_agy_link.oauth.pairing` (`run_pair_wizard` pre-flight ingress check).
++- `mcp_agy_link.cli` (`mcp-agy-link pair`).
++
++## Security & Behavioral Contracts
++- **Fail-Closed Cleartext Remote Rejection:** Remote `http://` URLs (outside `127.0.0.1`, `localhost`, `::1`) and URLs containing embedded userinfo or unsupported schemes return `ok=False, kind="rejected_cleartext"`.
++- **Ephemeral Quick-Tunnel Warning (`*.trycloudflare.com`):** Flags `persistent=False` and emits an explicit warning that `*.trycloudflare.com` URLs rotate on restart/reboot, breaking OAuth 2.1 Persistent Linking, with remediation for Named Cloudflare Tunnels (`--http-host-header`) or Tailscale Funnel.
++- **Zero-`SIGKILL` Bounded Probing:** Subprocess probes (`tailscale`, `cloudflared`) run with `subprocess.Popen` + `communicate(timeout=...)` and terminate exclusively via `safe_terminate_sync` (`stdin.close()` -> validated direct-child `proc.terminate()`). Config files are read with `O_NOFOLLOW` regular-file verification and a `256 KiB` cap.
+diff --git a/src/mcp_agy_link/tunnel/__init__.py b/src/mcp_agy_link/tunnel/__init__.py
+new file mode 100644
+index 0000000..aefa53f
+--- /dev/null
++++ b/src/mcp_agy_link/tunnel/__init__.py
+@@ -0,0 +1,7 @@
++"""Persistent HTTPS ingress and tunnel readiness detection for mcp-agy-link."""
++
++from __future__ import annotations
++
++from mcp_agy_link.tunnel.detect import IngressKind, IngressReport, detect_ingress
++
++__all__ = ["IngressKind", "IngressReport", "detect_ingress"]
+diff --git a/src/mcp_agy_link/tunnel/detect.py b/src/mcp_agy_link/tunnel/detect.py
+new file mode 100644
+index 0000000..cb1bbb5
+--- /dev/null
++++ b/src/mcp_agy_link/tunnel/detect.py
+@@ -0,0 +1,486 @@
++"""Persistent ingress detector inspecting --public-url, Tailscale Funnel, and cloudflared."""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import shutil
++import stat
++import subprocess
++import urllib.parse
++from collections.abc import Callable, Sequence
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Literal
++
++from mcp_agy_link.agy.proc_safety import safe_terminate_sync
++from mcp_agy_link.oauth.endpoints import canonical_mcp_resource, normalize_public_issuer
++
++IngressKind = Literal[
++    "explicit_https",
++    "loopback_http",
++    "ephemeral_trycloudflare",
++    "tailscale_funnel",
++    "cloudflare_named",
++    "rejected_cleartext",
++    "unconfigured",
++]
++
++ProbeRunner = Callable[[Sequence[str], float], tuple[int | None, str, str]]
++
++_LOCAL_STDIO_HINT = "Local zero-tunnel mode works in 5 seconds: mcp-agy-link stdio"
++_MAX_CONFIG_BYTES = 262_144
++_TS_DOMAIN_RE = re.compile(r"https://([a-zA-Z0-9._-]+\.ts\.net)(?::\d+)?(?:/|\b)")
++_YAML_KV_RE = re.compile(r"^\s*-?\s*([A-Za-z0-9_-]+)\s*:\s*(.+?)\s*$")
++
++
++@dataclass(frozen=True, slots=True)
++class IngressReport:
++    """Result of inspecting external HTTPS ingress readiness for OAuth 2.1 Persistent Linking."""
++
++    ok: bool
++    kind: IngressKind
++    public_issuer: str | None
++    mcp_url: str | None
++    persistent: bool
++    warnings: tuple[str, ...]
++    remediation: tuple[str, ...]
++    local_stdio_hint: str = _LOCAL_STDIO_HINT
++
++
++def _run_bounded_probe(
++    argv: Sequence[str], timeout_seconds: float = 3.0
++) -> tuple[int | None, str, str]:
++    """Execute a short diagnostic command using Popen + safe_terminate_sync (zero SIGKILL)."""
++    try:
++        proc = subprocess.Popen(  # noqa: S603
++            list(argv),
++            stdin=subprocess.PIPE,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++        )
++    except OSError as exc:
++        return None, "", str(exc)
++
++    try:
++        out, err = proc.communicate(timeout=timeout_seconds)
++        return proc.returncode, out, err
++    except subprocess.TimeoutExpired:
++        safe_terminate_sync(proc, eof_wait_seconds=0.3, term_wait_seconds=1.0)
++        return None, "", "probe timed out"
++    finally:
++        if proc.poll() is None:
++            safe_terminate_sync(proc, eof_wait_seconds=0.2, term_wait_seconds=0.5)
++
++
++def _read_regular_file_bounded(path: Path, max_bytes: int = _MAX_CONFIG_BYTES) -> str | None:
++    """Read a non-symlink regular file up to *max_bytes* safely via O_NOFOLLOW."""
++    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
++    try:
++        st = os.lstat(path)
++        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
++            return None
++        fd = os.open(path, flags)
++    except OSError:
++        return None
++    try:
++        fst = os.fstat(fd)
++        if not stat.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
++            return None
++        raw = os.read(fd, max_bytes)
++    finally:
++        os.close(fd)
++    try:
++        return raw.decode("utf-8")
++    except UnicodeDecodeError:
++        return None
++
++
++def _is_trycloudflare_host(hostname: str) -> bool:
++    clean = hostname.strip().lower().rstrip(".")
++    return clean == "trycloudflare.com" or clean.endswith(".trycloudflare.com")
++
++
++def _evaluate_explicit_url(raw_url: str) -> IngressReport:
++    cleaned = raw_url.strip()
++    parsed = urllib.parse.urlsplit(cleaned)
++    scheme = parsed.scheme.lower()
++    hostname = (parsed.hostname or "").lower()
++
++    if parsed.username is not None or parsed.password is not None:
++        return IngressReport(
++            ok=False,
++            kind="rejected_cleartext",
++            public_issuer=None,
++            mcp_url=None,
++            persistent=False,
++            warnings=("Public URL must not embed credentials/userinfo.",),
++            remediation=(
++                "Pass a clean HTTPS origin such as --public-url https://agy.example.com.",
++            ),
++        )
++
++    if scheme not in ("http", "https") or not hostname or not parsed.netloc:
++        return IngressReport(
++            ok=False,
++            kind="rejected_cleartext",
++            public_issuer=None,
++            mcp_url=None,
++            persistent=False,
++            warnings=(f"Invalid public URL: {raw_url!r}",),
++            remediation=(
++                "Use https://<your-domain> (or http://127.0.0.1:8787 for local testing).",
++            ),
++        )
++
++    try:
++        _ = parsed.port
++        issuer = normalize_public_issuer(cleaned)
++    except ValueError as exc:
++        return IngressReport(
++            ok=False,
++            kind="rejected_cleartext",
++            public_issuer=None,
++            mcp_url=None,
++            persistent=False,
++            warnings=(f"Invalid public URL: {exc}",),
++            remediation=("Use https://<your-domain> with a valid port.",),
++        )
++
++    if scheme == "http":
++        if hostname in ("127.0.0.1", "localhost", "::1"):
++            return IngressReport(
++                ok=True,
++                kind="loopback_http",
++                public_issuer=issuer,
++                mcp_url=canonical_mcp_resource(issuer),
++                persistent=True,
++                warnings=(
++                    "Loopback http:// URL is reachable only on this machine "
++                    "(not Google Gemini Web/App).",
++                ),
++                remediation=(
++                    "For Google Gemini App or Claude.ai, expose an HTTPS origin via "
++                    "Tailscale Funnel, Named Cloudflare Tunnel, or Nginx Proxy Manager / Caddy.",
++                ),
++            )
++        return IngressReport(
++            ok=False,
++            kind="rejected_cleartext",
++            public_issuer=None,
++            mcp_url=None,
++            persistent=False,
++            warnings=(f"Cleartext remote HTTP ({issuer}) is forbidden for OAuth 2.1.",),
++            remediation=(
++                "Configure TLS termination and pass an https:// --public-url (Tailscale Funnel, "
++                "Named Cloudflare Tunnel, or Nginx Proxy Manager / Caddy).",
++            ),
++        )
++
++    if _is_trycloudflare_host(hostname):
++        return IngressReport(
++            ok=True,
++            kind="ephemeral_trycloudflare",
++            public_issuer=issuer,
++            mcp_url=canonical_mcp_resource(issuer),
++            persistent=False,
++            warnings=(
++                "EPHEMERAL QUICK TUNNEL DETECTED (*.trycloudflare.com): hostname rotates on "
++                "reboot/restart, invalidating OAuth 2.1 issuer and breaking Persistent Linking!",
++            ),
++            remediation=(
++                "Switch to a Named Cloudflare Tunnel (`cloudflared tunnel create` with "
++                "`httpHostHeader: <fqdn>` / `--http-host-header <fqdn>`) or Tailscale Funnel "
++                "(`tailscale funnel --bg 8787`).",
++            ),
++        )
++
++    return IngressReport(
++        ok=True,
++        kind="explicit_https",
++        public_issuer=issuer,
++        mcp_url=canonical_mcp_resource(issuer),
++        persistent=True,
++        warnings=(),
++        remediation=(
++            f"Ensure your reverse proxy forwards Host: {urllib.parse.urlsplit(issuer).netloc} and "
++            "X-Forwarded-Proto: https (and pass --trusted-proxy <proxy-ip> to `mcp-agy-link up`).",
++        ),
++    )
++
++
++def _probe_tailscale_funnel(
++    ts_bin: str,
++    *,
++    bind_port: int,
++    timeout: float,
++    runner: ProbeRunner,
++    warnings_out: list[str],
++    remediation_out: list[str],
++) -> IngressReport | None:
++    rc, out, err = runner([ts_bin, "funnel", "status", "--json"], timeout)
++    combined = f"{out}\n{err}"
++    lower_comb = combined.lower()
++
++    if (
++        "funnel not available" in lower_comb
++        or "nodeattrs" in lower_comb
++        or "not allowed" in lower_comb
++        or "https must be enabled" in lower_comb
++    ):
++        warnings_out.append(
++            "Tailscale detected, but Tailscale Funnel ACL (`nodeAttrs` funnel) or "
++            "HTTPS certs are not enabled."
++        )
++        remediation_out.append(
++            f"Enable HTTPS Certificates and `funnel` nodeAttrs ACL in Tailscale Admin, then run: "
++            f"tailscale funnel --bg {bind_port}"
++        )
++        return None
++
++    if rc == 0 and out.strip():
++        try:
++            data: Any = json.loads(out)
++        except json.JSONDecodeError:
++            data = None
++
++        if isinstance(data, dict):
++            allow_funnel = data.get("AllowFunnel")
++            if isinstance(allow_funnel, dict) and allow_funnel:
++                for host_port, enabled in allow_funnel.items():
++                    if enabled is True and isinstance(host_port, str):
++                        host = host_port.split(":", 1)[0].strip().rstrip(".").lower()
++                        if host.endswith(".ts.net"):
++                            issuer = f"https://{host}"
++                            return IngressReport(
++                                ok=True,
++                                kind="tailscale_funnel",
++                                public_issuer=issuer,
++                                mcp_url=canonical_mcp_resource(issuer),
++                                persistent=True,
++                                warnings=tuple(warnings_out),
++                                remediation=(),
++                            )
++            warnings_out.append(
++                f"Tailscale is installed, but no active Funnel route is exposing port {bind_port}."
++            )
++            remediation_out.append(
++                f"Enable Funnel ACLs if needed and run: tailscale funnel --bg {bind_port}"
++            )
++            return None
++
++    # Fallback text inspection (`tailscale funnel status` without --json)
++    rc_txt, out_txt, err_txt = runner([ts_bin, "funnel", "status"], timeout)
++    txt_comb = f"{out_txt}\n{err_txt}"
++    low_txt = txt_comb.lower()
++    if (
++        "nodeattrs" in low_txt
++        or "funnel not available" in low_txt
++        or "https must be enabled" in low_txt
++    ):
++        warnings_out.append(
++            "Tailscale detected, but Tailscale Funnel ACL (`nodeAttrs` funnel) or "
++            "HTTPS certs are missing."
++        )
++        remediation_out.append(
++            f"Enable HTTPS Certificates and `funnel` nodeAttrs ACL in Tailscale Admin, then run: "
++            f"tailscale funnel --bg {bind_port}"
++        )
++        return None
++    if rc_txt == 0 and "funnel on" in low_txt:
++        m = _TS_DOMAIN_RE.search(txt_comb)
++        if m:
++            issuer = f"https://{m.group(1).lower().rstrip('.')}"
++            return IngressReport(
++                ok=True,
++                kind="tailscale_funnel",
++                public_issuer=issuer,
++                mcp_url=canonical_mcp_resource(issuer),
++                persistent=True,
++                warnings=tuple(warnings_out),
++                remediation=(),
++            )
++    return None
++
++
++def _parse_cloudflared_yaml(text: str) -> tuple[str | None, str | None, bool]:
++    """Extract (tunnel_id, first_named_hostname, has_http_host_header) from cloudflared YAML."""
++    tunnel_id: str | None = None
++    hostname: str | None = None
++    has_host_header = False
++    saw_trycloudflare = False
++
++    for raw_line in text.splitlines():
++        line = raw_line.split("#", 1)[0].strip()
++        if not line:
++            continue
++        m = _YAML_KV_RE.match(line)
++        if not m:
++            continue
++        key = m.group(1).lower()
++        val = m.group(2).strip().strip("\"'")
++        if not val:
++            continue
++        if key == "tunnel" and tunnel_id is None:
++            tunnel_id = val
++        elif key == "hostname":
++            if _is_trycloudflare_host(val):
++                saw_trycloudflare = True
++            elif hostname is None and "." in val:
++                hostname = val.lower().rstrip(".")
++        elif key in ("httphostheader", "http-host-header"):
++            has_host_header = True
++
++    if hostname is None and saw_trycloudflare:
++        return tunnel_id, "ephemeral.trycloudflare.com", has_host_header
++    return tunnel_id, hostname, has_host_header
++
++
++def _probe_cloudflared(
++    cf_bin: str | None,
++    *,
++    config_paths: Sequence[Path],
++    timeout: float,
++    runner: ProbeRunner,
++    warnings_out: list[str],
++    remediation_out: list[str],
++) -> IngressReport | None:
++    for cfg_path in config_paths:
++        content = _read_regular_file_bounded(cfg_path)
++        if not content:
++            continue
++        _tunnel_id, hostname, has_host_header = _parse_cloudflared_yaml(content)
++        if hostname is not None:
++            if _is_trycloudflare_host(hostname):
++                warnings_out.append(
++                    f"cloudflared config {cfg_path} references ephemeral *.trycloudflare.com, "
++                    "which rotates on reboot and breaks Persistent Linking."
++                )
++                continue
++            issuer = normalize_public_issuer(f"https://{hostname}")
++            local_warnings = list(warnings_out)
++            local_remediation = list(remediation_out)
++            if not has_host_header:
++                local_warnings.append(
++                    f"Named Cloudflare Tunnel in {cfg_path} does not set "
++                    f"`httpHostHeader: {hostname}`; Host mismatches trigger HTTP 421 unless "
++                    "--http-host-header / httpHostHeader is set."
++                )
++                local_remediation.append(
++                    f"Add `originRequest: {{ httpHostHeader: {hostname} }}` in {cfg_path} "
++                    f"(or pass `--http-host-header {hostname}`) and start "
++                    f"`mcp-agy-link up --public-url {issuer}`."
++                )
++            return IngressReport(
++                ok=True,
++                kind="cloudflare_named",
++                public_issuer=issuer,
++                mcp_url=canonical_mcp_resource(issuer),
++                persistent=True,
++                warnings=tuple(local_warnings),
++                remediation=tuple(local_remediation),
++            )
++
++    if cf_bin is not None:
++        rc, out, _err = runner([cf_bin, "tunnel", "list", "--output", "json"], timeout)
++        if rc == 0 and out.strip():
++            try:
++                tunnels = json.loads(out)
++            except json.JSONDecodeError:
++                tunnels = None
++            if isinstance(tunnels, list) and tunnels:
++                names = [
++                    str(t.get("name"))
++                    for t in tunnels
++                    if isinstance(t, dict) and t.get("name") and not t.get("deleted_at")
++                ]
++                if names:
++                    warnings_out.append(
++                        f"Named Cloudflare Tunnel(s) found ({', '.join(names[:3])}), "
++                        "but no local hostname config was detected."
++                    )
++                    remediation_out.append(
++                        "Pass `--public-url https://<your-tunnel-fqdn>` and configure "
++                        "`--http-host-header <your-tunnel-fqdn>` (avoid `cloudflared tunnel "
++                        "--url` *.trycloudflare.com quick tunnels, which rotate on reboot "
++                        "and break Persistent Linking)."
++                    )
++    return None
++
++
++def detect_ingress(
++    public_url: str | None = None,
++    *,
++    bind_port: int = 8787,
++    probe_timeout: float = 3.0,
++    which_fn: Callable[[str], str | None] = shutil.which,
++    probe_runner: ProbeRunner | None = None,
++    cloudflared_config_paths: Sequence[Path] | None = None,
++) -> IngressReport:
++    """Inspect persistent HTTPS ingress readiness across --public-url, Tailscale, & cloudflared."""
++    if public_url is not None and public_url.strip():
++        return _evaluate_explicit_url(public_url)
++
++    runner = _run_bounded_probe if probe_runner is None else probe_runner
++    warnings: list[str] = []
++    remediation: list[str] = []
++
++    ts_bin = which_fn("tailscale")
++    if ts_bin:
++        ts_report = _probe_tailscale_funnel(
++            ts_bin,
++            bind_port=bind_port,
++            timeout=probe_timeout,
++            runner=runner,
++            warnings_out=warnings,
++            remediation_out=remediation,
++        )
++        if ts_report is not None:
++            return ts_report
++
++    cf_bin = which_fn("cloudflared")
++    default_cf_paths: tuple[Path, ...] = (
++        Path.home() / ".cloudflared" / "config.yml",
++        Path.home() / ".cloudflared" / "config.yaml",
++        Path("/etc/cloudflared/config.yml"),
++    )
++    cf_paths = (
++        tuple(cloudflared_config_paths)
++        if cloudflared_config_paths is not None
++        else default_cf_paths
++    )
++    cf_report = _probe_cloudflared(
++        cf_bin,
++        config_paths=cf_paths,
++        timeout=probe_timeout,
++        runner=runner,
++        warnings_out=warnings,
++        remediation_out=remediation,
++    )
++    if cf_report is not None:
++        return cf_report
++
++    if not remediation:
++        remediation.extend(
++            [
++                f"Option A (Tailscale Funnel): `tailscale funnel --bg {bind_port}`",
++                "Option B (Named Cloudflare Tunnel): configure `httpHostHeader` -> "
++                f"`http://127.0.0.1:{bind_port}` (do NOT use ephemeral `*.trycloudflare.com`, "
++                "which rotates on reboot)",
++                "Option C (Nginx Proxy Manager / Caddy): pass `--public-url https://<your-domain>`",
++            ]
++        )
++    if not warnings:
++        warnings.append("No active persistent HTTPS ingress detected.")
++
++    return IngressReport(
++        ok=False,
++        kind="unconfigured",
++        public_issuer=None,
++        mcp_url=None,
++        persistent=False,
++        warnings=tuple(warnings),
++        remediation=tuple(remediation),
++    )
+diff --git a/tests/unit/test_config_and_models.py b/tests/unit/test_config_and_models.py
+index 5c8489a..703f2a5 100644
+--- a/tests/unit/test_config_and_models.py
++++ b/tests/unit/test_config_and_models.py
+@@ -115,11 +115,8 @@ def test_cli_version_and_subcommand_stubs(
+     assert f"mcp-agy-link {__version__}" in captured.out
+ 
+     assert cli.main([]) == 2
+-    for sub in ("pair",):
+-        rc = cli.main([sub])
+-        assert rc == 1
+-        err = capsys.readouterr().err
+-        assert f"{sub}: not yet implemented" in err
++    assert cli.main(["auth", "revoke"]) == 2
++    capsys.readouterr()
+ 
+     # Verify `cli.main(["auth", ...])` and `cli.main(["up", ...])`
+     assert cli.main(["auth"]) == 2
+diff --git a/tests/unit/test_doctor_cli.py b/tests/unit/test_doctor_cli.py
+index c8a3820..88e9b73 100644
+--- a/tests/unit/test_doctor_cli.py
++++ b/tests/unit/test_doctor_cli.py
+@@ -160,7 +160,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
+     tmp_path: Path, capsys: pytest.CaptureFixture[str]
+ ) -> None:
+     assert main([]) == 2
+-    assert main(["pair"]) == 1
++    assert main(["pair", "--timeout", "0"]) == 2
+     _ = capsys.readouterr()
+ 
+     # 1. Real spawn OSError (non-executable file exists on disk -> PermissionError)
+diff --git a/tests/unit/test_overlay_and_hook_guard.py b/tests/unit/test_overlay_and_hook_guard.py
+index 807f491..97bbbf7 100644
+--- a/tests/unit/test_overlay_and_hook_guard.py
++++ b/tests/unit/test_overlay_and_hook_guard.py
+@@ -401,8 +401,8 @@ def test_cli_hook_guard_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixture
+     assert main([]) == 2
+     capsys.readouterr()
+ 
+-    # Unimplemented stub -> exit 1
+-    assert main(["pair"]) == 1
++    # Invalid pair timeout -> exit 2
++    assert main(["pair", "--timeout", "-1"]) == 2
+     capsys.readouterr()
+ 
+     # Doctor subcommand
+diff --git a/tests/unit/test_pairing_and_tunnel_detect.py b/tests/unit/test_pairing_and_tunnel_detect.py
+new file mode 100644
+index 0000000..edb6a47
+--- /dev/null
++++ b/tests/unit/test_pairing_and_tunnel_detect.py
+@@ -0,0 +1,510 @@
++"""Unit tests for tunnel/detect.py, oauth/pairing.py, cli.py pair, and container contracts."""
++
++from __future__ import annotations
++
++import io
++import json
++import re
++import sys
++from collections.abc import Sequence
++from pathlib import Path
++
++import pytest
++
++from mcp_agy_link import cli
++from mcp_agy_link.agy.doctor import DoctorReport
++from mcp_agy_link.config import AppConfig
++from mcp_agy_link.oauth.pairing import generate_pairing_code, run_pair_wizard
++from mcp_agy_link.store.state_db import StateDB
++from mcp_agy_link.tunnel import detect_ingress
++from mcp_agy_link.tunnel.detect import _read_regular_file_bounded, _run_bounded_probe
++
++_FAKE_AGY = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
++
++
++def _healthy_doctor(*, euid: int = 1000, uid_ok: bool = True, healthy: bool = True) -> DoctorReport:
++    return DoctorReport(
++        healthy=healthy,
++        euid=euid,
++        uid_check_ok=uid_ok,
++        uid_check_detail="OK" if uid_ok else "split-brain uid mismatch",
++        landlock_abi=5,
++        bwrap_ok=True,
++        bwrap_detail="OK",
++        acp_handshake_ok=healthy,
++        acp_handshake_detail="session s-1",
++        pre_tool_use_ok=healthy,
++    )
++
++
++def test_detect_ingress_explicit_urls_and_trycloudflare_warning() -> None:
++    # 1. Persistent custom HTTPS (Nginx Proxy Manager / Caddy)
++    rep_https = detect_ingress("https://agy.hackedyour.info")
++    assert rep_https.ok is True
++    assert rep_https.kind == "explicit_https"
++    assert rep_https.persistent is True
++    assert rep_https.public_issuer == "https://agy.hackedyour.info"
++    assert rep_https.mcp_url == "https://agy.hackedyour.info/mcp"
++
++    # 2. Ephemeral *.trycloudflare.com warns loudly about reboot rotation
++    rep_trycf = detect_ingress("https://random-words-123.trycloudflare.com")
++    assert rep_trycf.ok is True
++    assert rep_trycf.kind == "ephemeral_trycloudflare"
++    assert rep_trycf.persistent is False
++    assert any("rotates" in w and "Persistent Linking" in w for w in rep_trycf.warnings)
++
++    # 3. Loopback HTTP allowed for local dev with warning
++    rep_loop = detect_ingress("http://127.0.0.1:8787")
++    assert rep_loop.ok is True
++    assert rep_loop.kind == "loopback_http"
++    assert rep_loop.persistent is True
++    assert rep_loop.mcp_url == "http://127.0.0.1:8787/mcp"
++
++    # 4. Non-loopback cleartext HTTP, userinfo, bad scheme, and invalid port rejected fail-closed
++    for bad in (
++        "http://192.168.1.133:8787",
++        "http://agy.example.com",
++        "https://user:secret@agy.example.com",
++        "ftp://agy.example.com",
++        "https://",
++        "https://agy.example.com:99999",
++    ):
++        rep_bad = detect_ingress(bad)
++        assert rep_bad.ok is False
++        assert rep_bad.kind == "rejected_cleartext"
++        assert rep_bad.public_issuer is None
++
++
++def test_detect_ingress_tailscale_funnel_and_cloudflared_probes(tmp_path: Path) -> None:
++    # 1. Real _run_bounded_probe positive, OSError, and real timeout (zero SIGKILL!)
++    rc, out, _ = _run_bounded_probe([sys.executable, "-c", "print('hello-probe')"], 3.0)
++    assert rc == 0 and "hello-probe" in out
++
++    rc_miss, _, err_miss = _run_bounded_probe(["/nonexistent/probe-binary-xyz"], 1.0)
++    assert rc_miss is None and err_miss
++
++    rc_to, _, err_to = _run_bounded_probe(
++        [sys.executable, "-c", "import time; time.sleep(10)"],
++        0.15,
++    )
++    assert rc_to is None and err_to == "probe timed out"
++
++    # 2. _read_regular_file_bounded symlink, missing, oversized, and invalid UTF-8 protection
++    reg = tmp_path / "ok.yml"
++    reg.write_text("tunnel: t1\n", encoding="utf-8")
++    assert _read_regular_file_bounded(reg) == "tunnel: t1\n"
++    assert _read_regular_file_bounded(tmp_path / "missing.yml") is None
++    sym = tmp_path / "sym.yml"
++    sym.symlink_to(reg)
++    assert _read_regular_file_bounded(sym) is None
++    assert _read_regular_file_bounded(reg, max_bytes=2) is None
++    bad_utf = tmp_path / "bad.yml"
++    bad_utf.write_bytes(b"\xff\xfe\xfd")
++    assert _read_regular_file_bounded(bad_utf) is None
++
++    # 3. Tailscale Funnel JSON positive detection
++    def _ts_ok_probe(argv: Sequence[str], _to: float) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return (
++                0,
++                json.dumps({"AllowFunnel": {"meatloaf.tail1234.ts.net:443": True}}),
++                "",
++            )
++        return 1, "", ""
++
++    rep_ts = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/tailscale" if name == "tailscale" else None,
++        probe_runner=_ts_ok_probe,
++        cloudflared_config_paths=(),
++    )
++    assert rep_ts.ok is True
++    assert rep_ts.kind == "tailscale_funnel"
++    assert rep_ts.mcp_url == "https://meatloaf.tail1234.ts.net/mcp"
++
++    # 4. Tailscale Funnel missing ACLs (`nodeAttrs` / `Funnel not available`) + text fallback
++    def _ts_acl_missing(argv: Sequence[str], _to: float) -> tuple[int | None, str, str]:
++        del argv
++        return 1, "", "Funnel not available; nodeAttrs funnel ACL required"
++
++    rep_no_acl = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/tailscale" if name == "tailscale" else None,
++        probe_runner=_ts_acl_missing,
++        cloudflared_config_paths=(),
++    )
++    assert rep_no_acl.ok is False
++    assert any("Funnel ACL" in w for w in rep_no_acl.warnings)
++
++    def _ts_empty_json_then_text(argv: Sequence[str], _to: float) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return 1, "not-json", ""
++        return 0, "https://box.tail99.ts.net (Funnel on)\n|-- / proxy http://127.0.0.1:8787", ""
++
++    rep_ts_txt = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/tailscale" if name == "tailscale" else None,
++        probe_runner=_ts_empty_json_then_text,
++        cloudflared_config_paths=(),
++    )
++    assert rep_ts_txt.ok is True
++    assert rep_ts_txt.mcp_url == "https://box.tail99.ts.net/mcp"
++
++    def _ts_inactive_json_and_txt_acl(
++        argv: Sequence[str], _to: float
++    ) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return 0, json.dumps({"AllowFunnel": {}}), ""
++        return 0, "", ""
++
++    rep_ts_inactive = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/tailscale" if name == "tailscale" else None,
++        probe_runner=_ts_inactive_json_and_txt_acl,
++        cloudflared_config_paths=(),
++    )
++    assert rep_ts_inactive.ok is False
++
++    def _ts_txt_acl_err(argv: Sequence[str], _to: float) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return 1, "", ""
++        return 1, "HTTPS must be enabled in admin console", ""
++
++    rep_ts_txt_acl = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/tailscale" if name == "tailscale" else None,
++        probe_runner=_ts_txt_acl_err,
++        cloudflared_config_paths=(),
++    )
++    assert rep_ts_txt_acl.ok is False
++    assert any("HTTPS certs" in w for w in rep_ts_txt_acl.warnings)
++
++    def _ts_bad_json_and_non_ts_allow(
++        argv: Sequence[str], _to: float
++    ) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return (
++                0,
++                json.dumps(
++                    {
++                        "AllowFunnel": {
++                            "disabled.ts.net:443": False,
++                            "custom.example.com:443": True,
++                            "active.tail42.ts.net:443": True,
++                        }
++                    }
++                ),
++                "",
++            )
++        return 1, "", ""
++
++    assert (
++        detect_ingress(
++            None,
++            which_fn=lambda n: "/usr/bin/tailscale" if n == "tailscale" else None,
++            probe_runner=_ts_bad_json_and_non_ts_allow,
++            cloudflared_config_paths=(),
++        ).mcp_url
++        == "https://active.tail42.ts.net/mcp"
++    )
++
++    def _ts_rc0_invalid_json_and_funnel_on_no_domain(
++        argv: Sequence[str], _to: float
++    ) -> tuple[int | None, str, str]:
++        if "--json" in argv:
++            return 0, "{not-json", ""
++        return 0, "Funnel on without ts domain", ""
++
++    assert (
++        detect_ingress(
++            None,
++            which_fn=lambda n: "/usr/bin/tailscale" if n == "tailscale" else None,
++            probe_runner=_ts_rc0_invalid_json_and_funnel_on_no_domain,
++            cloudflared_config_paths=(),
++        ).ok
++        is False
++    )
++
++    # 5. Cloudflared Named Tunnel config (with and without httpHostHeader, plus trycloudflare skip)
++    cf_empty = tmp_path / "cf_empty.yml"
++    cf_empty.write_text('ingress:\n  - service: http_status:404\nhostname: ""\n', encoding="utf-8")
++    cf_try = tmp_path / "cf_try.yml"
++    cf_try.write_text(
++        "# comment\ntunnel: quick\nhostname: demo.trycloudflare.com\n", encoding="utf-8"
++    )
++    cf_no_hdr = tmp_path / "cf_no_hdr.yml"
++    cf_no_hdr.write_text(
++        "tunnel: named-1\n- hostname: agy.example.org\n- hostname: second.example.org\n",
++        encoding="utf-8",
++    )
++    rep_cf_warn = detect_ingress(
++        None,
++        which_fn=lambda _: None,
++        cloudflared_config_paths=(cf_empty, cf_try, cf_no_hdr),
++    )
++    assert rep_cf_warn.ok is True
++    assert rep_cf_warn.kind == "cloudflare_named"
++    assert rep_cf_warn.mcp_url == "https://agy.example.org/mcp"
++    assert any("trycloudflare.com" in w for w in rep_cf_warn.warnings)
++    assert any("httpHostHeader" in w for w in rep_cf_warn.warnings)
++
++    cf_with_hdr = tmp_path / "cf_hdr.yml"
++    cf_with_hdr.write_text(
++        "tunnel: named-2\nhostname: agy2.example.org\nhttpHostHeader: agy2.example.org\n",
++        encoding="utf-8",
++    )
++    rep_cf_clean = detect_ingress(
++        None,
++        which_fn=lambda _: None,
++        cloudflared_config_paths=(cf_with_hdr,),
++    )
++    assert rep_cf_clean.ok is True
++    assert rep_cf_clean.warnings == ()
++
++    # Cloudflared tunnel list fallback when no local config has hostname
++    def _cf_list_probe(argv: Sequence[str], _to: float) -> tuple[int | None, str, str]:
++        assert "tunnel" in argv
++        return 0, json.dumps([{"name": "meatloaf-prod", "deleted_at": None}]), ""
++
++    rep_cf_list = detect_ingress(
++        None,
++        which_fn=lambda name: "/usr/bin/cloudflared" if name == "cloudflared" else None,
++        probe_runner=_cf_list_probe,
++        cloudflared_config_paths=(tmp_path / "absent.yml",),
++    )
++    assert rep_cf_list.ok is False
++    assert any("meatloaf-prod" in w for w in rep_cf_list.warnings)
++    assert "mcp-agy-link stdio" in rep_cf_list.local_stdio_hint
++
++    for bad_cf_out in ("{bad", json.dumps([{"name": "old", "deleted_at": "2026-01-01"}])):
++        assert (
++            detect_ingress(
++                None,
++                which_fn=lambda n: "/usr/bin/cloudflared" if n == "cloudflared" else None,
++                probe_runner=lambda _a, _t, _o=bad_cf_out: (0, _o, ""),  # type: ignore[misc]
++                cloudflared_config_paths=(),
++            ).ok
++            is False
++        )
++
++    # Completely unconfigured host (no tailscale, no cloudflared)
++    rep_none = detect_ingress(
++        None,
++        which_fn=lambda _: None,
++        cloudflared_config_paths=(),
++    )
++    assert rep_none.ok is False
++    assert rep_none.kind == "unconfigured"
++    assert len(rep_none.remediation) == 3
++
++
++def test_pair_wizard_preflight_single_active_window_sigint_and_cli(
++    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
++) -> None:
++    ws = tmp_path / "MeatloafBot"
++    ws.mkdir()
++    proj_dir = tmp_path / "projects"
++    proj_dir.mkdir()
++    proj_target = tmp_path / "other-proj"
++    proj_target.mkdir()
++    (proj_dir / "p1.json").write_text(
++        json.dumps(
++            {
++                "name": "other-proj",
++                "projectResources": {"resources": [{"folderUri": proj_target.as_uri()}]},
++            }
++        ),
++        encoding="utf-8",
++    )
++    state_dir = tmp_path / "state" / "mcp-agy-link"
++    cache_dir = tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
++    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
++    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
++
++    cfg = AppConfig(
++        default_dir=ws,
++        state_dir=state_dir,
++        state_db_path=state_dir / "state.db",
++        cache_dir=cache_dir,
++        allow_yolo=True,
++        public_url="https://agy.hackedyour.info",
++    )
++
++    # 1. Code format check (XXXX-XXXX unambiguous Crockford alphabet)
++    for _ in range(20):
++        c = generate_pairing_code()
++        assert re.fullmatch(
++            r"[23456789ABCDEFGHJKMNPQRSTVWXYZ]{4}-[23456789ABCDEFGHJKMNPQRSTVWXYZ]{4}", c
++        )
++
++    # 2. Invalid timeout <= 0 (exit 2); root / split-brain / unconfigured ingress fail closed
++    out_buf, err_buf = io.StringIO(), io.StringIO()
++    assert run_pair_wizard(cfg, timeout_seconds=0, out=out_buf, err=err_buf) == 2
++
++    assert (
++        run_pair_wizard(
++            cfg,
++            doctor_fn=lambda **_k: _healthy_doctor(euid=0, uid_ok=False, healthy=False),
++            out=out_buf,
++            err=err_buf,
++        )
++        == 1
++    )
++    assert not cfg.state_db_path.exists()
++
++    assert (
++        run_pair_wizard(
++            cfg,
++            public_url="http://192.168.1.50:8787",
++            doctor_fn=lambda **_k: _healthy_doctor(),
++            projects_dir=proj_dir,
++            out=out_buf,
++            err=err_buf,
++        )
++        == 1
++    )
++
++    # 3. --dry-run displays MeatloafBot default_dir & projects without opening pairing window
++    dry_out, dry_err = io.StringIO(), io.StringIO()
++    rc_dry = run_pair_wizard(
++        cfg,
++        dry_run=True,
++        projects_dir=proj_dir,
++        doctor_fn=lambda **_k: _healthy_doctor(),
++        out=dry_out,
++        err=dry_err,
++    )
++    assert rc_dry == 0
++    assert "MeatloafBot" in dry_out.getvalue()
++    assert "other-proj" in dry_out.getvalue()
++    assert "https://agy.hackedyour.info/mcp" in dry_out.getvalue()
++    assert "no pairing window opened" in dry_out.getvalue()
++    assert not cfg.state_db_path.exists()
++
++    # 4. Concurrent/prior active session invalidated (at most 1 active pairing code at any instant!)
++    #    and consumed pairing code (including hyphenless paste!) finishes wizard with rc = 0
++    with StateDB(cfg.state_db_path) as sdb:
++        sdb.create_pairing_session(
++            session_id="stale-active-1",
++            code_digest="d-stale",
++            expires_at="2099-01-01T00:00:00+00:00",
++        )
++        assert sdb.has_active_pairing_session() is True
++
++    live_out, live_err = io.StringIO(), io.StringIO()
++
++    def _consume_on_first_sleep(_dt: float) -> None:
++        text = live_out.getvalue()
++        m = re.search(r"One-Time Pair Code:\s+([A-Z0-9]{4}-[A-Z0-9]{4})", text)
++        assert m is not None
++        minted_code = m.group(1)
++        with StateDB(cfg.state_db_path) as check_db:
++            # Stale session was invalidated before new window opened!
++            stale_row = check_db.get_pairing_session("stale-active-1")
++            assert stale_row is not None and stale_row["consumed"] == 1
++            # Hyphenless lowercase paste also verifies & consumes cleanly!
++            compact_lower = minted_code.replace("-", "").lower()
++            assert check_db.verify_and_consume_any_pairing_code(compact_lower) is True
++
++    rc_ok = run_pair_wizard(
++        cfg,
++        projects_dir=proj_dir,
++        doctor_fn=lambda **_k: _healthy_doctor(),
++        sleep_fn=_consume_on_first_sleep,
++        out=live_out,
++        err=live_err,
++    )
++    assert rc_ok == 0
++    assert "Invalidated 1 prior active pairing session" in live_out.getvalue()
++    assert "Pairing complete!" in live_out.getvalue()
++    with StateDB(cfg.state_db_path) as sdb:
++        assert sdb.has_active_pairing_session() is False
++
++    # 5. SIGINT (KeyboardInterrupt) closes active pairing window cleanly in finally: and returns 130
++    sig_out, sig_err = io.StringIO(), io.StringIO()
++
++    def _raise_sigint(_dt: float) -> None:
++        with StateDB(cfg.state_db_path) as active_db:
++            assert active_db.has_active_pairing_session() is True
++        raise KeyboardInterrupt
++
++    rc_sig = run_pair_wizard(
++        cfg,
++        projects_dir=proj_dir,
++        doctor_fn=lambda **_k: _healthy_doctor(),
++        sleep_fn=_raise_sigint,
++        out=sig_out,
++        err=sig_err,
++    )
++    assert rc_sig == 130
++    with StateDB(cfg.state_db_path) as sdb:
++        assert sdb.has_active_pairing_session() is False
++
++    # 6. Timeout expires and invalidates pairing window (returns 1)
++    ticks = iter([0.0, 0.2, 5.0])
++    to_out, to_err = io.StringIO(), io.StringIO()
++    rc_to = run_pair_wizard(
++        cfg,
++        timeout_seconds=1.0,
++        projects_dir=proj_dir,
++        doctor_fn=lambda **_k: _healthy_doctor(),
++        monotonic_fn=lambda: next(ticks),
++        sleep_fn=lambda _dt: None,
++        out=to_out,
++        err=to_err,
++    )
++    assert rc_to == 1
++    assert "timed out" in to_err.getvalue()
++    with StateDB(cfg.state_db_path) as sdb:
++        assert sdb.has_active_pairing_session() is False
++
++    # 7. Full CLI `mcp-agy-link pair --dry-run` with real fake_agy subprocess + invalid default-dir
++    fake_agy_cmd = f"{sys.executable} {_FAKE_AGY}"
++    home = tmp_path / "home"
++    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
++    monkeypatch.setenv("HOME", str(home))
++    monkeypatch.setenv(
++        "FAKE_AGY_DB_PATH", str(home / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
++    )
++
++    rc_cli_dry = cli.main(
++        [
++            "pair",
++            "--default-dir",
++            str(ws),
++            "--public-url",
++            "https://agy.hackedyour.info",
++            "--agy-bin",
++            fake_agy_cmd,
++            "--dry-run",
++        ]
++    )
++    assert rc_cli_dry == 0
++    cli_stdout = capsys.readouterr().out
++    assert "https://agy.hackedyour.info/mcp" in cli_stdout
++
++    rc_cli_bad_dir = cli.main(["pair", "--default-dir", str(tmp_path / "does-not-exist")])
++    assert rc_cli_bad_dir == 2
++    _ = capsys.readouterr()
++
++
++def test_dockerfile_and_release_workflow_security_contracts() -> None:
++    repo_root = Path(__file__).resolve().parents[2]
++    dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
++    assert "FROM python:3.12-slim" in dockerfile
++    assert "USER 1000:1000" in dockerfile
++    assert "PYTHONSAFEPATH=1" in dockerfile
++    assert "--only-binary=:all:" in dockerfile
++    assert "--require-hashes" in dockerfile
++    assert "--no-deps" in dockerfile
++    assert 'ENTRYPOINT ["mcp-agy-link"]' in dockerfile
++
++    release_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
++    assert '"v*"' in release_yml
++    assert "id-token: write" in release_yml
++    assert "pypa/gh-action-pypi-publish@release/v1" in release_yml
++    assert "uv build --wheel" in release_yml
++    assert "py3-none-any.whl" in release_yml
++    assert "platforms: linux/amd64,linux/arm64" in release_yml
++    assert "PYPI_API_TOKEN" not in release_yml
++    assert "TWINE_PASSWORD" not in release_yml
