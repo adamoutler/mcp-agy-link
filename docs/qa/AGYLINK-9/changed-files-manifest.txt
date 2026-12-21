@@ -17,3 +17,4 @@ bc92f18d0621b056196b80aceab343c1b118fdbc14f6d2a234b57465d30bdf22  docs/qa/AGYLIN
 776a582d06bd15aa84e9af9e6c3f8ac5f8a7f38d330aa7ed4099fa5bf1eaa46a  docs/qa/AGYLINK-9/ui-specialist-review.md
 2c0e4803908f13affb8dfd25cb2a83249bd4316ef12a6f7e51bedf9ac7869419  docs/qa/AGYLINK-9/message-to-reality-checker.md
 f1b1387d740a512b2a0b0f07dd896ded2b77a4d43d961285c3e8b9d1789ef374  docs/qa/AGYLINK-9/oauth-discovery-samples.json
+694f4a1f7d19afe98aac93361ab3f3c091afb07b4c42084fa1833093a9c71d8f  docs/qa/AGYLINK-9/reality-checker-report.md
