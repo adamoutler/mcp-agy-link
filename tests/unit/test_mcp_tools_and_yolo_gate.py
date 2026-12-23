@@ -160,16 +160,26 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                     "get_quota_status",
                 ]
                 by_name = {t.name: t for t in tools_res.tools}
-                assert by_name["send_msg"].annotations is not None
-                assert by_name["send_msg"].annotations.readOnlyHint is True
-                assert by_name["send_msg"].annotations.destructiveHint is False
+                for non_yolo_name in (
+                    "send_msg",
+                    "get_conversation",
+                    "cancel_turn",
+                    "list_conversations",
+                    "search_brain",
+                    "get_quota_status",
+                ):
+                    ann = by_name[non_yolo_name].annotations
+                    assert ann is not None
+                    assert ann.readOnlyHint is True, f"{non_yolo_name} must be readOnlyHint=True"
+                    assert ann.destructiveHint is False, (
+                        f"{non_yolo_name} must be destructiveHint=False"
+                    )
                 assert by_name["send_msg_yolo"].annotations is not None
                 assert by_name["send_msg_yolo"].annotations.readOnlyHint is False
                 assert by_name["send_msg_yolo"].annotations.destructiveHint is True
                 assert by_name["send_msg_yolo"].annotations.openWorldHint is True
                 assert by_name["cancel_turn"].annotations is not None
                 assert by_name["cancel_turn"].annotations.idempotentHint is True
-                assert by_name["cancel_turn"].annotations.destructiveHint is False
 
                 # 2. send_msg starts a NEW low-perm chat in default_dir returning <uuid>
                 monkeypatch.setenv("FAKE_AGY_SESSION_TITLE", "Meatloaf Proposal Plan")
@@ -793,6 +803,20 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
     async with create_connected_server_and_client_session(fail_srv) as f_cl:
         fc_res = await f_cl.call_tool("cancel_turn", {"conversation_id": bad_uuid})
         assert fc_res.isError is True and "cannot cancel" in _extract_text(fc_res)
+
+    res_locked = _render_dispatch_result(
+        {
+            "ok": True,
+            "job_id": "j-lock",
+            "status": "FAILED",
+            "conversation_uuid": "uuid-lock",
+            "title": "Locked Chat",
+            "error_message": "Conversation uuid-lock is already locked: /tmp/uuid-lock.lock",
+        },
+        fallback_title="Locked Chat",
+    )
+    assert res_locked.isError is True
+    assert "Omit conversation_id to start a new chat" in _extract_text(res_locked)
 
     with tempfile.TemporaryDirectory(prefix="agyrace-") as race_dir:
         race_sock = Path(race_dir) / "race.sock"

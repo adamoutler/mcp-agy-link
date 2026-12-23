@@ -240,7 +240,7 @@ CANCEL_TURN_TOOL = types.Tool(
     },
     annotations=types.ToolAnnotations(
         title="Cancel Active or Queued Turn",
-        readOnlyHint=False,
+        readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
         openWorldHint=False,
@@ -518,6 +518,14 @@ def _render_dispatch_result(
             body or "Turn cancelled.",
         )
     fail_detail = str(err_msg or "Turn failed.")
+    if "already locked" in fail_detail or "presence lock held" in fail_detail:
+        return _tool_result(
+            f"Could not submit message because {ref.title} is locked by another Antigravity "
+            "session. Omit conversation_id to start a new chat, or close it in Antigravity first.",
+            ref,
+            f"{fail_detail}\n{body}".strip(),
+            is_error=True,
+        )
     return _tool_result(
         f"Antigravity turn failed during execution. {fail_detail}",
         ref,

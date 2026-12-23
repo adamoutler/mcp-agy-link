@@ -310,7 +310,10 @@ class RunnerDaemon:
                 }
             )
         except ConversationBusyError as exc:
-            err_msg = redact(str(exc))
+            err_msg = redact(
+                f"{exc}. Another Antigravity or remote-control session currently holds the "
+                "presence lock; omit conversation_id to start a new chat or close it first."
+            )
             self._state_db.update_job_status(job_id, JobStatus.FAILED, error_message=err_msg)
             append_spool_event(
                 self.config.state_dir,
