@@ -29,7 +29,7 @@ services:
       MCP_AGY_DEFAULT_DIR: "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
       MCP_AGY_PUBLIC_URL: "${MCP_AGY_PUBLIC_URL:-https://agylink.hackedyour.info}"
       MCP_AGY_LOGO_URL: "${MCP_AGY_LOGO_URL:-https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png}"
-      MCP_AGY_TRUSTED_PROXIES: "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107,192.168.1.0/24}"
+      MCP_AGY_TRUSTED_PROXIES: "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107}"
     volumes:
       # 1. Local Antigravity CLI runtime (read-only; uv/uvx, git, node, npm baked into image)
       - "${AGY_HOST_HOME:-/home/adamoutler}/.local/bin/agy:${AGY_HOST_HOME:-/home/adamoutler}/.local/bin/agy:ro"
@@ -66,7 +66,7 @@ services:
       - "--port"
       - "${MCP_AGY_PORT:-8787}"
       - "--trusted-proxy"
-      - "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107,192.168.1.0/24}"
+      - "${MCP_AGY_TRUSTED_PROXIES:-127.0.0.1,::1,192.168.1.107}"
     healthcheck:
       test:
         - "CMD"

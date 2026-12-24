@@ -81,6 +81,15 @@ def build_parser() -> argparse.ArgumentParser:
                 default=False,
                 help="Disable the send_msg_yolo pathway.",
             )
+            sub.add_argument(
+                "--allow-unattended-yolo",
+                action="store_true",
+                default=False,
+                help=(
+                    "Allow send_msg_yolo on clients that lack MCP elicitation/create "
+                    "(defaults to fail-closed)."
+                ),
+            )
             if name in ("runnerd", "stdio", "up", "pair"):
                 sub.add_argument(
                     "--agy-bin",
@@ -229,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,
+            allow_unattended_yolo=args.allow_unattended_yolo,
             logo_url=args.logo_url,
         )
         agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
@@ -248,6 +258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,
+            allow_unattended_yolo=args.allow_unattended_yolo,
             logo_url=args.logo_url,
         )
         agy_bin = (args.agy_bin,) if args.agy_bin else ("agy",)
@@ -266,6 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,
+            allow_unattended_yolo=args.allow_unattended_yolo,
             logo_url=args.logo_url,
         )
         proxies: list[str] = list(cfg.trusted_proxies)

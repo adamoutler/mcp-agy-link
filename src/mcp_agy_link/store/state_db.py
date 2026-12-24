@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     resource_aud TEXT,
     grant_id TEXT,
     expires_at TEXT NOT NULL,
+    rotated_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -255,6 +256,8 @@ class StateDB:
             self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN resource_aud TEXT")
         if "grant_id" not in tok_cols:
             self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN grant_id TEXT")
+        if "rotated_at" not in tok_cols:
+            self._conn.execute("ALTER TABLE oauth_tokens ADD COLUMN rotated_at TEXT")
 
     def _commit_locked(self) -> None:
         self._secure_wal_sidecars(self.db_path)
@@ -642,6 +645,27 @@ class StateDB:
             cur = self._conn.execute(
                 "UPDATE oauth_tokens SET expires_at = ? WHERE token_digest = ?",
                 (expires_at, token_digest),
+            )
+            self._commit_locked()
+            return cur.rowcount > 0
+
+    def mark_refresh_token_rotated(
+        self,
+        token_digest: str,
+        *,
+        rotated_at: str,
+        grace_expires_at: str,
+    ) -> bool:
+        """Mark a refresh token rotated with a bounded grace expiry (idempotent)."""
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE oauth_tokens
+                   SET rotated_at = COALESCE(rotated_at, ?),
+                       expires_at = CASE WHEN rotated_at IS NULL THEN ? ELSE expires_at END
+                 WHERE token_digest = ?
+                """,
+                (rotated_at, grace_expires_at, token_digest),
             )
             self._commit_locked()
             return cur.rowcount > 0

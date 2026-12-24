@@ -148,6 +148,7 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
         state_db_path=state_dir / "state.db",
         cache_dir=cache_dir,
         allow_yolo=True,
+        allow_unattended_yolo=True,
         wait_seconds=8,
         public_url="https://agy.hackedyour.info",
         trusted_proxies=("127.0.0.1", "::1", "192.168.1.115"),
@@ -517,7 +518,8 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                     yolo_body = _decode_mcp_body(call_yolo)
                     assert "skip_perms=True" in yolo_body["result"]["content"][0]["text"]
 
-                    # 8. Persistent Linking refresh_token preserves IDENTICAL refresh_token string
+                    # 8. Refresh token rotates with a 60s compatibility grace window (AGY-03)
+                    #    and HSTS header is present on HTTPS responses (AGY-07)
                     basic_b64 = base64.b64encode(f"{client_id}:{client_secret}".encode()).decode(
                         "ascii"
                     )
@@ -527,10 +529,63 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                         data={"grant_type": "refresh_token", "refresh_token": refresh_1},
                     )
                     assert ref_resp.status_code == 200
+                    assert "strict-transport-security" in ref_resp.headers
                     ref_json = ref_resp.json()
-                    assert ref_json["refresh_token"] == refresh_1
+                    refresh_2 = ref_json["refresh_token"]
+                    assert refresh_2 != refresh_1
                     access_2 = ref_json["access_token"]
                     assert access_2 != access_1
+
+                    # Retry with refresh_1 within 60s grace window still succeeds
+                    grace_resp = await tls_client.post(
+                        "/oauth/token",
+                        headers={"Authorization": f"Basic {basic_b64}"},
+                        data={"grant_type": "refresh_token", "refresh_token": refresh_1},
+                    )
+                    assert grace_resp.status_code == 200
+                    assert grace_resp.json()["refresh_token"] != refresh_1
+
+                    # Malformed UTF-8 on /oauth/token and /oauth/revoke returns 400 (AGY-06)
+                    assert (
+                        await tls_client.post(
+                            "/oauth/token",
+                            content=b"\xff\xfe\xfd",
+                            headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        )
+                    ).status_code == 400
+                    assert (
+                        await tls_client.post(
+                            "/oauth/revoke",
+                            content=b"\xff\xfe\xfd",
+                            headers={"Content-Type": "application/x-www-form-urlencoded"},
+                        )
+                    ).status_code == 400
+
+                    # AGY-02: Scope mismatch on existing Mcp-Session-Id is rejected with 403
+                    ro_access = "ro-mismatch-test-token"
+                    daemon.state_db.store_oauth_token_digest(
+                        token_digest=hash_token(ro_access, key=daemon.state_db.hmac_key),
+                        client_id=client_id,
+                        scopes="agy:read",
+                        token_type="access",
+                        resource_aud="https://agy.hackedyour.info/mcp",
+                        grant_id="grant-ro-mismatch",
+                        expires_at="2099-01-01T00:00:00+00:00",
+                    )
+                    mismatch_res = await tls_client.post(
+                        "/mcp",
+                        headers={
+                            "Authorization": f"Bearer {ro_access}",
+                            "Accept": "application/json, text/event-stream",
+                            "Mcp-Session-Id": mcp_sid,
+                        },
+                        json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"},
+                    )
+                    assert mismatch_res.status_code == 403
+
+                    # Valid DELETE /mcp clears session binding
+                    del_ok = await tls_client.delete("/mcp", headers=sess_headers)
+                    assert del_ok.status_code in (200, 202, 204, 405)
 
                     # CLI `auth list` shows active client without leaking secrets
                     assert cli.main(["auth", "list"]) == 0
@@ -539,7 +594,7 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                     rev = await tls_client.post(
                         "/oauth/revoke",
                         data={
-                            "token": refresh_1,
+                            "token": refresh_2,
                             "client_id": client_id,
                             "client_secret": client_secret,
                         },

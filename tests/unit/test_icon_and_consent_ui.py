@@ -316,6 +316,7 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
             assert "Pathway 1 - Low Permissions (agy:read):" in body
             assert "Pathway 2 - YOLO Mode (agy:yolo):" in body
             assert "Re-Approved Every Launch" in body
+            assert 'name="scope_yolo" value="agy:yolo" checked' not in body
 
     # 4. Verify `--no-yolo` (`allow_yolo=False`) omits `scope_yolo` and Pathway 2 card completely
     no_yolo_html = render_consent_page(

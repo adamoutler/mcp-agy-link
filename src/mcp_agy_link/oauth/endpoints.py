@@ -48,7 +48,8 @@ _MAX_STATE_BYTES = 4096
 _MAX_OAUTH_BODY_BYTES = 65_536
 _AUTH_CODE_TTL_SECONDS = 300
 _ACCESS_TOKEN_TTL_SECONDS = 3600
-_REFRESH_TOKEN_TTL_SECONDS = 365 * 86400
+_REFRESH_TOKEN_TTL_SECONDS = 30 * 86400
+_REFRESH_GRACE_SECONDS = 60
 _PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
 _PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 _GOOGLE_REDIRECT_HOST_RE = re.compile(r"^oauth-redirect(?:-[a-z0-9-]+)?\.googleusercontent\.com$")
@@ -663,6 +664,7 @@ class AgyOAuthProvider(
 
         now = datetime.now(UTC)
         new_access = secrets.token_urlsafe(32)
+        new_refresh = secrets.token_urlsafe(32)
         aud = refresh_token.resource or canonical_mcp_resource(self.public_issuer)
         self.state_db.store_oauth_token_digest(
             token_digest=hash_token(new_access, key=self.state_db.hmac_key),
@@ -673,18 +675,28 @@ class AgyOAuthProvider(
             grant_id=refresh_token.grant_id,
             expires_at=(now + timedelta(seconds=_ACCESS_TOKEN_TTL_SECONDS)).isoformat(),
         )
-        # Non-rotating Persistent Linking: extend refresh token sliding TTL & echo identical token
+        self.state_db.store_oauth_token_digest(
+            token_digest=hash_token(new_refresh, key=self.state_db.hmac_key),
+            client_id=client.client_id,
+            scopes=scope_str,
+            token_type="refresh",  # noqa: S106
+            resource_aud=aud,
+            grant_id=refresh_token.grant_id,
+            expires_at=(now + timedelta(seconds=_REFRESH_TOKEN_TTL_SECONDS)).isoformat(),
+        )
+        # Rotate refresh token with a short 60s compatibility grace window for benign retries.
         refresh_digest = hash_token(refresh_token.token, key=self.state_db.hmac_key)
-        self.state_db.update_oauth_token_expiry(
+        self.state_db.mark_refresh_token_rotated(
             refresh_digest,
-            (now + timedelta(seconds=_REFRESH_TOKEN_TTL_SECONDS)).isoformat(),
+            rotated_at=now.isoformat(),
+            grace_expires_at=(now + timedelta(seconds=_REFRESH_GRACE_SECONDS)).isoformat(),
         )
         return OAuthToken(
             access_token=new_access,
             token_type="Bearer",  # noqa: S106
             expires_in=_ACCESS_TOKEN_TTL_SECONDS,
             scope=scope_str,
-            refresh_token=refresh_token.token,
+            refresh_token=new_refresh,
         )
 
     async def load_access_token(self, token: str) -> AccessToken | None:
@@ -737,6 +749,15 @@ async def _read_bounded_body(request: Request, max_bytes: int = _MAX_OAUTH_BODY_
             raise OAuthFlowError(413, "payload_too_large", "OAuth request body exceeds 64 KiB.")
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _decode_utf8_form_pairs(raw_body: bytes) -> list[tuple[str, str]]:
+    """Decode application/x-www-form-urlencoded UTF-8 bytes or raise 400 invalid_request."""
+    try:
+        decoded = raw_body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OAuthFlowError(400, "invalid_request", "Request body must be valid UTF-8.") from exc
+    return urllib.parse.parse_qsl(decoded, keep_blank_values=True)
 
 
 def _json_no_store(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
@@ -1022,7 +1043,7 @@ def build_oauth_routes(
 
             # POST /oauth/authorize
             raw_post = await _read_bounded_body(request)
-            parsed_pairs = urllib.parse.parse_qsl(raw_post.decode("utf-8"), keep_blank_values=True)
+            parsed_pairs = _decode_utf8_form_pairs(raw_post)
             form_map: dict[str, str] = dict(parsed_pairs)
             has_state = any(k == "state" for k, _ in parsed_pairs)
             state_val = form_map["state"] if has_state else None
@@ -1117,7 +1138,7 @@ def build_oauth_routes(
             )
         try:
             raw_body = await _read_bounded_body(request)
-            form = dict(urllib.parse.parse_qsl(raw_body.decode("utf-8"), keep_blank_values=True))
+            form = dict(_decode_utf8_form_pairs(raw_body))
             client_id, client_secret = _extract_client_credentials(request, form)
             if not client_id:
                 raise OAuthFlowError(401, "invalid_client", "Missing client_id.")
@@ -1180,7 +1201,7 @@ def build_oauth_routes(
             )
         try:
             raw_body = await _read_bounded_body(request)
-            form = dict(urllib.parse.parse_qsl(raw_body.decode("utf-8"), keep_blank_values=True))
+            form = dict(_decode_utf8_form_pairs(raw_body))
             client_id, client_secret = _extract_client_credentials(request, form)
             if not client_id:
                 raise OAuthFlowError(401, "invalid_client", "Missing client_id.")

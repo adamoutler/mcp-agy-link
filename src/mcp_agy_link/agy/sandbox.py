@@ -315,6 +315,10 @@ def build_default_sandbox_spec(
     if overlay_dir is not None:
         write_candidates.append(overlay_dir / "cache")
 
+    # NOTE: allow_network=False is enforced at the OS network-namespace level only by
+    # Bubblewrap (--unshare-net). Linux Landlock enforces filesystem-only isolation here
+    # because `agy acp` requires outbound HTTPS to Google Antigravity APIs; agent-level
+    # network tools (curl/wget/ssh/nc) are blocked by PreToolUse hook_guard.py.
     return SandboxSpec(
         workspace_root=workspace_root,
         read_paths=tuple(read_candidates),

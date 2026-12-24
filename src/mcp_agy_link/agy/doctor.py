@@ -42,6 +42,7 @@ class DoctorReport:
     acp_handshake_ok: bool
     acp_handshake_detail: str
     pre_tool_use_ok: bool
+    network_isolation: str = "hook_guard_only_landlock_fs"
 
     def to_json(self) -> str:
         """Serialize the report to formatted JSON."""
@@ -60,6 +61,7 @@ class DoctorReport:
             f"  acp handshake: {'OK' if self.acp_handshake_ok else 'FAIL'} "
             f"({self.acp_handshake_detail})",
             f"  pre-tool-use:  {'OK' if self.pre_tool_use_ok else 'FAIL'}",
+            f"  network isol:  {self.network_isolation}",
         ]
         return "\n".join(lines)
 
@@ -440,4 +442,5 @@ def run_doctor(
         acp_handshake_ok=acp_ok,
         acp_handshake_detail=acp_detail,
         pre_tool_use_ok=pre_tool_ok,
+        network_isolation=("bwrap_unshare_net" if bwrap_ok else "hook_guard_only_landlock_fs"),
     )

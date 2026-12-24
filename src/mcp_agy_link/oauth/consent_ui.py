@@ -453,7 +453,7 @@ def render_consent_page(
     yolo_card = (
         '<label class="scope-card scope-card-yolo">'
         f'<input class="scope-checkbox" type="checkbox" name="scope_yolo" '
-        f'value="{YOLO_SCOPE}" checked>'
+        f'value="{YOLO_SCOPE}">'
         '<span class="scope-body">'
         '<span class="scope-top">'
         '<span class="scope-badge badge-amber">Re-Approved Every Launch</span>'

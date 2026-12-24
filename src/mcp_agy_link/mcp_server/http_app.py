@@ -341,20 +341,37 @@ class _ProxyHostOriginCORSFirewall:
         mutated_scope["state"] = state_dict
 
         async def _send_with_cors(message: Any) -> None:
-            if message["type"] == "http.response.start" and not is_public_asset:
+            if message["type"] == "http.response.start":
                 headers = list(message.get("headers") or [])
-                headers.append((b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode()))
-                if cors_reflect_origin:
-                    headers.append((b"access-control-allow-origin", cors_reflect_origin.encode()))
-                    headers.append((b"vary", b"Origin"))
+                if effective_scheme == "https" and not any(
+                    k.lower() == b"strict-transport-security" for k, _ in headers
+                ):
+                    headers.append(
+                        (
+                            b"strict-transport-security",
+                            b"max-age=63072000; includeSubDomains",
+                        )
+                    )
+                if not is_public_asset:
+                    headers.append(
+                        (b"access-control-expose-headers", _CORS_EXPOSE_HEADERS.encode())
+                    )
+                    if cors_reflect_origin:
+                        headers.append(
+                            (b"access-control-allow-origin", cors_reflect_origin.encode())
+                        )
+                        headers.append((b"vary", b"Origin"))
                 message = {**message, "headers": headers}
             await send(message)
 
         await self.app(mutated_scope, receive, _send_with_cors)
 
 
+_MAX_PINNED_SESSIONS = 4096
+
+
 class _MCPProtectedEndpoint:
-    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + WWW-Authenticate + Link."""
+    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + session scope pinning."""
 
     def __init__(
         self,
@@ -363,6 +380,20 @@ class _MCPProtectedEndpoint:
     ) -> None:
         self.provider = provider
         self._get_manager = session_manager_getter
+        self._session_bindings: dict[str, tuple[str, frozenset[str]]] = {}
+
+    def _record_session_binding(
+        self,
+        session_id: str,
+        client_id: str,
+        scopes: frozenset[str],
+    ) -> None:
+        if session_id in self._session_bindings:
+            self._session_bindings.pop(session_id, None)
+        elif len(self._session_bindings) >= _MAX_PINNED_SESSIONS:
+            oldest = next(iter(self._session_bindings))
+            self._session_bindings.pop(oldest, None)
+        self._session_bindings[session_id] = (client_id, scopes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         req = Request(scope, receive=receive)
@@ -387,7 +418,8 @@ class _MCPProtectedEndpoint:
             await resp(scope, receive, send)
             return
 
-        if READ_SCOPE not in access_tok.scopes:
+        req_scopes = frozenset(access_tok.scopes)
+        if READ_SCOPE not in req_scopes:
             headers_403 = _build_401_headers(
                 self.provider.public_issuer,
                 error="insufficient_scope",
@@ -408,6 +440,28 @@ class _MCPProtectedEndpoint:
             await resp_403(scope, receive, send)
             return
 
+        req_sid = req.headers.get("mcp-session-id", "").strip()
+        if req_sid and req_sid in self._session_bindings:
+            bound_cid, bound_scopes = self._session_bindings[req_sid]
+            if bound_cid != access_tok.client_id or bound_scopes != req_scopes:
+                headers_mismatch = _build_401_headers(
+                    self.provider.public_issuer,
+                    error="insufficient_scope",
+                    desc="Token scopes or client identity do not match this MCP session.",
+                )
+                resp_mismatch = JSONResponse(
+                    {
+                        "error": "insufficient_scope",
+                        "error_description": (
+                            "Token scopes or client identity do not match this MCP session."
+                        ),
+                    },
+                    status_code=403,
+                    headers=headers_mismatch,
+                )
+                await resp_mismatch(scope, receive, send)
+                return
+
         if method == "HEAD":
             head_ok = Response(
                 status_code=200,
@@ -419,12 +473,29 @@ class _MCPProtectedEndpoint:
             await head_ok(scope, receive, send)
             return
 
+        if method == "DELETE" and req_sid:
+            self._session_bindings.pop(req_sid, None)
+
+        async def _send_pinning_sid(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                for k, v in message.get("headers") or ():
+                    if k.lower() == b"mcp-session-id":
+                        sid_val = v.decode("latin-1").strip()
+                        if sid_val:
+                            self._record_session_binding(
+                                sid_val,
+                                access_tok.client_id,
+                                req_scopes,
+                            )
+                        break
+            await send(message)
+
         authed_scope = dict(scope)
         authed_scope["user"] = AuthenticatedUser(access_tok)
         authed_scope["auth"] = AuthCredentials(access_tok.scopes)
         manager = self._get_manager()
         authed_app = AuthContextMiddleware(manager.handle_request)
-        await authed_app(authed_scope, receive, send)
+        await authed_app(authed_scope, receive, _send_pinning_sid)
 
 
 def create_http_app(

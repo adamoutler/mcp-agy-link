@@ -163,7 +163,12 @@ async def enforce_yolo_launch_gate(
         session_supports_form_elicitation(session) or auth_ctx.supports_elicitation
     )
     if not should_elicit or session is None:
-        return
+        if config.allow_unattended_yolo:
+            return
+        raise YoloGateDeniedError(
+            "Client does not support MCP elicitation/create; send_msg_yolo fails closed "
+            "unless --allow-unattended-yolo is explicitly enabled on the server."
+        )
 
     preview = redact(" ".join(message.split())[:160])
     extras: list[str] = []

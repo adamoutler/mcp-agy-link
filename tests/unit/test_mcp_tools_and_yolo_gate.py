@@ -275,14 +275,43 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                 assert cancelled.isError is False
                 assert "NO_ACTIVE_TURN" in _extract_text(cancelled)
 
-            # 8. Non-elicitation client (no elicitation_callback) succeeds via destructiveHint=True
+            # 8. Non-elicitation client (no elicitation_callback) FAILS CLOSED by default (AGY-01)
             async with create_connected_server_and_client_session(server) as non_elic_client:
                 no_elic_yolo = await non_elic_client.call_tool(
                     "send_msg_yolo",
-                    {"message": "Hands-off client with destructiveHint UI"},
+                    {"message": "Should fail closed without elicitation"},
                 )
-                assert no_elic_yolo.isError is False
-                assert "skip_perms=True" in _extract_text(no_elic_yolo)
+                assert no_elic_yolo.isError is True
+                assert "elicitation/create" in _extract_text(no_elic_yolo)
+
+            # 8b. Explicit allow_unattended_yolo=True opts non-elicitation clients back in
+            unattended_cfg = AppConfig(
+                default_dir=cfg.default_dir,
+                state_dir=cfg.state_dir,
+                state_db_path=cfg.state_db_path,
+                cache_dir=cfg.cache_dir,
+                allow_yolo=True,
+                allow_unattended_yolo=True,
+                wait_seconds=cfg.wait_seconds,
+            )
+            unattended_srv = create_mcp_server(
+                unattended_cfg,
+                rc,
+                state_db=daemon.state_db,
+                agy_bin=(sys.executable, str(_FAKE_AGY)),
+                app_data_dir=app_data,
+                desktop_data_dir=tmp_path / "desk_none",
+                projects_dir=projects_dir,
+            )
+            async with create_connected_server_and_client_session(
+                unattended_srv
+            ) as unattended_client:
+                ok_unattended = await unattended_client.call_tool(
+                    "send_msg_yolo",
+                    {"message": "Explicit unattended YOLO opt-in"},
+                )
+                assert ok_unattended.isError is False
+                assert "skip_perms=True" in _extract_text(ok_unattended)
         finally:
             await daemon.stop()
 

@@ -521,6 +521,8 @@ def test_dockerfile_and_release_workflow_security_contracts() -> None:
     assert "/.local/bin/agy:" in compose_yml
     assert "/.gemini:" in compose_yml
     assert "https://agylink.hackedyour.info" in compose_yml
+    assert "192.168.1.0/24" not in compose_yml
+    assert "127.0.0.1,::1,192.168.1.107" in compose_yml
 
     jenkinsfile = (repo_root / "Jenkinsfile").read_text(encoding="utf-8")
     assert "hlab-a25 || 192.168.1.133" in jenkinsfile

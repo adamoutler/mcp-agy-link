@@ -29,6 +29,7 @@ class AppConfig:
     state_db_path: Path
     cache_dir: Path
     allow_yolo: bool = True
+    allow_unattended_yolo: bool = False
     wait_seconds: int = 8
     new_title_prefix: str = ""
     webhook_url: str | None = None
@@ -51,6 +52,7 @@ class AppConfig:
         *,
         default_dir: Path | str | None = None,
         no_yolo: bool = False,
+        allow_unattended_yolo: bool = False,
         wait_seconds: int | None = None,
         logo_url: str | None = None,
         env: Mapping[str, str] | None = None,
@@ -83,6 +85,8 @@ class AppConfig:
 
         env_no_yolo = _parse_bool(environ.get("MCP_AGY_NO_YOLO"), default=False)
         allow_yolo = not (no_yolo or env_no_yolo)
+        env_unattended = _parse_bool(environ.get("MCP_AGY_ALLOW_UNATTENDED_YOLO"), default=False)
+        effective_unattended = allow_yolo and (allow_unattended_yolo or env_unattended)
 
         if wait_seconds is None:
             raw_wait = environ.get("MCP_AGY_WAIT_SECONDS", "8")
@@ -105,6 +109,7 @@ class AppConfig:
             state_db_path=state_dir / "state.db",
             cache_dir=cache_dir,
             allow_yolo=allow_yolo,
+            allow_unattended_yolo=effective_unattended,
             wait_seconds=_clamp_wait_seconds(parsed_wait),
             new_title_prefix=(
                 environ.get("MCP_AGY_NEW_PREFIX") or environ.get("MCP_AGY_NEW_TITLE_PREFIX") or ""
