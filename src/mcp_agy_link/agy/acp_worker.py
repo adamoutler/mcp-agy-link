@@ -12,11 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mcp_agy_link.agy.conv_service import (
-    delete_conversation_best_effort,
-    is_valid_named_project_id,
-    precreate_project_conversation,
-)
+from mcp_agy_link.agy.conv_service import sync_new_conversation_to_daemon
 from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
 from mcp_agy_link.agy.overlay import (
     OverlayContext,
@@ -34,11 +30,13 @@ from mcp_agy_link.agy.sandbox import (
     probe_bwrap,
     probe_landlock,
 )
+from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.models import JobStatus, Pathway, provisional_slug
 from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 
 _MAX_DENIED_PERMS = 3
 _MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,10 +276,11 @@ async def run_acp_turn(
     request.log_file.parent.mkdir(parents=True, exist_ok=True)
     presence_dir = request.presence_dir or _default_presence_dir(request.app_data_dir)
     is_new_chat = not request.conversation_uuid
+    default_slug_title = _format_new_title(
+        provisional_slug(request.message), request.new_title_prefix
+    )
     title = (
-        _format_new_title(provisional_slug(request.message), request.new_title_prefix)
-        if is_new_chat
-        else (request.existing_title or "Existing Conversation")
+        default_slug_title if is_new_chat else (request.existing_title or "Existing Conversation")
     )
     active_uuid: str | None = request.conversation_uuid
     lock: PresenceLock | None = None
@@ -290,15 +289,22 @@ async def run_acp_turn(
     chunks: list[str] = []
     denied_perms = 0
     prompt_in_flight = False
-    prompt_sent = False
-    precreated_uuid: str | None = None
     quarantine_needed = False
+
+    logger.info(
+        "acp.turn.start job_id=%s pathway=%s is_new=%s workspace=%s project_id=%s",
+        request.job_id,
+        request.pathway,
+        is_new_chat,
+        request.workspace_root,
+        request.project_id or "default-cli-project",
+    )
 
     async def _abort_with_result(
         status: JobStatus,
         error_message: str | None = None,
     ) -> AcpTurnResult:
-        nonlocal quarantine_needed, lock, precreated_uuid, active_uuid
+        nonlocal quarantine_needed, title
         if proc is not None and prompt_in_flight:
             await _send_cancel_notification(proc, active_uuid)
         if proc is not None:
@@ -309,6 +315,7 @@ async def run_acp_turn(
             )
             if not exited:
                 quarantine_needed = True
+                logger.error("acp.turn.quarantined job_id=%s uuid=%s", request.job_id, active_uuid)
                 return AcpTurnResult(
                     job_id=request.job_id,
                     conversation_uuid=active_uuid,
@@ -322,18 +329,34 @@ async def run_acp_turn(
                     quarantined_lock=lock,
                     quarantined_overlay=overlay_ctx,
                 )
-        if precreated_uuid is not None and not prompt_sent:
-            stub_uuid = precreated_uuid
-            precreated_uuid = None
-            if active_uuid == stub_uuid:
-                active_uuid = None
-            if lock is not None:
-                lock.release()
-                lock = None
-            await delete_conversation_best_effort(
-                stub_uuid,
-                app_data_dir=request.app_data_dir,
-            )
+        if is_new_chat and active_uuid is not None and status is JobStatus.COMPLETED:
+            try:
+                _synced, db_title = await sync_new_conversation_to_daemon(
+                    active_uuid,
+                    project_id=request.project_id,
+                    fallback_title=title,
+                    title_formatter=lambda raw: _format_new_title(raw, request.new_title_prefix),
+                    app_data_dir=request.app_data_dir,
+                )
+                if db_title and title == default_slug_title:
+                    title = _format_new_title(db_title, request.new_title_prefix)
+                    if on_title_update is not None:
+                        await on_title_update(title)
+            except Exception as exc:
+                logger.warning(
+                    "acp.turn.daemon_sync_failed job_id=%s uuid=%s err=%s: %s",
+                    request.job_id,
+                    active_uuid,
+                    type(exc).__name__,
+                    exc,
+                )
+        logger.info(
+            "acp.turn.done job_id=%s status=%s uuid=%s denied_perms=%d",
+            request.job_id,
+            status.value,
+            active_uuid,
+            denied_perms,
+        )
         return AcpTurnResult(
             job_id=request.job_id,
             conversation_uuid=active_uuid,
@@ -348,22 +371,6 @@ async def run_acp_turn(
         # For existing chats, acquire exclusive presence.lock BEFORE spawning/loading.
         if not is_new_chat and active_uuid is not None:
             lock = PresenceLock.acquire(presence_dir, active_uuid)
-        elif is_new_chat and is_valid_named_project_id(request.project_id):
-            assert request.project_id is not None  # noqa: S101
-            candidate_uuid = await precreate_project_conversation(
-                request.project_id,
-                app_data_dir=request.app_data_dir,
-            )
-            if candidate_uuid is not None:
-                for attempt in range(3):
-                    try:
-                        lock = PresenceLock.acquire(presence_dir, candidate_uuid)
-                        precreated_uuid = candidate_uuid
-                        active_uuid = candidate_uuid
-                        break
-                    except ConversationBusyError:
-                        if attempt < 2:
-                            await asyncio.sleep(0.05)
 
         overlay_ctx = stage_overlay(
             request.pathway,
@@ -514,47 +521,18 @@ async def run_acp_turn(
 
         # 2. session/new (with immediate post-return PresenceLock) or session/load
         if is_new_chat:
-            attached_precreated = False
-            if precreated_uuid is not None:
-                load_new_resp = await _call_rpc(
-                    "session/load",
-                    {
-                        "sessionId": precreated_uuid,
-                        "cwd": str(request.workspace_root),
-                        "mcpServers": [],
-                    },
-                )
-                if "error" not in load_new_resp:
-                    attached_precreated = True
-                    active_uuid = precreated_uuid
-                    if on_session_bound is not None:
-                        await on_session_bound(active_uuid, title)
-                else:
-                    if lock is not None:
-                        lock.release()
-                        lock = None
-                    await delete_conversation_best_effort(
-                        precreated_uuid,
-                        app_data_dir=request.app_data_dir,
-                    )
-                    precreated_uuid = None
-                    active_uuid = None
-
-            if not attached_precreated:
-                new_resp = await _call_rpc(
-                    "session/new",
-                    {"cwd": str(request.workspace_root), "mcpServers": []},
-                )
-                result_obj = new_resp.get("result")
-                sid = result_obj.get("sessionId") if isinstance(result_obj, dict) else None
-                if not isinstance(sid, str) or not sid:
-                    return await _abort_with_result(
-                        JobStatus.FAILED, f"session/new failed: {new_resp}"
-                    )
-                active_uuid = sid
-                lock = PresenceLock.acquire(presence_dir, active_uuid)
-                if on_session_bound is not None:
-                    await on_session_bound(active_uuid, title)
+            new_resp = await _call_rpc(
+                "session/new",
+                {"cwd": str(request.workspace_root), "mcpServers": []},
+            )
+            result_obj = new_resp.get("result")
+            sid = result_obj.get("sessionId") if isinstance(result_obj, dict) else None
+            if not isinstance(sid, str) or not sid:
+                return await _abort_with_result(JobStatus.FAILED, f"session/new failed: {new_resp}")
+            active_uuid = sid
+            lock = PresenceLock.acquire(presence_dir, active_uuid)
+            if on_session_bound is not None:
+                await on_session_bound(active_uuid, title)
         else:
             if active_uuid is None:
                 return await _abort_with_result(JobStatus.FAILED, "Missing conversation_uuid")
@@ -591,7 +569,6 @@ async def run_acp_turn(
             enable_browser=request.enable_browser,
             slash_command=request.slash_command,
         )
-        prompt_sent = True
         prompt_in_flight = True
         prompt_resp = await _call_rpc(
             "session/prompt",

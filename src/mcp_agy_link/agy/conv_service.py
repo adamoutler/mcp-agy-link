@@ -1,15 +1,22 @@
-"""Hardened loopback client for Antigravity's local ConversationService (cli-server.json)."""
+"""Hardened loopback client and post-ACP SQLite/LoadTrajectory sync for Antigravity daemon."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import sqlite3
 import stat
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+
+from mcp_agy_link.logging_utils import get_logger
+
+logger = get_logger(__name__)
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -17,7 +24,6 @@ _UUID_RE = re.compile(
 )
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_CLI_SERVER_BYTES = 16_384
-_MAX_CONV_RESP_BYTES = 65_536
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -29,15 +35,25 @@ class ConversationServiceSecurityError(PermissionError):
 
 @dataclass(frozen=True, slots=True)
 class CliServerEndpoint:
-    """Validated local Connect HTTP+JSON endpoint for ConversationService."""
+    """Validated local Connect HTTP+JSON endpoint for Antigravity daemon RPCs."""
 
     port: int
     csrf_token: str
 
     @property
+    def root_url(self) -> str:
+        """Return strictly loopback root URL ignoring any host string in cli-server.json."""
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
     def base_url(self) -> str:
-        """Return strictly loopback base URL ignoring any host string in cli-server.json."""
-        return f"http://127.0.0.1:{self.port}/product.v1.ConversationService"
+        """Return strictly loopback ConversationService URL."""
+        return f"{self.root_url}/product.v1.ConversationService"
+
+    @property
+    def ls_base_url(self) -> str:
+        """Return strictly loopback LanguageServerService URL."""
+        return f"{self.root_url}/exa.language_server_pb.LanguageServerService"
 
 
 def _is_printable_header_token(token: str) -> bool:
@@ -140,62 +156,314 @@ def is_valid_named_project_id(project_id: str | None) -> bool:
     return bool(_SAFE_PROJECT_ID_RE.fullmatch(project_id))
 
 
-async def precreate_project_conversation(
-    project_id: str,
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    length = len(buf)
+    while pos < length:
+        byte = buf[pos]
+        pos += 1
+        val |= (byte & 0x7F) << shift
+        if not (byte & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("Protobuf varint overflow.")
+    raise ValueError("Truncated protobuf varint.")
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while val >= 0x80:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val)
+    return bytes(out)
+
+
+def _iter_proto_fields(buf: bytes) -> list[tuple[int, int, bytes]]:
+    fields: list[tuple[int, int, bytes]] = []
+    pos = 0
+    length = len(buf)
+    while pos < length:
+        tag, pos = _read_varint(buf, pos)
+        field_no = tag >> 3
+        wire_type = tag & 0x07
+        if field_no <= 0:
+            raise ValueError("Invalid protobuf field number 0.")
+        if wire_type == 0:
+            v, pos = _read_varint(buf, pos)
+            fields.append((field_no, wire_type, _encode_varint(v)))
+        elif wire_type == 1:
+            if pos + 8 > length:
+                raise ValueError("Truncated protobuf fixed64.")
+            fields.append((field_no, wire_type, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            size, pos = _read_varint(buf, pos)
+            if pos + size > length:
+                raise ValueError("Truncated protobuf length-delimited field.")
+            fields.append((field_no, wire_type, buf[pos : pos + size]))
+            pos += size
+        elif wire_type == 5:
+            if pos + 4 > length:
+                raise ValueError("Truncated protobuf fixed32.")
+            fields.append((field_no, wire_type, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            raise ValueError(f"Unsupported protobuf wire_type={wire_type}.")
+    return fields
+
+
+def _encode_proto_fields(fields: list[tuple[int, int, bytes]]) -> bytes:
+    out = bytearray()
+    for field_no, wire_type, payload in fields:
+        out.extend(_encode_varint((field_no << 3) | wire_type))
+        if wire_type == 2:
+            out.extend(_encode_varint(len(payload)))
+        out.extend(payload)
+    return bytes(out)
+
+
+def rewrite_trajectory_metadata_project_id(meta_blob: bytes, project_id: str) -> bytes:
+    """Replace field 18 (``project_id``) in a serialized ``TrajectoryMetadata`` protobuf."""
+    if not meta_blob:
+        return meta_blob
+    fields = _iter_proto_fields(meta_blob)
+    proj_bytes = project_id.encode("utf-8")
+    filtered = [(fno, wt, payload) for fno, wt, payload in fields if not (fno == 18 and wt == 2)]
+    filtered.append((18, 2, proj_bytes))
+    return _encode_proto_fields(filtered)
+
+
+def rewrite_raw_summary_project_id(raw_summary: bytes, project_id: str) -> bytes:
+    """Replace nested ``TrajectoryMetadata.project_id`` (field 17 -> 18) in ``raw_summary``."""
+    if not raw_summary:
+        return raw_summary
+    fields = _iter_proto_fields(raw_summary)
+    updated: list[tuple[int, int, bytes]] = []
+    for fno, wt, payload in fields:
+        if fno == 17 and wt == 2:
+            updated.append((17, 2, rewrite_trajectory_metadata_project_id(payload, project_id)))
+        else:
+            updated.append((fno, wt, payload))
+    return _encode_proto_fields(updated)
+
+
+def _open_regular_sqlite_rw(db_path: Path) -> sqlite3.Connection | None:
+    try:
+        st = os.lstat(db_path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ConversationServiceSecurityError(f"Refusing non-regular SQLite DB: {db_path}")
+    for sidecar in ("-wal", "-shm", "-journal"):
+        if Path(f"{db_path}{sidecar}").is_symlink():
+            raise ConversationServiceSecurityError(
+                f"Refusing symlinked SQLite sidecar: {db_path}{sidecar}"
+            )
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=rw"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    try:
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA trusted_schema = OFF;")
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def stamp_project_id_and_read_title(
+    conversation_uuid: str,
     *,
+    project_id: str | None,
+    app_data_dir: Path | None = None,
+) -> str | None:
+    """Stamp *project_id* onto post-ACP SQLite stores and return DB-generated title if any.
+
+    Must be called AFTER the ephemeral ``agy acp`` worker exits and BEFORE ``PresenceLock``
+    is released or ``LoadTrajectory`` is called on ``agy remote-control serve``, ensuring
+    zero 0-step cache shadowing and atomic ``BEGIN IMMEDIATE`` locking.
+    """
+    if not _UUID_RE.fullmatch(conversation_uuid):
+        return None
+    base = app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
+    conv_id = conversation_uuid.lower()
+    should_stamp = is_valid_named_project_id(project_id)
+
+    conv_db = base / "conversations" / f"{conv_id}.db"
+    conv_conn = _open_regular_sqlite_rw(conv_db)
+    if conv_conn is not None:
+        try:
+            if should_stamp and project_id is not None:
+                conv_conn.execute("BEGIN IMMEDIATE;")
+                row = conv_conn.execute(
+                    "SELECT data FROM trajectory_metadata_blob WHERE id = 'main';"
+                ).fetchone()
+                if row is not None and isinstance(row[0], bytes):
+                    patched_meta = rewrite_trajectory_metadata_project_id(row[0], project_id)
+                    conv_conn.execute(
+                        "UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main';",
+                        (patched_meta,),
+                    )
+                conv_conn.execute("COMMIT;")
+            with contextlib.suppress(sqlite3.Error):
+                conv_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except (sqlite3.Error, ValueError) as exc:
+            with contextlib.suppress(sqlite3.Error):
+                conv_conn.execute("ROLLBACK;")
+            logger.warning(
+                "conv_service.stamp_conv_db_failed uuid=%s project_id=%s err=%s",
+                conv_id,
+                project_id,
+                exc,
+            )
+        finally:
+            conv_conn.close()
+
+    db_title: str | None = None
+    sum_db = base / "conversation_summaries.db"
+    sum_conn = _open_regular_sqlite_rw(sum_db)
+    if sum_conn is not None:
+        try:
+            if should_stamp and project_id is not None:
+                sum_conn.execute("BEGIN IMMEDIATE;")
+                cols = {
+                    str(r[1])
+                    for r in sum_conn.execute("PRAGMA table_info(conversation_summaries);")
+                }
+                has_raw = "raw_summary" in cols
+                sel_sql = (
+                    "SELECT title, raw_summary FROM conversation_summaries "
+                    "WHERE conversation_id = ?;"
+                    if has_raw
+                    else "SELECT title FROM conversation_summaries WHERE conversation_id = ?;"
+                )
+                srow = sum_conn.execute(sel_sql, (conv_id,)).fetchone()
+                if srow is not None:
+                    if isinstance(srow[0], str) and srow[0].strip():
+                        db_title = srow[0].strip()
+                    if has_raw and len(srow) > 1 and isinstance(srow[1], bytes):
+                        patched_raw = rewrite_raw_summary_project_id(srow[1], project_id)
+                        sum_conn.execute(
+                            "UPDATE conversation_summaries SET project_id = ?, raw_summary = ? "
+                            "WHERE conversation_id = ?;",
+                            (project_id, patched_raw, conv_id),
+                        )
+                    else:
+                        sum_conn.execute(
+                            "UPDATE conversation_summaries SET project_id = ? "
+                            "WHERE conversation_id = ?;",
+                            (project_id, conv_id),
+                        )
+                sum_conn.execute("COMMIT;")
+                logger.info(
+                    "conv_service.project_stamped uuid=%s project_id=%s db_title=%r",
+                    conv_id,
+                    project_id,
+                    db_title,
+                )
+            else:
+                srow = sum_conn.execute(
+                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?;",
+                    (conv_id,),
+                ).fetchone()
+                if srow is not None and isinstance(srow[0], str) and srow[0].strip():
+                    db_title = srow[0].strip()
+        except (sqlite3.Error, ValueError) as exc:
+            with contextlib.suppress(sqlite3.Error):
+                sum_conn.execute("ROLLBACK;")
+            logger.warning(
+                "conv_service.stamp_summary_db_failed uuid=%s project_id=%s err=%s",
+                conv_id,
+                project_id,
+                exc,
+            )
+        finally:
+            sum_conn.close()
+
+    return db_title
+
+
+async def sync_new_conversation_to_daemon(
+    conversation_uuid: str,
+    *,
+    project_id: str | None = None,
+    fallback_title: str | None = None,
+    title_formatter: object = None,
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
-) -> str | None:
-    """Pre-create an empty idle conversation bound to *project_id* via ConversationService.
+) -> tuple[bool, str | None]:
+    """Stamp *project_id* on disk and load the completed multi-step chat into live daemon.
 
-    Returns the validated lowercase UUID string on HTTP 200, or ``None`` if the local
-    ``agy remote-control`` daemon is offline/unreachable so callers can transparently
-    fall back to ``agy acp`` ``session/new``. Raises :class:`ConversationServiceSecurityError`
-    if ``cli-server.json`` exists on disk with tampered ownership/permissions.
+    Calls ``LanguageServerService/LoadTrajectory`` followed by ``ConversationService/
+    UpdateConversation`` so ``agy remote-control serve`` loads all disk steps (``stepCount > 0``)
+    and broadcasts the new chat immediately to ``https://antigravity.google.com``.
+    Returns ``(synced_to_daemon, adopted_db_title)``.
     """
-    if not is_valid_named_project_id(project_id):
-        return None
+    if not _UUID_RE.fullmatch(conversation_uuid):
+        return False, None
+
+    conv_id = conversation_uuid.lower()
+    db_title = stamp_project_id_and_read_title(
+        conv_id,
+        project_id=project_id,
+        app_data_dir=app_data_dir,
+    )
+    effective_title = db_title or (fallback_title.strip() if fallback_title else None)
+    if callable(title_formatter) and effective_title:
+        effective_title = str(title_formatter(effective_title))
 
     endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
     if endpoint is None:
-        return None
+        logger.info("conv_service.daemon_offline uuid=%s (skipped LoadTrajectory)", conv_id)
+        return False, db_title
 
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": endpoint.csrf_token,
+        "x-codeium-csrf-token": endpoint.csrf_token,
     }
-    timeout = httpx.Timeout(connect=1.5, read=4.0, write=2.0, pool=1.5)
+    timeout = httpx.Timeout(connect=1.0, read=2.5, write=1.5, pool=1.0)
     try:
         async with httpx.AsyncClient(
             trust_env=False,
             follow_redirects=False,
             timeout=timeout,
         ) as client:
-            resp = await client.post(
-                f"{endpoint.base_url}/CreateConversation",
+            load_resp = await client.post(
+                f"{endpoint.ls_base_url}/LoadTrajectory",
                 headers=headers,
-                content=json.dumps({"projectId": project_id}).encode("utf-8"),
+                content=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
             )
-    except httpx.HTTPError:
-        return None
-
-    if resp.status_code != 200 or len(resp.content) > _MAX_CONV_RESP_BYTES:
-        return None
-
-    try:
-        body = resp.json()
-    except ValueError:
-        return None
-    if not isinstance(body, dict):
-        return None
-    conv = body.get("conversation")
-    if not isinstance(conv, dict):
-        return None
-    raw_id = conv.get("id")
-    if not isinstance(raw_id, str) or not _UUID_RE.fullmatch(raw_id):
-        return None
-    return raw_id.lower()
+            loaded_ok = load_resp.status_code == 200
+            updated_ok = False
+            if loaded_ok and effective_title:
+                upd_resp = await client.post(
+                    f"{endpoint.base_url}/UpdateConversation",
+                    headers=headers,
+                    content=json.dumps(
+                        {
+                            "conversationId": conv_id,
+                            "annotations": {"title": effective_title},
+                        }
+                    ).encode("utf-8"),
+                )
+                updated_ok = upd_resp.status_code == 200
+            logger.info(
+                "conv_service.daemon_synced uuid=%s project_id=%s load_status=%d update_ok=%s",
+                conv_id,
+                project_id or "default-cli-project",
+                load_resp.status_code,
+                updated_ok,
+            )
+            return loaded_ok, db_title
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "conv_service.daemon_sync_http_error uuid=%s err=%s", conv_id, type(exc).__name__
+        )
+        return False, db_title
 
 
 async def delete_conversation_best_effort(
@@ -204,7 +472,7 @@ async def delete_conversation_best_effort(
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
 ) -> bool:
-    """Best-effort async ``DeleteConversation`` cleanup for aborted pre-created stubs."""
+    """Best-effort async ``DeleteConversation`` cleanup."""
     if not _UUID_RE.fullmatch(conversation_uuid):
         return False
     try:

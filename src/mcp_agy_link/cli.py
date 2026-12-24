@@ -233,8 +233,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         import asyncio
 
         from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.logging_utils import configure_logging
         from mcp_agy_link.runner.daemon import RunnerDaemon
 
+        configure_logging()
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,
@@ -253,8 +255,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         import asyncio
 
         from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.logging_utils import configure_logging
         from mcp_agy_link.mcp_server.server import run_stdio_server
 
+        configure_logging()
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,
@@ -272,8 +276,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         import uvicorn
 
         from mcp_agy_link.config import AppConfig
+        from mcp_agy_link.logging_utils import configure_logging
         from mcp_agy_link.mcp_server.http_app import create_http_app
 
+        configure_logging()
         cfg = AppConfig.from_env(
             default_dir=args.default_dir,
             no_yolo=args.no_yolo,

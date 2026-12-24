@@ -31,6 +31,7 @@ from mcp_agy_link.agy.locks import (
 from mcp_agy_link.agy.overlay import OverlayContext
 from mcp_agy_link.agy.quota import QuotaStatus, get_quota_status
 from mcp_agy_link.config import AppConfig
+from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.models import (
     ConversationRef,
     JobRecord,
@@ -46,6 +47,7 @@ from mcp_agy_link.store.state_db import StateDB
 
 _MAX_FRAME_BYTES = 1_048_576  # 1 MiB NDJSON cap
 _READ_TIMEOUT_SECONDS = 10.0
+logger = get_logger(__name__)
 
 
 def _read_peer_uid(sock: socket.socket) -> int | None:
@@ -319,6 +321,11 @@ class RunnerDaemon:
                 f"{exc}. Another Antigravity or remote-control session currently holds the "
                 "presence lock; omit conversation_id to start a new chat or close it first."
             )
+            logger.warning(
+                "runner.job.busy_locked job_id=%s uuid=%s",
+                job_id,
+                conversation_uuid,
+            )
             self._state_db.update_job_status(job_id, JobStatus.FAILED, error_message=err_msg)
             append_spool_event(
                 self.config.state_dir,
@@ -475,6 +482,14 @@ class RunnerDaemon:
         self._cancel_events[job_id] = asyncio.Event()
         done_event = asyncio.Event()
         self._done_events[job_id] = done_event
+        logger.info(
+            "runner.job.dispatched job_id=%s pathway=%s ws=%s project_id=%s uuid=%s",
+            job_id,
+            pathway,
+            ws,
+            target_project_id or "existing",
+            conv_uuid,
+        )
         task = asyncio.create_task(
             self._run_job_task(
                 job_id=job_id,

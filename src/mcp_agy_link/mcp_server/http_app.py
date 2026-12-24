@@ -6,6 +6,7 @@ import contextlib
 import functools
 import hashlib
 import ipaddress
+import json
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -21,10 +22,11 @@ from starlette.authentication import AuthCredentials
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from mcp_agy_link.assets import ASSET_SPECS, read_asset_bytes
 from mcp_agy_link.config import AppConfig
+from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.mcp_server.server import create_mcp_server, ensure_runner_client
 from mcp_agy_link.mcp_server.yolo_gate import READ_SCOPE
 from mcp_agy_link.oauth.endpoints import (
@@ -368,18 +370,58 @@ class _ProxyHostOriginCORSFirewall:
 
 
 _MAX_PINNED_SESSIONS = 4096
+_MAX_STALE_POST_BODY_BYTES = 4 * 1024 * 1024
+logger = get_logger(__name__)
+
+
+def _sid_prefix(session_id: str) -> str:
+    return session_id[:8] if session_id else "-"
+
+
+async def _buffer_post_body_bounded(
+    receive: Receive,
+    max_bytes: int = _MAX_STALE_POST_BODY_BYTES,
+) -> tuple[bytes | None, bool]:
+    """Read an ASGI HTTP request body once up to *max_bytes*; return ``(body, too_large)``."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        msg = await receive()
+        msg_type = msg.get("type")
+        if msg_type == "http.disconnect":
+            return b"".join(chunks), False
+        if msg_type == "http.request":
+            chunk = bytes(msg.get("body") or b"")
+            total += len(chunk)
+            if total > max_bytes:
+                return None, True
+            chunks.append(chunk)
+            if not msg.get("more_body", False):
+                return b"".join(chunks), False
+
+
+def _peek_jsonrpc_method(raw_body: bytes) -> str:
+    try:
+        parsed = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "invalid_json"
+    if isinstance(parsed, dict) and isinstance(parsed.get("method"), str):
+        return str(parsed["method"])
+    return "non_request"
 
 
 class _MCPProtectedEndpoint:
-    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + session scope pinning."""
+    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + stale-session recovery."""
 
     def __init__(
         self,
         provider: AgyOAuthProvider,
         session_manager_getter: Callable[[], StreamableHTTPSessionManager],
+        stateless_manager_getter: Callable[[], StreamableHTTPSessionManager],
     ) -> None:
         self.provider = provider
         self._get_manager = session_manager_getter
+        self._get_stateless_manager = stateless_manager_getter
         self._session_bindings: dict[str, tuple[str, frozenset[str]]] = {}
 
     def _record_session_binding(
@@ -398,11 +440,19 @@ class _MCPProtectedEndpoint:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         req = Request(scope, receive=receive)
         method = req.method.upper()
+        req_sid = req.headers.get("mcp-session-id", "").strip()
         auth_hdr = req.headers.get("authorization", "")
         token_str = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
         access_tok = await self.provider.load_access_token(token_str) if token_str else None
 
         if access_tok is None:
+            logger.info(
+                "mcp.http.auth_failed method=%s path=%s sid=%s has_bearer=%s",
+                method,
+                req.url.path,
+                _sid_prefix(req_sid),
+                bool(token_str),
+            )
             headers_401 = _build_401_headers(self.provider.public_issuer)
             if method == "HEAD":
                 resp: Response = Response(status_code=401, headers=headers_401)
@@ -420,6 +470,12 @@ class _MCPProtectedEndpoint:
 
         req_scopes = frozenset(access_tok.scopes)
         if READ_SCOPE not in req_scopes:
+            logger.warning(
+                "mcp.http.insufficient_scope method=%s client_id=%s sid=%s",
+                method,
+                access_tok.client_id,
+                _sid_prefix(req_sid),
+            )
             headers_403 = _build_401_headers(
                 self.provider.public_issuer,
                 error="insufficient_scope",
@@ -440,10 +496,15 @@ class _MCPProtectedEndpoint:
             await resp_403(scope, receive, send)
             return
 
-        req_sid = req.headers.get("mcp-session-id", "").strip()
         if req_sid and req_sid in self._session_bindings:
             bound_cid, bound_scopes = self._session_bindings[req_sid]
             if bound_cid != access_tok.client_id or bound_scopes != req_scopes:
+                logger.warning(
+                    "mcp.http.session_scope_mismatch sid=%s client_id=%s bound_client=%s",
+                    _sid_prefix(req_sid),
+                    access_tok.client_id,
+                    bound_cid,
+                )
                 headers_mismatch = _build_401_headers(
                     self.provider.public_issuer,
                     error="insufficient_scope",
@@ -473,8 +534,19 @@ class _MCPProtectedEndpoint:
             await head_ok(scope, receive, send)
             return
 
+        manager = self._get_manager()
+        is_live_session = bool(req_sid and req_sid in manager._server_instances)
+
         if method == "DELETE" and req_sid:
             self._session_bindings.pop(req_sid, None)
+            if not is_live_session:
+                logger.info(
+                    "mcp.http.stale_session_delete sid=%s client_id=%s",
+                    _sid_prefix(req_sid),
+                    access_tok.client_id,
+                )
+                await Response(status_code=204)(scope, receive, send)
+                return
 
         async def _send_pinning_sid(message: Any) -> None:
             if message["type"] == "http.response.start":
@@ -493,7 +565,65 @@ class _MCPProtectedEndpoint:
         authed_scope = dict(scope)
         authed_scope["user"] = AuthenticatedUser(access_tok)
         authed_scope["auth"] = AuthCredentials(access_tok.scopes)
-        manager = self._get_manager()
+
+        # Stale / cross-worker Mcp-Session-Id recovery (e.g. post-deploy or pooled Gemini workers)
+        if req_sid and not is_live_session:
+            self._session_bindings.pop(req_sid, None)
+            if method == "POST":
+                raw_body, too_large = await _buffer_post_body_bounded(receive)
+                if too_large or raw_body is None:
+                    await JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32600, "message": "Request body too large"},
+                        },
+                        status_code=413,
+                    )(scope, receive, send)
+                    return
+
+                rpc_method = _peek_jsonrpc_method(raw_body)
+                authed_scope["headers"] = [
+                    (k, v)
+                    for k, v in (scope.get("headers") or [])
+                    if k.lower() != b"mcp-session-id"
+                ]
+                replayed = False
+
+                async def _replay_receive() -> Message:
+                    nonlocal replayed
+                    if not replayed:
+                        replayed = True
+                        return {"type": "http.request", "body": raw_body, "more_body": False}
+                    return await receive()
+
+                logger.warning(
+                    "mcp.http.stale_session_fallback sid=%s rpc_method=%s client_id=%s",
+                    _sid_prefix(req_sid),
+                    rpc_method,
+                    access_tok.client_id,
+                )
+                target_mgr = (
+                    manager if rpc_method == "initialize" else self._get_stateless_manager()
+                )
+                authed_app = AuthContextMiddleware(target_mgr.handle_request)
+                await authed_app(authed_scope, _replay_receive, _send_pinning_sid)
+                return
+
+            logger.info(
+                "mcp.http.stale_session_get_404 method=%s sid=%s client_id=%s",
+                method,
+                _sid_prefix(req_sid),
+                access_tok.client_id,
+            )
+
+        logger.info(
+            "mcp.http.request method=%s sid=%s live=%s client_id=%s",
+            method,
+            _sid_prefix(req_sid),
+            is_live_session,
+            access_tok.client_id,
+        )
         authed_app = AuthContextMiddleware(manager.handle_request)
         await authed_app(authed_scope, receive, _send_pinning_sid)
 
@@ -578,8 +708,15 @@ def create_http_app(
                     json_response=False,
                     security_settings=None,
                 )
+                stateless_mgr = StreamableHTTPSessionManager(
+                    app=mcp_srv,
+                    stateless=True,
+                    json_response=False,
+                    security_settings=None,
+                )
                 holder["mgr"] = mgr
-                async with mgr.run():
+                holder["stateless_mgr"] = stateless_mgr
+                async with mgr.run(), stateless_mgr.run():
                     yield
             else:
                 async with ensure_runner_client(
@@ -606,14 +743,25 @@ def create_http_app(
                         json_response=False,
                         security_settings=None,
                     )
+                    stateless_mgr = StreamableHTTPSessionManager(
+                        app=mcp_srv,
+                        stateless=True,
+                        json_response=False,
+                        security_settings=None,
+                    )
                     holder["mgr"] = mgr
-                    async with mgr.run():
+                    holder["stateless_mgr"] = stateless_mgr
+                    async with mgr.run(), stateless_mgr.run():
                         yield
         finally:
             if own_db and "db" in active_db_box:
                 active_db_box.pop("db").close()
 
-    mcp_endpoint = _MCPProtectedEndpoint(provider, lambda: holder["mgr"])
+    mcp_endpoint = _MCPProtectedEndpoint(
+        provider,
+        lambda: holder["mgr"],
+        lambda: holder["stateless_mgr"],
+    )
     oauth_routes = build_oauth_routes(
         provider,
         rate_limiter,

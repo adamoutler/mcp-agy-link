@@ -34,6 +34,7 @@ from mcp_agy_link.agy.catalog import (
 from mcp_agy_link.agy.quota import get_quota_status
 from mcp_agy_link.assets import build_server_icons
 from mcp_agy_link.config import AppConfig
+from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.mcp_server.formatting import format_tts_reply
 from mcp_agy_link.mcp_server.yolo_gate import (
     READ_SCOPE,
@@ -59,6 +60,7 @@ _MAX_RENDER_CHARS = 16_384
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+logger = get_logger(__name__)
 
 SEND_MSG_TOOL = types.Tool(
     name="send_msg",
@@ -604,7 +606,15 @@ def create_mcp_server(
     ) -> types.CallToolResult:
         args = arguments or {}
         auth_ctx = resolve_client_auth_context(config, server=server, fallback=default_auth_ctx)
+        logger.info(
+            "mcp.tool.call tool=%s client_id=%s project=%r conversation_id=%r",
+            name,
+            auth_ctx.client_id,
+            args.get("project"),
+            args.get("conversation_id"),
+        )
         if READ_SCOPE not in auth_ctx.scopes:
+            logger.warning("mcp.tool.denied_scope tool=%s client_id=%s", name, auth_ctx.client_id)
             return _tool_result(
                 "Access denied because client lacks the required agy:read scope.",
                 _SYSTEM_REF,
@@ -616,6 +626,11 @@ def create_mcp_server(
             if name == "send_msg":
                 msg = str(args.get("message") or "")
                 if not msg.strip():
+                    logger.info(
+                        "mcp.tool.rejected_empty_message tool=%s conversation_id=%r",
+                        name,
+                        args.get("conversation_id"),
+                    )
                     return _tool_result(
                         "Message cannot be empty.",
                         _SYSTEM_REF,
