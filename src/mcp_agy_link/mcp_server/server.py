@@ -866,6 +866,9 @@ def create_mcp_server(
                         projects_dir=projects_dir,
                     )
                 proj_lines = [f"- {p.name}: {p.path}" for p in projects]
+                proj_lines.append(
+                    f"- CLI Project (default-cli-project): {config.default_dir} (default CLI)"
+                )
                 conv_lines = [
                     f"- {c.to_ref().format_canonical()} [{c.status}] {c.preview[:120]}"
                     for c in convs

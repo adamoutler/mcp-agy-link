@@ -22,8 +22,10 @@ from mcp_agy_link.models import (
 
 
 def test_app_config_from_env_defaults_and_clamping(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
     cfg = AppConfig.from_env(
-        default_dir=tmp_path,
+        default_dir=ws,
         env={
             "XDG_STATE_HOME": str(tmp_path / "state"),
             "XDG_CACHE_HOME": str(tmp_path / "cache"),
@@ -34,7 +36,7 @@ def test_app_config_from_env_defaults_and_clamping(tmp_path: Path) -> None:
             "MCP_AGY_PUBLIC_URL": "https://agy.example.invalid",
         },
     )
-    assert cfg.default_dir == tmp_path.resolve()
+    assert cfg.default_dir == ws.resolve()
     assert cfg.state_dir == tmp_path / "state" / "mcp-agy-link"
     assert cfg.state_db_path == cfg.state_dir / "state.db"
     assert cfg.cache_dir == tmp_path / "cache" / "mcp-agy-link" / "acp-logs"
@@ -108,9 +110,11 @@ def test_models_dataclasses() -> None:
 def test_cli_version_and_subcommand_stubs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(tmp_path))
+    monkeypatch.setenv("MCP_AGY_DEFAULT_DIR", str(ws))
 
     with pytest.raises(SystemExit) as exc_info:
         cli.main(["--version"])
@@ -144,7 +148,7 @@ def test_cli_version_and_subcommand_stubs(
             [
                 "up",
                 "--default-dir",
-                str(tmp_path),
+                str(ws),
                 "--public-url",
                 "https://agy.example.com",
                 "--bind",
@@ -174,7 +178,7 @@ def test_cli_version_and_subcommand_stubs(
             [
                 "stdio",
                 "--default-dir",
-                str(tmp_path),
+                str(ws),
                 "--socket-path",
                 str(tmp_path / "stdio.sock"),
                 "--agy-bin",
@@ -192,7 +196,7 @@ def test_cli_version_and_subcommand_stubs(
         raise KeyboardInterrupt
 
     monkeypatch.setattr("mcp_agy_link.mcp_server.server.run_stdio_server", _fake_stdio_kb)
-    assert cli.main(["stdio", "--default-dir", str(tmp_path)]) == 0
+    assert cli.main(["stdio", "--default-dir", str(ws)]) == 0
 
     # Verify `cli.main(["runnerd", ...])` wires RunnerDaemon.serve_forever cleanly
     from mcp_agy_link.runner.daemon import RunnerDaemon
@@ -212,7 +216,7 @@ def test_cli_version_and_subcommand_stubs(
             [
                 "runnerd",
                 "--default-dir",
-                str(tmp_path),
+                str(ws),
                 "--socket-path",
                 str(sock_path),
                 "--agy-bin",
@@ -233,7 +237,7 @@ def test_cli_version_and_subcommand_stubs(
             [
                 "runnerd",
                 "--default-dir",
-                str(tmp_path),
+                str(ws),
                 "--socket-path",
                 str(tmp_path / "runnerd2.sock"),
             ]
@@ -295,19 +299,32 @@ def test_app_config_xdg_and_prefix_and_bounds(tmp_path: Path) -> None:
     cfg_no_yolo = AppConfig.from_env(no_yolo=True, env={})
     assert cfg_no_yolo.allow_yolo is False
 
+    ws_sub = tmp_path / "ws"
+    state_sub = tmp_path / "state"
+    ws_sub.mkdir(exist_ok=True)
+    state_sub.mkdir(exist_ok=True)
+
+    with pytest.raises(ValueError, match="state_dir"):
+        AppConfig(
+            default_dir=state_sub,
+            state_dir=state_sub,
+            state_db_path=state_sub / "state.db",
+            cache_dir=tmp_path,
+        )
+
     cfg_hi = AppConfig(
-        default_dir=tmp_path,
-        state_dir=tmp_path,
-        state_db_path=tmp_path / "state.db",
+        default_dir=ws_sub,
+        state_dir=state_sub,
+        state_db_path=state_sub / "state.db",
         cache_dir=tmp_path,
         wait_seconds=99,
     )
     assert cfg_hi.wait_seconds == 15
 
     cfg_lo = AppConfig(
-        default_dir=tmp_path,
-        state_dir=tmp_path,
-        state_db_path=tmp_path / "state.db",
+        default_dir=ws_sub,
+        state_dir=state_sub,
+        state_db_path=state_sub / "state.db",
         cache_dir=tmp_path,
         wait_seconds=-1,
     )

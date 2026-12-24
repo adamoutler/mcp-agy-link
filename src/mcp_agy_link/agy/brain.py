@@ -15,7 +15,7 @@ from mcp_agy_link.agy.catalog import (
     _parse_workspace_uris,
     _uri_to_path,
     open_readonly_summary_db,
-    resolve_workspace,
+    resolve_project_entry,
 )
 from mcp_agy_link.config import AppConfig
 from mcp_agy_link.models import ConversationRef
@@ -267,16 +267,27 @@ def _hydrate_excerpt(
 def _project_matches(
     project_filter: str | None,
     resolved_project_path: Path | None,
+    resolved_project_id: str | None,
     row_project: str | None,
     row_workspace_raw: str | None,
+    *,
+    project_id_only: bool = False,
 ) -> bool:
     """Verify workspace/project scoping using canonical path boundaries and normalized names."""
     if project_filter is None or not project_filter.strip():
         return True
     norm_filter = _normalize_name(project_filter)
 
-    if row_project and _normalize_name(row_project) == norm_filter:
-        return True
+    if row_project:
+        if _normalize_name(row_project) == norm_filter:
+            return True
+        if resolved_project_id and _normalize_name(row_project) == _normalize_name(
+            resolved_project_id
+        ):
+            return True
+
+    if project_id_only and row_project:
+        return False
 
     uris = _parse_workspace_uris(row_workspace_raw)
     for uri in uris:
@@ -298,6 +309,8 @@ def _search_single_db(
     terms: list[str],
     project: str | None,
     resolved_project_path: Path | None,
+    resolved_project_id: str | None,
+    project_id_only: bool,
     limit: int,
 ) -> list[BrainSearchHit]:
     """Search one ``conversation_summaries.db`` with FTS5 and real-schema LIKE+scan fallback."""
@@ -326,8 +339,10 @@ def _search_single_db(
                 if not _project_matches(
                     project,
                     resolved_project_path,
+                    resolved_project_id,
                     row["project"],
                     row["workspace"],
+                    project_id_only=project_id_only,
                 ):
                     continue
                 conv_id = str(row["conversation_id"])
@@ -382,8 +397,10 @@ def _search_single_db(
                 if not _project_matches(
                     project,
                     resolved_project_path,
+                    resolved_project_id,
                     row["project_id"],
                     row["workspace_uris"],
+                    project_id_only=project_id_only,
                 ):
                     continue
                 seen_ids.add(conv_id)
@@ -432,7 +449,14 @@ def _search_single_db(
                     if has_project_filter:
                         if meta is None:
                             continue
-                        if not _project_matches(project, resolved_project_path, meta[1], meta[2]):
+                        if not _project_matches(
+                            project,
+                            resolved_project_path,
+                            resolved_project_id,
+                            meta[1],
+                            meta[2],
+                            project_id_only=project_id_only,
+                        ):
                             continue
                     conv_title = meta[0] if meta is not None else conv_id
                     matched_snippet: str | None = None
@@ -484,14 +508,20 @@ def search_brain(
 
     norm_project = project.strip() if project and project.strip() else None
     resolved_project_path: Path | None = None
+    resolved_project_id: str | None = None
+    project_id_only = False
     if norm_project is not None:
         active_cfg = config if config is not None else AppConfig.from_env()
         try:
-            resolved_project_path = resolve_workspace(
+            entry = resolve_project_entry(
                 norm_project,
                 active_cfg,
                 projects_dir=projects_dir,
             )
+            if entry is not None:
+                resolved_project_path = entry.path
+                resolved_project_id = entry.project_id
+                project_id_only = entry.source == "default_cli"
         except CatalogError:
             resolved_project_path = None
 
@@ -529,6 +559,8 @@ def search_brain(
             terms,
             norm_project,
             resolved_project_path,
+            resolved_project_id,
+            project_id_only,
             limit,
         ):
             existing = combined.get(hit.ref.uuid)

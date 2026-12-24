@@ -15,6 +15,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from mcp_agy_link.agy.conv_service import delete_conversation_sync_best_effort
 from mcp_agy_link.agy.locks import UidSplitBrainError, verify_uid_and_db_inode
 from mcp_agy_link.agy.overlay import stage_overlay
 from mcp_agy_link.agy.proc_safety import safe_terminate_sync
@@ -26,6 +27,7 @@ from mcp_agy_link.agy.sandbox import (
     probe_bwrap,
     probe_landlock,
 )
+from mcp_agy_link.config import resolve_default_workspace_dir
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +384,11 @@ def _run_acp_handshake(
         finally:
             stderr_out = _drain_stderr_bounded(proc) if eof_default is not None else ""
             safe_terminate_sync(proc, eof_wait_seconds=1.5, term_wait_seconds=3.0)
+            if session_id != "unknown":
+                delete_conversation_sync_best_effort(
+                    session_id,
+                    app_data_dir=overlay_app_data_dir,
+                )
 
         if err_msg is not None:
             return False, err_msg, False
@@ -406,7 +413,7 @@ def run_doctor(
     overlay_app_data_dir: Path | None = None,
 ) -> DoctorReport:
     """Run all runtime, sandbox, and ACP handshake checks."""
-    ws = (workspace_root or Path.cwd()).resolve()
+    ws = workspace_root.resolve() if workspace_root is not None else resolve_default_workspace_dir()
     db_path = cli_db_path or (
         Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
     )

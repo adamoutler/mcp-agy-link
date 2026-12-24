@@ -1,13 +1,50 @@
-"""Runtime configuration for mcp-agy-link."""
+"""Runtime configuration and hardened default-workspace resolution for mcp-agy-link."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import stat
+import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_DEFAULT_PROJECT_ID_BYTES = 256
+_MAX_PROJECT_JSON_BYTES = 256 * 1024
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+_FORBIDDEN_EXACT_SYSTEM_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/home",
+        "/Users",
+        "/root",
+        "/tmp",  # noqa: S108
+        "/var",
+        "/var/tmp",  # noqa: S108
+        "/private",
+        "/private/tmp",
+        "/private/var",
+        "/private/var/tmp",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/opt",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+    }
+)
 
 
 def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
@@ -18,6 +55,210 @@ def _parse_bool(raw: str | None, *, default: bool = False) -> bool:
 
 def _clamp_wait_seconds(value: int) -> int:
     return max(0, min(15, value))
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_safe_workspace_root(
+    candidate: Path,
+    *,
+    home_dir: Path | None = None,
+    state_dir: Path | None = None,
+) -> Path:
+    """Validate that *candidate* is an existing directory disjoint from $HOME and vaults.
+
+    Prevents Pathway 1 additive Landlock/bwrap/Seatbelt rules from ever collapsing onto
+    ``$HOME`` (or any ancestor of ``$HOME`` or credential vaults like ``~/.ssh``,
+    ``~/.aws``, ``~/.gnupg``, ``~/.config/gcloud``, ``~/.kube``, or ``state_dir``).
+    """
+    resolved = candidate.expanduser().resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        raise ValueError(f"default_dir does not exist or is not a directory: {resolved}")
+
+    forbidden_exact = {Path(p) for p in _FORBIDDEN_EXACT_SYSTEM_ROOTS}
+    for raw_root in ("/tmp", "/var/tmp", "/etc", "/var"):  # noqa: S108
+        p_root = Path(raw_root)
+        if p_root.exists():
+            forbidden_exact.add(p_root.resolve())
+    if resolved in forbidden_exact:
+        raise ValueError(f"Workspace root cannot be an OS or shared temp root: {resolved}")
+
+    real_home = (home_dir if home_dir is not None else Path.home()).expanduser().resolve()
+    if resolved == real_home or _is_within(real_home, resolved):
+        raise ValueError(
+            f"Workspace root cannot be $HOME or an ancestor of $HOME ({real_home}): {resolved}"
+        )
+
+    home_vaults: tuple[Path, ...] = (
+        real_home / ".gemini",
+        real_home / ".ssh",
+        real_home / ".aws",
+        real_home / ".gnupg",
+        real_home / ".password-store",
+        real_home / ".kube",
+        real_home / ".docker",
+        real_home / ".config" / "gcloud",
+        real_home / ".config" / "gh",
+        real_home / ".local" / "state" / "mcp-agy-link",
+    )
+    for vault in home_vaults:
+        real_vault = Path(os.path.realpath(vault))
+        if _is_within(resolved, real_vault) or _is_within(real_vault, resolved):
+            raise ValueError(
+                f"Workspace root overlaps protected credential/state vault ({real_vault}): "
+                f"{resolved}"
+            )
+
+    state_candidates: list[Path] = []
+    if state_dir is not None:
+        state_candidates.append(Path(os.path.realpath(state_dir.expanduser())))
+    env_xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    if env_xdg and Path(env_xdg).is_absolute():
+        state_candidates.append(Path(os.path.realpath(Path(env_xdg) / "mcp-agy-link")))
+
+    for real_state in state_candidates:
+        if _is_within(resolved, real_state) or _is_within(real_state, resolved):
+            raise ValueError(f"Workspace root overlaps state_dir ({real_state}): {resolved}")
+
+    return resolved
+
+
+def read_system_default_project_id(home_dir: Path | None = None) -> str:
+    """Read Antigravity's ``~/.gemini/antigravity-cli/cache/default_project_id.txt`` safely."""
+    base_home = (home_dir if home_dir is not None else Path.home()).expanduser()
+    cache_file = base_home / ".gemini" / "antigravity-cli" / "cache" / "default_project_id.txt"
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+    try:
+        fd = os.open(cache_file, flags)
+    except OSError:
+        return "default-cli-project"
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or st.st_size > _MAX_DEFAULT_PROJECT_ID_BYTES
+        ):
+            return "default-cli-project"
+        raw = os.read(fd, _MAX_DEFAULT_PROJECT_ID_BYTES).decode("utf-8", errors="replace").strip()
+    finally:
+        os.close(fd)
+    if _SAFE_PROJECT_ID_RE.fullmatch(raw) and raw not in {".", ".."}:
+        return raw
+    return "default-cli-project"
+
+
+def _read_default_project_folder(home_dir: Path) -> Path | None:
+    """Return configured folderUri from the system default project JSON, if any."""
+    proj_id = read_system_default_project_id(home_dir)
+    json_path = home_dir / ".gemini" / "config" / "projects" / f"{proj_id}.json"
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+    try:
+        fd = os.open(json_path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_PROJECT_JSON_BYTES:
+            return None
+        data = json.loads(os.read(fd, _MAX_PROJECT_JSON_BYTES).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    finally:
+        os.close(fd)
+
+    if not isinstance(data, dict):
+        return None
+    proj_res = data.get("projectResources")
+    if not isinstance(proj_res, dict):
+        return None
+    resources = proj_res.get("resources")
+    if not isinstance(resources, list):
+        return None
+    for res in resources:
+        if not isinstance(res, dict):
+            continue
+        uri = res.get("folderUri")
+        if not isinstance(uri, str) or not uri.strip():
+            gf = res.get("gitFolder")
+            uri = gf.get("folderUri") if isinstance(gf, dict) else None
+        if isinstance(uri, str) and uri.strip():
+            parsed = urllib.parse.urlparse(uri.strip())
+            if parsed.scheme.lower() == "file" and parsed.netloc in ("", "localhost"):
+                decoded = urllib.parse.unquote(parsed.path)
+                if decoded:
+                    return Path(decoded)
+    return None
+
+
+def _ensure_bounded_home_workspace(home_dir: Path) -> Path:
+    """Ensure ``~/Antigravity`` exists as a 0o700 non-symlink directory owned by euid."""
+    fallback = home_dir / "Antigravity"
+    if not fallback.exists() and not fallback.is_symlink():
+        fallback.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(fallback)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Refusing symlinked or non-directory fallback workspace: {fallback}")
+    if st.st_uid != os.geteuid():
+        raise ValueError(
+            f"Fallback workspace {fallback} owned by uid={st.st_uid}, expected {os.geteuid()}"
+        )
+    return fallback.resolve()
+
+
+def resolve_default_workspace_dir(
+    default_dir: Path | str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    home_dir: Path | None = None,
+    state_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> Path:
+    """Resolve the pinned default workspace directory using 5-tier hardened precedence.
+
+    1. Explicit ``default_dir`` argument (``--default-dir``).
+    2. Explicit ``MCP_AGY_DEFAULT_DIR`` environment variable.
+    3. Antigravity system default project's ``folderUri`` (``default_project_id.txt``).
+    4. Launch ``cwd`` when it is a safe bounded project folder (not ``$HOME`` or ``/``).
+    5. Dedicated ``~/Antigravity`` bounded workspace directory (``0700``).
+    """
+    environ = os.environ if env is None else env
+    real_home = (home_dir if home_dir is not None else Path.home()).expanduser().resolve()
+
+    if default_dir is not None:
+        return validate_safe_workspace_root(
+            Path(default_dir), home_dir=real_home, state_dir=state_dir
+        )
+
+    env_default = environ.get("MCP_AGY_DEFAULT_DIR")
+    if env_default and env_default.strip():
+        return validate_safe_workspace_root(
+            Path(env_default.strip()), home_dir=real_home, state_dir=state_dir
+        )
+
+    proj_folder = _read_default_project_folder(real_home)
+    if proj_folder is not None:
+        try:
+            return validate_safe_workspace_root(
+                proj_folder, home_dir=real_home, state_dir=state_dir
+            )
+        except ValueError:
+            pass
+
+    active_cwd = cwd if cwd is not None else Path.cwd()
+    try:
+        return validate_safe_workspace_root(active_cwd, home_dir=real_home, state_dir=state_dir)
+    except ValueError:
+        pass
+
+    bounded = _ensure_bounded_home_workspace(real_home)
+    return validate_safe_workspace_root(bounded, home_dir=real_home, state_dir=state_dir)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,11 +279,10 @@ class AppConfig:
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
 
     def __post_init__(self) -> None:
-        resolved_default = self.default_dir.expanduser().resolve()
-        if not resolved_default.exists() or not resolved_default.is_dir():
-            raise ValueError(
-                f"default_dir does not exist or is not a directory: {resolved_default}"
-            )
+        resolved_default = validate_safe_workspace_root(
+            self.default_dir,
+            state_dir=self.state_dir,
+        )
         object.__setattr__(self, "default_dir", resolved_default)
         object.__setattr__(self, "wait_seconds", _clamp_wait_seconds(self.wait_seconds))
 
@@ -56,32 +296,34 @@ class AppConfig:
         wait_seconds: int | None = None,
         logo_url: str | None = None,
         env: Mapping[str, str] | None = None,
+        home_dir: Path | None = None,
+        cwd: Path | None = None,
     ) -> AppConfig:
         """Build an ``AppConfig`` from explicit overrides and environment variables."""
         environ = os.environ if env is None else env
-
-        raw_default_dir = (
-            str(default_dir)
-            if default_dir is not None
-            else environ.get("MCP_AGY_DEFAULT_DIR") or str(Path.cwd())
-        )
-        resolved_default_dir = Path(raw_default_dir).expanduser().resolve()
+        base_home = (home_dir if home_dir is not None else Path.home()).expanduser()
 
         xdg_state = environ.get("XDG_STATE_HOME")
         state_base = (
             Path(xdg_state)
             if xdg_state and Path(xdg_state).is_absolute()
-            else Path.home() / ".local" / "state"
+            else base_home / ".local" / "state"
         )
         state_dir = state_base / "mcp-agy-link"
 
         xdg_cache = environ.get("XDG_CACHE_HOME")
         cache_base = (
-            Path(xdg_cache)
-            if xdg_cache and Path(xdg_cache).is_absolute()
-            else Path.home() / ".cache"
+            Path(xdg_cache) if xdg_cache and Path(xdg_cache).is_absolute() else base_home / ".cache"
         )
         cache_dir = cache_base / "mcp-agy-link" / "acp-logs"
+
+        resolved_default_dir = resolve_default_workspace_dir(
+            default_dir,
+            env=environ,
+            home_dir=base_home,
+            state_dir=state_dir,
+            cwd=cwd,
+        )
 
         env_no_yolo = _parse_bool(environ.get("MCP_AGY_NO_YOLO"), default=False)
         allow_yolo = not (no_yolo or env_no_yolo)

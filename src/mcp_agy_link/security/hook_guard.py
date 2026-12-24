@@ -227,7 +227,10 @@ _SAFE_NON_PATH_LIST_KEYS_LOWER: frozenset[str] = frozenset(
 )
 
 _PROTECTED_DIR_SEGMENTS_LOWER: frozenset[str] = frozenset(
-    {".gemini", ".ssh", ".aws", ".gnupg", ".password-store"}
+    {".gemini", ".ssh", ".aws", ".gnupg", ".password-store", ".kube", ".docker"}
+)
+_EXACT_SECRET_FILENAMES_LOWER: frozenset[str] = frozenset(
+    {".netrc", ".git-credentials", ".npmrc", ".pypirc"}
 )
 
 
@@ -415,12 +418,25 @@ def _matches_secret_pattern(path_str: str) -> bool:
 
     if any(seg in _PROTECTED_DIR_SEGMENTS_LOWER for seg in lower_parts):
         return True
+    if any(
+        lower_parts[idx] == ".config" and lower_parts[idx + 1] in {"gcloud", "gh"}
+        for idx in range(len(lower_parts) - 1)
+    ):
+        return True
     if "antigravity-oauth-token" in normalized.lower():
         return True
     if ".git" in lower_parts:
         git_idx = lower_parts.index(".git")
         if any(seg == "config" or seg.startswith("config.") for seg in lower_parts[git_idx + 1 :]):
             return True
+    if any(seg in _EXACT_SECRET_FILENAMES_LOWER for seg in lower_parts):
+        return True
+    if any(
+        (seg.startswith(".") and seg.endswith("_history"))
+        or ("credentials" in seg and seg.endswith(".json"))
+        for seg in lower_parts
+    ):
+        return True
     if any(seg.startswith("credentials") or seg.startswith(".env") for seg in lower_parts):
         return True
     return any(
@@ -950,6 +966,10 @@ def evaluate_pre_tool_use(
         real_home / ".aws",
         real_home / ".gnupg",
         real_home / ".password-store",
+        real_home / ".kube",
+        real_home / ".docker",
+        real_home / ".config" / "gcloud",
+        real_home / ".config" / "gh",
     )
     for raw_path in extracted_paths:
         norm_path = _normalize_uri_or_path(raw_path)

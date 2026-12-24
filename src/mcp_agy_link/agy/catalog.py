@@ -13,11 +13,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mcp_agy_link.config import AppConfig
+from mcp_agy_link.config import AppConfig, validate_safe_workspace_root
 from mcp_agy_link.models import ConversationRef, JobStatus
 
 if TYPE_CHECKING:
     from mcp_agy_link.store.state_db import StateDB
+
+DEFAULT_CLI_PROJECT_ID = "default-cli-project"
+_CLI_PROJECT_ALIASES: frozenset[str] = frozenset({"default cli project", "cli project"})
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -100,6 +103,7 @@ class NewConversationTarget:
 
     workspace_root: Path
     project_name: str | None
+    project_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,9 +194,13 @@ def discover_projects(
                 continue
             resolved: Path | None = None
             for uri in uris:
-                resolved = _uri_to_path(uri)
-                if resolved is not None:
-                    break
+                cand = _uri_to_path(uri)
+                if cand is not None:
+                    try:
+                        resolved = validate_safe_workspace_root(cand)
+                        break
+                    except ValueError:
+                        continue
             if resolved is None or resolved in seen_paths:
                 continue
             seen_paths.add(resolved)
@@ -217,7 +225,10 @@ def discover_projects(
             for child in sorted(active_dir.iterdir()):
                 if child.is_symlink() or not child.is_dir():
                     continue
-                resolved = child.resolve()
+                try:
+                    resolved = validate_safe_workspace_root(child)
+                except ValueError:
+                    continue
                 if resolved in seen_paths:
                     continue
                 seen_paths.add(resolved)
@@ -233,14 +244,40 @@ def discover_projects(
     return entries
 
 
-def resolve_workspace(
+def resolve_project_for_workspace(
+    workspace_root: Path,
+    projects_dir: Path | None = None,
+) -> ProjectEntry | None:
+    """Return the registered ``projects_json`` ProjectEntry matching *workspace_root*, if any."""
+    target_dir = (
+        projects_dir
+        if projects_dir is not None
+        else Path.home() / ".gemini" / "config" / "projects"
+    )
+    resolved_ws = workspace_root.expanduser().resolve()
+    for entry in discover_projects(target_dir):
+        if entry.source == "projects_json" and entry.path == resolved_ws:
+            return entry
+    return None
+
+
+def resolve_project_entry(
     project: str | None,
     config: AppConfig,
     projects_dir: Path | None = None,
-) -> Path:
-    """Resolve an optional project name to a workspace ``Path``."""
+) -> ProjectEntry | None:
+    """Resolve an optional *project* name/ID to a ``ProjectEntry`` (including ``CLI Project``)."""
     if project is None or not project.strip():
-        return config.default_dir
+        return resolve_project_for_workspace(config.default_dir, projects_dir=projects_dir)
+
+    norm_query = _normalize_name(project)
+    if norm_query in _CLI_PROJECT_ALIASES:
+        return ProjectEntry(
+            project_id=DEFAULT_CLI_PROJECT_ID,
+            name="CLI Project",
+            path=config.default_dir,
+            source="default_cli",
+        )
 
     target_dir = (
         projects_dir
@@ -251,14 +288,13 @@ def resolve_workspace(
     if not projects:
         raise UnknownProjectError(f"Unknown project: {project!r}")
 
-    norm_query = _normalize_name(project)
     exact_matches = [
         p
         for p in projects
         if _normalize_name(p.name) == norm_query or _normalize_name(p.project_id) == norm_query
     ]
     if len(exact_matches) == 1:
-        return exact_matches[0].path
+        return exact_matches[0]
     if len(exact_matches) > 1:
         raise AmbiguousProjectError([p.name for p in exact_matches])
 
@@ -281,8 +317,20 @@ def resolve_workspace(
         matched_entries.extend(norm_to_entries[key])
 
     if len(matched_entries) == 1:
-        return matched_entries[0].path
+        return matched_entries[0]
     raise AmbiguousProjectError([p.name for p in matched_entries])
+
+
+def resolve_workspace(
+    project: str | None,
+    config: AppConfig,
+    projects_dir: Path | None = None,
+) -> Path:
+    """Resolve an optional project name to a workspace ``Path``."""
+    if project is None or not project.strip():
+        return config.default_dir
+    entry = resolve_project_entry(project, config, projects_dir=projects_dir)
+    return entry.path if entry is not None else config.default_dir
 
 
 def open_readonly_summary_db(db_path: Path) -> sqlite3.Connection:
@@ -383,6 +431,27 @@ def _query_db_conversations(db_path: Path) -> list[ConversationSummary]:
     return results
 
 
+def _conversation_matches_project(
+    conv: ConversationSummary,
+    project_entry: ProjectEntry | None,
+    workspace_filter: Path | None,
+) -> bool:
+    if project_entry is not None:
+        if project_entry.source == "default_cli":
+            if conv.project_id == project_entry.project_id:
+                return True
+            return not conv.project_id and _workspace_matches(
+                conv.workspace_uris, project_entry.path
+            )
+        if project_entry.source == "projects_json":
+            return conv.project_id == project_entry.project_id or _workspace_matches(
+                conv.workspace_uris, project_entry.path
+            )
+    if workspace_filter is not None:
+        return _workspace_matches(conv.workspace_uris, workspace_filter)
+    return True
+
+
 def list_conversations(
     config: AppConfig,
     *,
@@ -405,9 +474,11 @@ def list_conversations(
         else Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
     )
 
+    project_entry: ProjectEntry | None = None
     workspace_filter: Path | None = None
     if project is not None and project.strip():
-        workspace_filter = resolve_workspace(project, config, projects_dir=projects_dir)
+        project_entry = resolve_project_entry(project, config, projects_dir=projects_dir)
+        workspace_filter = project_entry.path if project_entry is not None else config.default_dir
 
     by_id: dict[str, ConversationSummary] = {}
     for db_path in (cli_path, desktop_path):
@@ -422,8 +493,10 @@ def list_conversations(
         active_uuids = {ref.uuid for ref in telemetry.active_turns}
 
     items = list(by_id.values())
-    if workspace_filter is not None:
-        items = [c for c in items if _workspace_matches(c.workspace_uris, workspace_filter)]
+    if project_entry is not None or workspace_filter is not None:
+        items = [
+            c for c in items if _conversation_matches_project(c, project_entry, workspace_filter)
+        ]
 
     if active_uuids:
         items = [
@@ -492,16 +565,32 @@ def resolve_conversation(
     """
     stripped = query.strip() if query is not None else ""
     if default_to_new and (stripped == "" or stripped.lower() == "new"):
-        workspace = resolve_workspace(project, config, projects_dir=projects_dir)
         norm_project = project.strip() if project and project.strip() else None
-        return NewConversationTarget(workspace_root=workspace, project_name=norm_project)
+        entry = resolve_project_entry(norm_project, config, projects_dir=projects_dir)
+        workspace = (
+            entry.path if (norm_project is not None and entry is not None) else config.default_dir
+        )
+        resolved_project_id = (
+            entry.project_id
+            if entry is not None and entry.source == "projects_json"
+            else DEFAULT_CLI_PROJECT_ID
+        )
+        return NewConversationTarget(
+            workspace_root=workspace,
+            project_name=norm_project,
+            project_id=resolved_project_id,
+        )
 
     if not stripped:
         raise ConversationNotFoundError("Conversation query is empty.")
 
+    explicit_entry: ProjectEntry | None = None
     explicit_workspace: Path | None = None
     if project is not None and project.strip():
-        explicit_workspace = resolve_workspace(project, config, projects_dir=projects_dir)
+        explicit_entry = resolve_project_entry(project, config, projects_dir=projects_dir)
+        explicit_workspace = (
+            explicit_entry.path if explicit_entry is not None else config.default_dir
+        )
 
     all_convs = list_conversations(
         config,
@@ -514,8 +603,12 @@ def resolve_conversation(
     )
 
     scoped_convs = (
-        [c for c in all_convs if _workspace_matches(c.workspace_uris, explicit_workspace)]
-        if explicit_workspace is not None
+        [
+            c
+            for c in all_convs
+            if _conversation_matches_project(c, explicit_entry, explicit_workspace)
+        ]
+        if (explicit_entry is not None or explicit_workspace is not None)
         else all_convs
     )
 
@@ -530,9 +623,9 @@ def resolve_conversation(
         if not matches:
             raise ConversationNotFoundError(f"Conversation not found: {exact_uuid}")
         chosen = matches[0]
-        if explicit_workspace is not None and not _workspace_matches(
-            chosen.workspace_uris, explicit_workspace
-        ):
+        if (
+            explicit_entry is not None or explicit_workspace is not None
+        ) and not _conversation_matches_project(chosen, explicit_entry, explicit_workspace):
             raise ProjectConversationMismatchError(
                 f"Conversation {chosen.conversation_id} does not belong to project {project!r}."
             )

@@ -4,7 +4,7 @@
 Top-level package entrypoints, runtime configuration, and shared domain models for `mcp-agy-link`:
 - `__init__.py` & `__main__.py`: Package version metadata and `python -P -s -m mcp_agy_link` module entrypoint.
 - `cli.py`: Command-line parser and subcommand dispatcher (`doctor`, `hook-guard`, `runnerd`, `stdio`, `up`, `pair`, `auth`).
-- `config.py`: Immutable `AppConfig` resolving `--default-dir` / `MCP_AGY_DEFAULT_DIR`, XDG state/cache directories, `--no-yolo` / `MCP_AGY_NO_YOLO`, and `[0, 15]` clamped `wait_seconds`.
+- `config.py`: Immutable `AppConfig` and hardened 5-tier default workspace resolver (`resolve_default_workspace_dir`, `validate_safe_workspace_root`, `read_system_default_project_id`) preventing `$HOME`/vault overlap while resolving `--default-dir`, `MCP_AGY_DEFAULT_DIR`, `default_project_id.txt` `folderUri`, safe launch `cwd`, or `~/Antigravity`.
 - `models.py`: Shared domain models (`ConversationRef`, `provisional_slug`, `Pathway`, `JobStatus`, `JobRecord`, `ClientAuthContext`, `RunnerTelemetry`).
 
 ## What It Depends On

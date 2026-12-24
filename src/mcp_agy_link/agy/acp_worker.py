@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mcp_agy_link.agy.conv_service import (
+    delete_conversation_best_effort,
+    is_valid_named_project_id,
+    precreate_project_conversation,
+)
 from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
 from mcp_agy_link.agy.overlay import (
     OverlayContext,
@@ -54,6 +59,7 @@ class AcpTurnRequest:
     state_dir: Path | None = None
     cache_dir: Path | None = None
     new_title_prefix: str = ""
+    project_id: str | None = None
     enable_browser: bool = False
     slash_command: str | None = None
     eof_wait_seconds: float = 2.0
@@ -284,13 +290,15 @@ async def run_acp_turn(
     chunks: list[str] = []
     denied_perms = 0
     prompt_in_flight = False
+    prompt_sent = False
+    precreated_uuid: str | None = None
     quarantine_needed = False
 
     async def _abort_with_result(
         status: JobStatus,
         error_message: str | None = None,
     ) -> AcpTurnResult:
-        nonlocal quarantine_needed
+        nonlocal quarantine_needed, lock, precreated_uuid, active_uuid
         if proc is not None and prompt_in_flight:
             await _send_cancel_notification(proc, active_uuid)
         if proc is not None:
@@ -314,6 +322,18 @@ async def run_acp_turn(
                     quarantined_lock=lock,
                     quarantined_overlay=overlay_ctx,
                 )
+        if precreated_uuid is not None and not prompt_sent:
+            stub_uuid = precreated_uuid
+            precreated_uuid = None
+            if active_uuid == stub_uuid:
+                active_uuid = None
+            if lock is not None:
+                lock.release()
+                lock = None
+            await delete_conversation_best_effort(
+                stub_uuid,
+                app_data_dir=request.app_data_dir,
+            )
         return AcpTurnResult(
             job_id=request.job_id,
             conversation_uuid=active_uuid,
@@ -328,6 +348,22 @@ async def run_acp_turn(
         # For existing chats, acquire exclusive presence.lock BEFORE spawning/loading.
         if not is_new_chat and active_uuid is not None:
             lock = PresenceLock.acquire(presence_dir, active_uuid)
+        elif is_new_chat and is_valid_named_project_id(request.project_id):
+            assert request.project_id is not None  # noqa: S101
+            candidate_uuid = await precreate_project_conversation(
+                request.project_id,
+                app_data_dir=request.app_data_dir,
+            )
+            if candidate_uuid is not None:
+                for attempt in range(3):
+                    try:
+                        lock = PresenceLock.acquire(presence_dir, candidate_uuid)
+                        precreated_uuid = candidate_uuid
+                        active_uuid = candidate_uuid
+                        break
+                    except ConversationBusyError:
+                        if attempt < 2:
+                            await asyncio.sleep(0.05)
 
         overlay_ctx = stage_overlay(
             request.pathway,
@@ -478,18 +514,47 @@ async def run_acp_turn(
 
         # 2. session/new (with immediate post-return PresenceLock) or session/load
         if is_new_chat:
-            new_resp = await _call_rpc(
-                "session/new",
-                {"cwd": str(request.workspace_root), "mcpServers": []},
-            )
-            result_obj = new_resp.get("result")
-            sid = result_obj.get("sessionId") if isinstance(result_obj, dict) else None
-            if not isinstance(sid, str) or not sid:
-                return await _abort_with_result(JobStatus.FAILED, f"session/new failed: {new_resp}")
-            active_uuid = sid
-            lock = PresenceLock.acquire(presence_dir, active_uuid)
-            if on_session_bound is not None:
-                await on_session_bound(active_uuid, title)
+            attached_precreated = False
+            if precreated_uuid is not None:
+                load_new_resp = await _call_rpc(
+                    "session/load",
+                    {
+                        "sessionId": precreated_uuid,
+                        "cwd": str(request.workspace_root),
+                        "mcpServers": [],
+                    },
+                )
+                if "error" not in load_new_resp:
+                    attached_precreated = True
+                    active_uuid = precreated_uuid
+                    if on_session_bound is not None:
+                        await on_session_bound(active_uuid, title)
+                else:
+                    if lock is not None:
+                        lock.release()
+                        lock = None
+                    await delete_conversation_best_effort(
+                        precreated_uuid,
+                        app_data_dir=request.app_data_dir,
+                    )
+                    precreated_uuid = None
+                    active_uuid = None
+
+            if not attached_precreated:
+                new_resp = await _call_rpc(
+                    "session/new",
+                    {"cwd": str(request.workspace_root), "mcpServers": []},
+                )
+                result_obj = new_resp.get("result")
+                sid = result_obj.get("sessionId") if isinstance(result_obj, dict) else None
+                if not isinstance(sid, str) or not sid:
+                    return await _abort_with_result(
+                        JobStatus.FAILED, f"session/new failed: {new_resp}"
+                    )
+                active_uuid = sid
+                lock = PresenceLock.acquire(presence_dir, active_uuid)
+                if on_session_bound is not None:
+                    await on_session_bound(active_uuid, title)
         else:
             if active_uuid is None:
                 return await _abort_with_result(JobStatus.FAILED, "Missing conversation_uuid")
@@ -526,6 +591,7 @@ async def run_acp_turn(
             enable_browser=request.enable_browser,
             slash_command=request.slash_command,
         )
+        prompt_sent = True
         prompt_in_flight = True
         prompt_resp = await _call_rpc(
             "session/prompt",

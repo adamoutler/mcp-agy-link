@@ -19,6 +19,7 @@ from typing import Any, cast
 from mcp_agy_link.agy.acp_worker import AcpTurnRequest, AcpTurnResult, run_acp_turn
 from mcp_agy_link.agy.catalog import (
     ExistingConversationTarget,
+    NewConversationTarget,
     resolve_conversation,
     resolve_workspace,
 )
@@ -108,6 +109,7 @@ class RunnerDaemon:
         app_data_dir: Path | None = None,
         home_dir: Path | None = None,
         presence_dir: Path | None = None,
+        projects_dir: Path | None = None,
         quota_poll_seconds: float = 60.0,
         eof_wait_seconds: float = 2.0,
         term_wait_seconds: float = 3.0,
@@ -122,6 +124,7 @@ class RunnerDaemon:
         self.home_dir = home_dir
         self.cli_db_path = cli_db_path or (self.app_data_dir / "conversation_summaries.db")
         self.presence_dir = presence_dir or (self.app_data_dir / "presence")
+        self.projects_dir = projects_dir
         self.eof_wait_seconds = eof_wait_seconds
         self.term_wait_seconds = term_wait_seconds
         self.skip_uid_check = skip_uid_check
@@ -215,6 +218,7 @@ class RunnerDaemon:
         project: str | None,
         enable_browser: bool,
         slash_command: str | None,
+        project_id: str | None = None,
     ) -> None:
         cancel_event = self._cancel_events[job_id]
         done_event = self._done_events[job_id]
@@ -264,6 +268,7 @@ class RunnerDaemon:
                     state_dir=self.config.state_dir,
                     cache_dir=self.config.cache_dir,
                     new_title_prefix=self.config.new_title_prefix,
+                    project_id=project_id,
                     enable_browser=enable_browser,
                     slash_command=slash_command,
                     eof_wait_seconds=self.eof_wait_seconds,
@@ -335,9 +340,23 @@ class RunnerDaemon:
     async def _dispatch_queued_row(self, row: dict[str, Any]) -> None:
         job_id = str(row["job_id"])
         project = row.get("project")
-        ws = resolve_workspace(str(project) if project else None, self.config)
+        proj_str = str(project) if project else None
+        ws = resolve_workspace(proj_str, self.config, projects_dir=self.projects_dir)
         pathway = cast(Pathway, str(row["pathway"]))
         conv_uuid = str(row["conversation_uuid"]) if row.get("conversation_uuid") else None
+        target_project_id: str | None = None
+        if conv_uuid is None:
+            new_target = resolve_conversation(
+                None,
+                self.config,
+                project=proj_str,
+                default_to_new=True,
+                cli_db_path=self.cli_db_path,
+                state_db=self._state_db,
+                projects_dir=self.projects_dir,
+            )
+            if isinstance(new_target, NewConversationTarget):
+                target_project_id = new_target.project_id
         enable_browser = str(row.get("enable_browser") or "0") in ("1", "true", "True")
         slash_cmd = str(row["slash_command"]) if row.get("slash_command") else None
         job = self._state_db.get_job(job_id)
@@ -352,7 +371,8 @@ class RunnerDaemon:
                 pathway=pathway,
                 conversation_uuid=conv_uuid,
                 existing_title=title if conv_uuid else None,
-                project=str(project) if project else None,
+                project=proj_str,
+                project_id=target_project_id,
                 enable_browser=enable_browser,
                 slash_command=slash_cmd,
             )
@@ -378,7 +398,7 @@ class RunnerDaemon:
         clamped_wait = (
             self.config.wait_seconds if wait_seconds is None else max(0, min(15, wait_seconds))
         )
-        ws = resolve_workspace(project, self.config)
+        ws = resolve_workspace(project, self.config, projects_dir=self.projects_dir)
         target = resolve_conversation(
             conversation_id,
             self.config,
@@ -386,13 +406,17 @@ class RunnerDaemon:
             default_to_new=True,
             cli_db_path=self.cli_db_path,
             state_db=self._state_db,
+            projects_dir=self.projects_dir,
         )
         conv_uuid: str | None = None
         existing_title: str | None = None
+        target_project_id: str | None = None
         if isinstance(target, ExistingConversationTarget):
             conv_uuid = target.ref.uuid
             existing_title = target.ref.title
             ws = target.workspace_root
+        else:
+            target_project_id = target.project_id
 
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         initial_title = redact(
@@ -460,6 +484,7 @@ class RunnerDaemon:
                 conversation_uuid=conv_uuid,
                 existing_title=existing_title,
                 project=project,
+                project_id=target_project_id,
                 enable_browser=enable_browser,
                 slash_command=slash_command,
             )
@@ -510,6 +535,7 @@ class RunnerDaemon:
                 default_to_new=False,
                 cli_db_path=self.cli_db_path,
                 state_db=self._state_db,
+                projects_dir=self.projects_dir,
             )
             if isinstance(target, ExistingConversationTarget):
                 conv_uuid = target.ref.uuid

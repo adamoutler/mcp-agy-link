@@ -15,6 +15,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from mcp_agy_link.config import validate_safe_workspace_root
+
 # Linux syscall numbers (identical on x86_64 and aarch64)
 _SYS_LANDLOCK_CREATE_RULESET = 444
 _SYS_LANDLOCK_ADD_RULE = 445
@@ -238,6 +240,15 @@ def build_default_sandbox_spec(
 ) -> SandboxSpec:
     """Build the fail-closed Pathway 1 additive allowlist omitting credential vaults."""
     home = home_dir if home_dir is not None else Path.home()
+    try:
+        validated_ws = validate_safe_workspace_root(
+            workspace_root,
+            home_dir=home,
+            state_dir=state_dir,
+        )
+    except ValueError as exc:
+        raise SandboxError(str(exc)) from exc
+    workspace_root = validated_ws
     cache = (
         cache_dir
         if cache_dir is not None

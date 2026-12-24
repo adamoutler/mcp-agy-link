@@ -30,6 +30,10 @@ _AUTH_HEADER_RE = re.compile(
     r"""(?i)((?:\\"|["'])?(?:(?<=\\[nrt])|\b)Authorization\b(?:\\"|["'])?\s*:\s*"""
     r"""(?:\\"|["'])?(?:Bearer|Basic|Token)\s+)[^\s"'\r\n\\]+"""
 )
+_CSRF_HEADER_RE = re.compile(
+    r"""(?i)((?:\\"|["'])?(?:(?<=\\[nrt])|\b)x-(?:antigravity-|codeium-)?csrf-token\b"""
+    r"""(?:\\"|["'])?\s*:\s*(?:\\"|["'])?)(?!\[REDACTED\])[^\s"'\r\n\\]+"""
+)
 _QUOTED_COOKIE_RE = re.compile(
     r"""(?i)((?:\\"|["'])(?:Set-Cookie|Cookie)(?:\\"|["'])\s*:\s*(?:\\"|["']))"""
     r"""(?!\[REDACTED\](?:\\"|["']))(?:(?!\\[nrt"'])[^"'\r\n\\])+"""
@@ -57,7 +61,7 @@ _URL_USERINFO_RE = re.compile(
     r"((?:https?|postgres(?:ql)?|redis|git|ssh|ftp)://)[^/\s:@]+:[^/\s@]+@"
 )
 _URL_QUERY_CRED_RE = re.compile(
-    r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token)=)"""
+    r"""(?i)([?&#](?:access_token|refresh_token|client_secret|code|id_token|csrf[-_]?token)=)"""
     r"""(?!\[REDACTED\])[^&#\s"'\r\n\\)>\]]+"""
 )
 
@@ -66,23 +70,26 @@ _PEM_BEGIN_PREFIX = "-----BEGIN "
 _PEM_END_PREFIX = "-----END "
 _PEM_SUFFIX = "PRIVATE KEY-----"
 _JSON_CRED_RE = re.compile(
-    r'(?i)("(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)"\s*:\s*")(?!\[REDACTED\]")(?:\\[^\r\n]|[^"\\\r\n])*(")'
+    r'(?i)("(?:access_token|refresh_token|id_token|csrf[-_]?token|x-(?:antigravity-|codeium-)?csrf-token'
+    r'|api_key|secret|password|client_secret|antigravity-oauth-token)"\s*:\s*")'
+    r'(?!\[REDACTED\]")(?:\\[^\r\n]|[^"\\\r\n])*(")'
 )
 _SINGLE_QUOTED_CRED_RE = re.compile(
-    r"(?i)('(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
-    r"|client_secret|antigravity-oauth-token)'\s*:\s*')(?!\[REDACTED\]')(?:\\[^\r\n]|[^'\\\r\n])*(')"
+    r"(?i)('(?:access_token|refresh_token|id_token|csrf[-_]?token|x-(?:antigravity-|codeium-)?csrf-token"
+    r"|api_key|secret|password|client_secret|antigravity-oauth-token)'\s*:\s*')"
+    r"(?!\[REDACTED\]')(?:\\[^\r\n]|[^'\\\r\n])*(')"
 )
 _ESCAPED_JSON_CRED_RE = re.compile(
-    r'(?i)(\\"(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password'
-    r'|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")(?!\[REDACTED\]\\")(?:(?!\\")[^\r\n])*(\\")'
+    r'(?i)(\\"(?:access_token|refresh_token|id_token|csrf[-_]?token|x-(?:antigravity-|codeium-)?csrf-token'
+    r'|api_key|secret|password|client_secret|antigravity-oauth-token)\\"\s*:\s*\\")'
+    r'(?!\[REDACTED\]\\")(?:(?!\\")[^\r\n])*(\\")'
 )
 _URLENCODED_CRED_RE = re.compile(
-    r"""(?i)((?:access_token|refresh_token|id_token|csrf_token|client_secret|api_key"""
+    r"""(?i)((?:access_token|refresh_token|id_token|csrf[-_]?token|client_secret|api_key"""
     r"""|password|secret|antigravity-oauth-token)%3D)(?!\[REDACTED\]|%5BREDACTED%5D)[^\s&#"'\r\n\\)>\]]+"""
 )
 _URLENCODED_JSON_CRED_RE = re.compile(
-    r"(?i)(%22(?:access_token|refresh_token|id_token|csrf_token|api_key|secret|password"
+    r"(?i)(%22(?:access_token|refresh_token|id_token|csrf[-_]?token|api_key|secret|password"
     r"|client_secret|antigravity-oauth-token)%22(?:%20|%09|%0[aAdD]|\+|\s)*%3A"
     r"(?:%20|%09|%0[aAdD]|\+|\s)*%22)(?:(?!%22)[^\s&#])*(%22)"
 )
@@ -98,6 +105,8 @@ _SENSITIVE_DECODED_KEYWORDS = (
     "refresh_token",
     "id_token",
     "csrf_token",
+    "csrftoken",
+    "csrf-token",
     "client_secret",
     "api_key",
     "secret",
@@ -240,6 +249,8 @@ def _redact_env_match(match: re.Match[str]) -> str:
         quote, value = match.group(7), match.group(8)
     if value == _REDACTED:
         return match.group(0)
+    if "csrf" in key_name.lower():
+        return f"{prefix}{quote}{_REDACTED}{quote}"
     if _UUID_V4_RE.match(value):
         return match.group(0)
     if _is_hash_key_name(key_name) and _HEX_HASH_RE.match(value):
@@ -260,6 +271,8 @@ def redact(text: str) -> str:
         low_headers = out.lower()
         if "authorization" in low_headers:
             out = _AUTH_HEADER_RE.sub(rf"\1{_REDACTED}", out)
+        if "csrf-token" in low_headers:
+            out = _CSRF_HEADER_RE.sub(rf"\1{_REDACTED}", out)
         if "cookie" in low_headers:
             if '"' in out or "'" in out:
                 out = _QUOTED_COOKIE_RE.sub(rf"\1{_REDACTED}", out)
