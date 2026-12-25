@@ -894,9 +894,79 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
             )
             try:
                 async with ClientSession(c_streams[0], c_streams[1]) as ip_client:
-                    await ip_client.initialize()
+                    init_res = await ip_client.initialize()
+                    assert init_res.instructions is not None
+                    for kw in (
+                        "Antigravity",
+                        "anti-gravity",
+                        "anti gravity",
+                        "AGY",
+                        "agy",
+                        "a g y",
+                        "aggie",
+                        "agylink",
+                        "my Agent",
+                    ):
+                        assert kw in init_res.instructions
+                    assert "not Google Chat, Gmail, Drive, Docs, or GitHub" in (
+                        init_res.instructions
+                    )
+                    assert "\u2014" not in init_res.instructions
+                    assert "\u2013" not in init_res.instructions
+
                     tl = await ip_client.list_tools()
                     assert len(tl.tools) == 7
+                    by_tool = {t.name: t for t in tl.tools}
+                    expected_hints = {
+                        "send_msg": (True, False, False, False),
+                        "send_msg_yolo": (False, True, False, True),
+                        "get_conversation": (True, False, True, False),
+                        "cancel_turn": (True, False, True, False),
+                        "list_conversations": (True, False, True, False),
+                        "search_brain": (True, False, True, False),
+                        "get_quota_status": (True, False, True, False),
+                    }
+                    for tool in tl.tools:
+                        assert tool.title is not None
+                        assert tool.annotations is not None
+                        assert tool.title == tool.annotations.title
+                        ann = tool.annotations
+                        assert (
+                            ann.readOnlyHint,
+                            ann.destructiveHint,
+                            ann.idempotentHint,
+                            ann.openWorldHint,
+                        ) == expected_hints[tool.name]
+                        assert tool.inputSchema.get("additionalProperties") is False
+                        assert tool.description is not None
+                        assert len(tool.description) <= 550, (
+                            f"{tool.name} too long ({len(tool.description)} chars)"
+                        )
+                        assert "Google Antigravity (agy)" in tool.description[:95]
+                        for req_kw in (
+                            "Antigravity",
+                            "anti-gravity",
+                            "anti gravity",
+                            "AGY",
+                            "agy",
+                            "a g y",
+                            "aggie",
+                            "agylink",
+                            "my Agent",
+                            "Aliases/triggers:",
+                        ):
+                            assert req_kw in tool.description, f"{tool.name} missing {req_kw}"
+                        assert "\u2014" not in tool.description
+                        assert "\u2013" not in tool.description
+                    assert "send it to my Agent" in (by_tool["send_msg"].description or "")
+                    assert "send a message to AGY" in (by_tool["send_msg"].description or "")
+                    assert "YOLO mode, unsandboxed" in (by_tool["send_msg_yolo"].description or "")
+                    assert "check Antigravity" in (by_tool["list_conversations"].description or "")
+                    assert "find a chat in agy about" in (by_tool["search_brain"].description or "")
+                    assert "5-hour" in (by_tool["get_quota_status"].description or "")
+                    assert "weekly bucket" in (by_tool["get_quota_status"].description or "")
+                    assert "check quota" in (by_tool["get_quota_status"].description or "").lower()
+                    assert "stop turn, abort runner" in (by_tool["cancel_turn"].description or "")
             finally:
                 srv_task.cancel()
                 with pytest.raises(asyncio.CancelledError):

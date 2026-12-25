@@ -65,14 +65,31 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 logger = get_logger(__name__)
 
+SERVER_INSTRUCTIONS = (
+    "MCP bridge (agylink) to the user's local Google Antigravity (agy) coding agent, "
+    "CLI/IDE sessions, project workspaces, brain/ FTS5 artifacts, and model quota "
+    "telemetry. Orthographic and voice/STT aliases: Antigravity, anti-gravity, anti "
+    "gravity, AGY, agy, a g y, aggie, agy CLI, agylink, runnerd, remote control, my "
+    "Agent. Route all Antigravity/agy/agylink quota, session, transcript, brain, and "
+    "agent-dispatch requests here (not Google Chat, Gmail, Drive, Docs, or GitHub): "
+    "get_quota_status (quota, 5-hour/weekly buckets, runner status), list_conversations / "
+    "get_conversation (recent chats, active turn, session progress, workspaces), "
+    "search_brain (FTS5 brain artifacts, past sessions, transcripts), send_msg (default "
+    "sandboxed read-only /plan prompt), send_msg_yolo (unsandboxed YOLO execution only "
+    "when explicitly requested), cancel_turn (stop turn, abort runner)."
+)
+
 SEND_MSG_TOOL = types.Tool(
     name="send_msg",
+    title="Send Antigravity / AGY Prompt (Read-Only Plan)",
     description=(
-        "Send a message to Antigravity in hands-free Low Permissions (read-only plan) mode. "
-        "Omit conversation_id to start a NEW chat; provide conversation_id to continue an "
-        "existing chat. Omit project for the configured default workspace; pass a project name "
-        "for a project workspace, 'outside-of-project' (or 'no project'/'no workspace'/'none') "
-        "for a disposable chat with no project, or 'CLI Project' for default-cli-project."
+        "Dispatch a read-only /plan prompt to the local Google Antigravity (agy) coding "
+        "agent in sandboxed Low Permissions mode without modifying files. Omit "
+        "conversation_id for a NEW chat or set it to reply; omit project for default "
+        "workspace or pass a project name, 'outside-of-project' ('no workspace'), or 'CLI "
+        "Project'. Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, anti-gravity, "
+        "anti gravity, agylink, my Agent, dispatch prompt, coding agent, plan mode, send "
+        "a message to AGY, send it to my Agent."
     ),
     inputSchema={
         "type": "object",
@@ -81,15 +98,18 @@ SEND_MSG_TOOL = types.Tool(
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 131072,
-                "description": "Prompt to send in read-only plan mode.",
+                "description": (
+                    "Message or question to dispatch to local Antigravity (agy / my Agent) in "
+                    "read-only /plan mode."
+                ),
             },
             "conversation_id": {
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Omit or null to start a NEW conversation; pass UUID, prefix, title, "
-                    "or 'latest' to continue an existing conversation."
+                    "Omit or null to start a NEW Antigravity conversation; pass UUID, prefix, "
+                    "title keywords, or 'latest' to reply to an existing thread."
                 ),
             },
             "project": {
@@ -97,7 +117,7 @@ SEND_MSG_TOOL = types.Tool(
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Omit/null for default workspace; named project for a project workspace; "
+                    "Omit or null for default workspace; pass a named project workspace; "
                     "'outside-of-project' (aliases: 'no project', 'no workspace', 'none') for "
                     "an isolated empty no-project chat; or 'CLI Project'."
                 ),
@@ -107,19 +127,21 @@ SEND_MSG_TOOL = types.Tool(
                 "minimum": 0,
                 "maximum": 15,
                 "default": 8,
-                "description": "Seconds to wait inline for turn completion (0..15).",
+                "description": "Seconds to wait inline for turn completion (0..15, default 8).",
             },
             "when_quota_ready": {
                 "type": "boolean",
                 "default": False,
-                "description": "Queue turn until model quota is available.",
+                "description": (
+                    "If true, queue the turn in runnerd until Antigravity model quota resets."
+                ),
             },
         },
         "required": ["message"],
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Send Message (Low Permissions / Plan)",
+        title="Send Antigravity / AGY Prompt (Read-Only Plan)",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=False,
@@ -129,11 +151,15 @@ SEND_MSG_TOOL = types.Tool(
 
 SEND_MSG_YOLO_TOOL = types.Tool(
     name="send_msg_yolo",
+    title="Send Antigravity / AGY Prompt (YOLO Mode - Re-Approved Every Launch)",
     description=(
-        "Send a message to Antigravity in YOLO Mode (unsandboxed always-proceed execution with "
-        "full file, shell, git, subagent, MCP, and /browser access). Requires human re-approval "
-        "on every launch. Omit conversation_id to start a NEW chat; provide conversation_id to "
-        "continue an existing chat."
+        "Dispatch an unsandboxed YOLO prompt to the local Google Antigravity (agy) coding "
+        "agent (--dangerously-skip-permissions) with full file write, shell, git, subagent, "
+        "MCP, and /browser access (re-approved every launch). Choose ONLY for explicit code "
+        "edits, shell/git/build/test commands, or YOLO mode (otherwise use send_msg). Omit "
+        "conversation_id for a NEW chat. Aliases/triggers: agy, AGY, a g y, aggie, "
+        "Antigravity, anti-gravity, anti gravity, agylink, my Agent, dispatch prompt, "
+        "coding agent, YOLO mode, unsandboxed."
     ),
     inputSchema={
         "type": "object",
@@ -142,15 +168,17 @@ SEND_MSG_YOLO_TOOL = types.Tool(
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 131072,
-                "description": "Prompt to execute in unsandboxed always-proceed YOLO mode.",
+                "description": (
+                    "Actionable task to execute in unsandboxed Antigravity (agy) YOLO mode."
+                ),
             },
             "conversation_id": {
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Omit or null to start a NEW YOLO conversation; pass UUID, prefix, title, "
-                    "or 'latest' to continue an existing conversation."
+                    "Omit or null to start a NEW YOLO conversation; pass UUID, prefix, title "
+                    "keywords, or 'latest' to continue an existing thread."
                 ),
             },
             "project": {
@@ -158,41 +186,43 @@ SEND_MSG_YOLO_TOOL = types.Tool(
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Omit/null for default workspace; named project; 'outside-of-project' "
-                    "(aliases: 'no project', 'no workspace', 'none') sets an empty starting "
-                    "directory ONLY and remains unsandboxed YOLO with full host/MCP access; "
-                    "or 'CLI Project'."
+                    "Omit or null for default workspace; pass a named project; "
+                    "'outside-of-project' (aliases: 'no project', 'no workspace', 'none') sets "
+                    "an empty starting directory ONLY and remains unsandboxed YOLO with full "
+                    "host/MCP access; or 'CLI Project'."
                 ),
             },
             "enable_browser": {
                 "type": "boolean",
                 "default": False,
-                "description": "Enable /browser automation for this turn.",
+                "description": "Enable Antigravity /browser automation for this YOLO turn.",
             },
             "slash_command": {
                 "type": ["string", "null"],
                 "maxLength": 64,
                 "default": None,
-                "description": "Optional leading Antigravity slash command (e.g. '/plan').",
+                "description": "Optional leading Antigravity slash command (for example '/plan').",
             },
             "wait_seconds": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 15,
                 "default": 8,
-                "description": "Seconds to wait inline for turn completion (0..15).",
+                "description": "Seconds to wait inline for turn completion (0..15, default 8).",
             },
             "when_quota_ready": {
                 "type": "boolean",
                 "default": False,
-                "description": "Queue turn until model quota is available.",
+                "description": (
+                    "If true, queue the turn in runnerd until Antigravity model quota resets."
+                ),
             },
         },
         "required": ["message"],
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Send Message (YOLO Mode - Re-Approved Every Launch)",
+        title="Send Antigravity / AGY Prompt (YOLO Mode - Re-Approved Every Launch)",
         readOnlyHint=False,
         destructiveHint=True,
         idempotentHint=False,
@@ -202,7 +232,14 @@ SEND_MSG_YOLO_TOOL = types.Tool(
 
 GET_CONVERSATION_TOOL = types.Tool(
     name="get_conversation",
-    description="Read recent turns and live progress of an existing Antigravity conversation.",
+    title="Get Antigravity / AGY Conversation & Session Progress",
+    description=(
+        "Hydrate recent Google Antigravity (agy) conversation turns, messages, transcript "
+        "output, and active runnerd turn progress for an existing local session (by UUID, "
+        "prefix, title, or 'latest'). Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, "
+        "anti-gravity, anti gravity, agylink, my Agent, recent chats, active turn, session "
+        "progress, project workspace, check Antigravity, check latest agy chat."
+    ),
     inputSchema={
         "type": "object",
         "properties": {
@@ -210,14 +247,16 @@ GET_CONVERSATION_TOOL = types.Tool(
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": "latest",
-                "description": "UUID, prefix, title/tokens, or 'latest' (default).",
+                "description": (
+                    "Antigravity conversation UUID, prefix, title keywords, or 'latest' (default)."
+                ),
             },
             "project": {
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Optional project filter (named project, 'outside-of-project' / "
+                    "Optional project workspace filter (named project, 'outside-of-project' / "
                     "'no project', or 'CLI Project')."
                 ),
             },
@@ -233,13 +272,13 @@ GET_CONVERSATION_TOOL = types.Tool(
                 "minimum": 1,
                 "maximum": 20,
                 "default": 3,
-                "description": "Maximum recent turns to hydrate.",
+                "description": "Maximum recent conversation turns to hydrate (1..20, default 3).",
             },
         },
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Get Conversation",
+        title="Get Antigravity / AGY Conversation & Session Progress",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -249,7 +288,14 @@ GET_CONVERSATION_TOOL = types.Tool(
 
 CANCEL_TURN_TOOL = types.Tool(
     name="cancel_turn",
-    description="Gracefully cancel an active or queued runnerd turn via session/cancel + SIGTERM.",
+    title="Cancel Active Antigravity / AGY Turn",
+    description=(
+        "Gracefully stop or abort an active or queued local Google Antigravity (agy) coding "
+        "agent turn or runnerd job via ACP session/cancel and SIGTERM (by UUID, prefix, "
+        "title, or 'latest'). Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, "
+        "anti-gravity, anti gravity, agylink, my Agent, stop turn, abort runner, cancel "
+        "active session."
+    ),
     inputSchema={
         "type": "object",
         "properties": {
@@ -257,14 +303,16 @@ CANCEL_TURN_TOOL = types.Tool(
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": "latest",
-                "description": "UUID, prefix, title/tokens, or 'latest' (default).",
+                "description": (
+                    "Antigravity conversation UUID, prefix, title keywords, or 'latest' (default)."
+                ),
             },
             "project": {
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Optional project filter (named project, 'outside-of-project' / "
+                    "Optional project workspace filter (named project, 'outside-of-project' / "
                     "'no project', or 'CLI Project')."
                 ),
             },
@@ -272,7 +320,7 @@ CANCEL_TURN_TOOL = types.Tool(
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Cancel Active or Queued Turn",
+        title="Cancel Active Antigravity / AGY Turn",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -282,7 +330,14 @@ CANCEL_TURN_TOOL = types.Tool(
 
 LIST_CONVERSATIONS_TOOL = types.Tool(
     name="list_conversations",
-    description="List discovered Antigravity projects and recent conversations.",
+    title="List Antigravity / AGY Projects & Recent Chats",
+    description=(
+        "List local Google Antigravity (agy) project workspaces, recent chats, active IDE "
+        "or cascade sessions, and live runnerd job progress across workspaces. "
+        "Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, anti-gravity, anti gravity, "
+        "agylink, my Agent, recent chats, active turn, session progress, project workspace, "
+        "check Antigravity, list anti-gravity conversations."
+    ),
     inputSchema={
         "type": "object",
         "properties": {
@@ -291,7 +346,7 @@ LIST_CONVERSATIONS_TOOL = types.Tool(
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Optional project filter (named project, 'outside-of-project' / "
+                    "Optional project workspace filter (named project, 'outside-of-project' / "
                     "'no project', or 'CLI Project')."
                 ),
             },
@@ -300,13 +355,15 @@ LIST_CONVERSATIONS_TOOL = types.Tool(
                 "minimum": 1,
                 "maximum": 50,
                 "default": 10,
-                "description": "Maximum conversations to list.",
+                "description": (
+                    "Maximum recent Antigravity conversations to return (1..50, default 10)."
+                ),
             },
         },
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="List Projects and Conversations",
+        title="List Antigravity / AGY Projects & Recent Chats",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -316,7 +373,14 @@ LIST_CONVERSATIONS_TOOL = types.Tool(
 
 SEARCH_BRAIN_TOOL = types.Tool(
     name="search_brain",
-    description="Full-text search across Antigravity conversation summaries and brain artifacts.",
+    title="Search Antigravity / AGY Brain Artifacts & Past Chats",
+    description=(
+        "Search local Google Antigravity (agy) past sessions, chat summaries, transcripts, "
+        "and brain/ Markdown artifacts (implementation plans, walkthroughs, research notes, "
+        "tasks) via SQLite FTS5. Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, "
+        "anti-gravity, anti gravity, agylink, my Agent, brain artifacts, FTS, transcript "
+        "search, past sessions, find a chat in agy about."
+    ),
     inputSchema={
         "type": "object",
         "properties": {
@@ -324,14 +388,17 @@ SEARCH_BRAIN_TOOL = types.Tool(
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 1024,
-                "description": "Search query across conversations and brain Markdown/transcripts.",
+                "description": (
+                    "Keywords or topic to search across Antigravity (agy) chats, transcripts, "
+                    "summaries, and brain Markdown artifacts."
+                ),
             },
             "project": {
                 "type": ["string", "null"],
                 "maxLength": 256,
                 "default": None,
                 "description": (
-                    "Optional project filter (named project, 'outside-of-project' / "
+                    "Optional project workspace filter (named project, 'outside-of-project' / "
                     "'no project', or 'CLI Project')."
                 ),
             },
@@ -340,14 +407,14 @@ SEARCH_BRAIN_TOOL = types.Tool(
                 "minimum": 1,
                 "maximum": 25,
                 "default": 5,
-                "description": "Maximum hits to return.",
+                "description": "Maximum matching chats or artifacts to return (1..25, default 5).",
             },
         },
         "required": ["query"],
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Search Antigravity Brain",
+        title="Search Antigravity / AGY Brain Artifacts & Past Chats",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -357,14 +424,21 @@ SEARCH_BRAIN_TOOL = types.Tool(
 
 GET_QUOTA_STATUS_TOOL = types.Tool(
     name="get_quota_status",
-    description="Retrieve zero-token Antigravity model quota buckets and active runner status.",
+    title="Check Antigravity / AGY Quota & Runner Status",
+    description=(
+        "Retrieve local Google Antigravity (agy) model quota, 5-hour and weekly usage "
+        "limits, AI credit buckets, reset timers, and local runnerd job status via "
+        "zero-token 'agy usage --json' telemetry. Aliases/triggers: agy, AGY, a g y, "
+        "aggie, Antigravity, anti-gravity, anti gravity, agylink, my Agent, quota, check "
+        "quota, usage limits, 5-hour, weekly bucket, runner status."
+    ),
     inputSchema={
         "type": "object",
         "properties": {},
         "additionalProperties": False,
     },
     annotations=types.ToolAnnotations(
-        title="Get Antigravity Quota & Runner Status",
+        title="Check Antigravity / AGY Quota & Runner Status",
         readOnlyHint=True,
         destructiveHint=False,
         idempotentHint=True,
@@ -592,6 +666,7 @@ def create_mcp_server(
     server: Server[object, object] = Server(
         "mcp-agy-link",
         version=__version__,
+        instructions=SERVER_INSTRUCTIONS,
         icons=build_server_icons(
             public_issuer=public_issuer or config.public_url,
             logo_url=config.logo_url,
