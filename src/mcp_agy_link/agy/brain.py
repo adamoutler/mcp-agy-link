@@ -286,8 +286,11 @@ def _project_matches(
         ):
             return True
 
-    if project_id_only and row_project:
-        return False
+    if project_id_only:
+        if resolved_project_id == "outside-of-project" and not row_project:
+            return not _parse_workspace_uris(row_workspace_raw)
+        if row_project:
+            return False
 
     uris = _parse_workspace_uris(row_workspace_raw)
     for uri in uris:
@@ -521,7 +524,7 @@ def search_brain(
             if entry is not None:
                 resolved_project_path = entry.path
                 resolved_project_id = entry.project_id
-                project_id_only = entry.source == "default_cli"
+                project_id_only = entry.source in ("default_cli", "outside_of_project")
         except CatalogError:
             resolved_project_path = None
 

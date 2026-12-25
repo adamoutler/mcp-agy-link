@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
 import re
 import stat
@@ -261,6 +263,89 @@ def resolve_default_workspace_dir(
     return validate_safe_workspace_root(bounded, home_dir=real_home, state_dir=state_dir)
 
 
+def no_project_dir_path(config: AppConfig, *, pathway: str = "low") -> Path:
+    """Return the normalized target directory path for ``outside-of-project`` without I/O."""
+    if pathway not in ("low", "yolo"):
+        raise ValueError(f"Unsupported pathway for no-project dir: {pathway!r}")
+    if config.no_project_dir is not None:
+        raw = config.no_project_dir.expanduser()
+        if not raw.is_absolute() or ".." in raw.parts or raw == Path("/"):
+            raise ValueError(f"no_project_dir must be an absolute non-root path: {raw}")
+        base = raw
+    else:
+        base = config.cache_dir.parent / "no-project"
+    return base if pathway == "low" else base.parent / f"{base.name}-scratch"
+
+
+def ensure_no_project_dir(
+    config: AppConfig,
+    *,
+    pathway: str = "low",
+    home_dir: Path | None = None,
+) -> Path:
+    """Ensure and validate the isolated empty workspace directory for ``outside-of-project``.
+
+    Pathway 1 (``low``) receives a strictly empty directory (read-only inside Landlock/bwrap)
+    while Pathway 2 (``yolo``) receives a separate sibling ``-scratch`` directory so YOLO
+    writes can never plant ``GEMINI.md`` or ``.gemini`` files into Pathway 1's clean root.
+    """
+    target = no_project_dir_path(config, pathway=pathway)
+    parent = target.parent
+    if not parent.exists() and not parent.is_symlink():
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _O_NOFOLLOW | _O_CLOEXEC
+    try:
+        parent_fd = os.open(parent, dir_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unsafe no-project parent {parent}: {exc}") from exc
+    try:
+        parent_st = os.fstat(parent_fd)
+        if not stat.S_ISDIR(parent_st.st_mode):
+            raise ValueError(f"No-project parent is not a directory: {parent}")
+        if parent_st.st_uid != os.geteuid():
+            raise ValueError(
+                f"No-project parent {parent} owned by uid={parent_st.st_uid}, "
+                f"expected {os.geteuid()}"
+            )
+        if (parent_st.st_mode & 0o022) != 0:
+            raise ValueError(f"No-project parent {parent} must not be group- or world-writable")
+
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(target.name, mode=0o700, dir_fd=parent_fd)
+
+        try:
+            fd = os.open(target.name, dir_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ValueError(f"Refusing unsafe no-project directory {target}: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"No-project path is not a directory: {target}")
+            if st.st_uid != os.geteuid():
+                raise ValueError(
+                    f"No-project dir {target} owned by uid={st.st_uid}, expected {os.geteuid()}"
+                )
+            os.fchmod(fd, 0o700)
+            if pathway == "low" and os.listdir(fd):
+                raise ValueError(f"Refusing non-empty Pathway 1 no-project directory: {target}")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+
+    resolved = validate_safe_workspace_root(target, home_dir=home_dir, state_dir=config.state_dir)
+    for other_label, other_path in (
+        ("default_dir", config.default_dir),
+        ("cache_dir", config.cache_dir),
+    ):
+        real_other = Path(os.path.realpath(other_path))
+        if _is_within(resolved, real_other) or _is_within(real_other, resolved):
+            raise ValueError(f"No-project dir {resolved} overlaps {other_label} ({real_other})")
+
+    return resolved
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     """Immutable application configuration resolved from arguments and environment."""
@@ -277,6 +362,8 @@ class AppConfig:
     public_url: str | None = None
     logo_url: str | None = None
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
+    no_project_dir: Path | None = None
+    session_idle_timeout_seconds: float = 86400.0
 
     def __post_init__(self) -> None:
         resolved_default = validate_safe_workspace_root(
@@ -285,6 +372,14 @@ class AppConfig:
         )
         object.__setattr__(self, "default_dir", resolved_default)
         object.__setattr__(self, "wait_seconds", _clamp_wait_seconds(self.wait_seconds))
+        if (
+            not math.isfinite(self.session_idle_timeout_seconds)
+            or self.session_idle_timeout_seconds <= 0.0
+        ):
+            raise ValueError(
+                f"session_idle_timeout_seconds must be finite and > 0, "
+                f"got {self.session_idle_timeout_seconds!r}"
+            )
 
     @classmethod
     def from_env(
@@ -345,6 +440,15 @@ class AppConfig:
         else:
             trusted_proxies = ("127.0.0.1", "::1")
 
+        raw_no_proj = environ.get("MCP_AGY_NO_PROJECT_DIR", "").strip()
+        no_project_dir = Path(raw_no_proj) if raw_no_proj else None
+
+        raw_idle = environ.get("MCP_AGY_SESSION_IDLE_TIMEOUT_SECONDS", "86400").strip()
+        try:
+            idle_timeout = float(raw_idle)
+        except ValueError as exc:
+            raise ValueError(f"Invalid MCP_AGY_SESSION_IDLE_TIMEOUT_SECONDS: {raw_idle!r}") from exc
+
         return cls(
             default_dir=resolved_default_dir,
             state_dir=state_dir,
@@ -360,4 +464,6 @@ class AppConfig:
             public_url=environ.get("MCP_AGY_PUBLIC_URL") or None,
             logo_url=logo_url or environ.get("MCP_AGY_LOGO_URL") or None,
             trusted_proxies=trusted_proxies,
+            no_project_dir=no_project_dir,
+            session_idle_timeout_seconds=idle_timeout,
         )

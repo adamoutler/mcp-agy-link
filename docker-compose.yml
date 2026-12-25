@@ -25,7 +25,7 @@ services:
       HOME: "${AGY_HOST_HOME:-/home/adamoutler}"
       PATH: "/opt/venv/bin:${AGY_HOST_HOME:-/home/adamoutler}/.local/bin:/usr/local/bin:/usr/bin:/bin"
       XDG_STATE_HOME: "${AGY_HOST_HOME:-/home/adamoutler}/.local/state"
-      XDG_CACHE_HOME: "/var/cache/mcp-agy-link"
+      XDG_CACHE_HOME: "${AGY_HOST_HOME:-/home/adamoutler}/.cache"
       MCP_AGY_DEFAULT_DIR: "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
       MCP_AGY_PUBLIC_URL: "${MCP_AGY_PUBLIC_URL:-https://agylink.hackedyour.info}"
       MCP_AGY_LOGO_URL: "${MCP_AGY_LOGO_URL:-https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png}"
@@ -39,7 +39,7 @@ services:
       - "${AGY_HOST_HOME:-/home/adamoutler}/.local/share/antigravity:${AGY_HOST_HOME:-/home/adamoutler}/.local/share/antigravity:ro"
       # 3. Persistent 0600 OAuth 2.1 Persistent Linking & runnerd state.db (survives container rebuilds)
       - "${AGY_HOST_HOME:-/home/adamoutler}/.local/state/mcp-agy-link:${AGY_HOST_HOME:-/home/adamoutler}/.local/state/mcp-agy-link"
-      - "${AGY_HOST_HOME:-/home/adamoutler}/.cache/mcp-agy-link:/var/cache/mcp-agy-link"
+      - "${AGY_HOST_HOME:-/home/adamoutler}/.cache/mcp-agy-link:${AGY_HOST_HOME:-/home/adamoutler}/.cache/mcp-agy-link"
       # 4. Default personal-assistant workspace + common project roots at identical host paths (zero file:// split-brain)
       - "${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}:${MCP_AGY_DEFAULT_DIR:-/home/adamoutler/MeatloafBot}"
       - "${AGY_HOST_HOME:-/home/adamoutler}/git:${AGY_HOST_HOME:-/home/adamoutler}/git"

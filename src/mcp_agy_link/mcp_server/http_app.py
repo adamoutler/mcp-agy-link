@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import hashlib
 import ipaddress
 import json
+import time
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
@@ -369,8 +371,13 @@ class _ProxyHostOriginCORSFirewall:
         await self.app(mutated_scope, receive, _send_with_cors)
 
 
+_MAX_SESSIONS = 512
+_MAX_SESSIONS_PER_CLIENT = 128
 _MAX_PINNED_SESSIONS = 4096
+_MAX_INIT_PER_MINUTE = 60
 _MAX_STALE_POST_BODY_BYTES = 4 * 1024 * 1024
+_SSE_TOKEN_RECHECK_SECONDS = 60.0
+_SSE_MAX_DURATION_SECONDS = 3600.0
 logger = get_logger(__name__)
 
 
@@ -411,31 +418,121 @@ def _peek_jsonrpc_method(raw_body: bytes) -> str:
 
 
 class _MCPProtectedEndpoint:
-    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth + stale-session recovery."""
+    """Raw ASGI endpoint guarding /, /mcp, and /sse with Bearer auth and strict session pinning."""
 
     def __init__(
         self,
         provider: AgyOAuthProvider,
         session_manager_getter: Callable[[], StreamableHTTPSessionManager],
-        stateless_manager_getter: Callable[[], StreamableHTTPSessionManager],
+        rate_limiter: SlidingWindowRateLimiter | None = None,
+        client_ip_getter: Callable[[Request], str] | None = None,
     ) -> None:
         self.provider = provider
         self._get_manager = session_manager_getter
-        self._get_stateless_manager = stateless_manager_getter
+        self._rate_limiter = rate_limiter or SlidingWindowRateLimiter()
+        self._client_ip_getter = client_ip_getter
         self._session_bindings: dict[str, tuple[str, frozenset[str]]] = {}
+        self._session_last_used: dict[str, float] = {}
+        self._admission_lock = asyncio.Lock()
+
+    def _prune_dead_bindings(self, manager: StreamableHTTPSessionManager) -> None:
+        live = manager._server_instances
+        stale_sids = [sid for sid in self._session_bindings if sid not in live]
+        for sid in stale_sids:
+            self._session_bindings.pop(sid, None)
+            self._session_last_used.pop(sid, None)
+        stale_lru = [sid for sid in self._session_last_used if sid not in live]
+        for sid in stale_lru:
+            self._session_last_used.pop(sid, None)
 
     def _record_session_binding(
         self,
         session_id: str,
         client_id: str,
         scopes: frozenset[str],
+        manager: StreamableHTTPSessionManager | None = None,
     ) -> None:
+        if manager is not None:
+            self._prune_dead_bindings(manager)
         if session_id in self._session_bindings:
             self._session_bindings.pop(session_id, None)
         elif len(self._session_bindings) >= _MAX_PINNED_SESSIONS:
-            oldest = next(iter(self._session_bindings))
-            self._session_bindings.pop(oldest, None)
+            dead = (
+                [sid for sid in self._session_bindings if sid not in manager._server_instances]
+                if manager is not None
+                else [next(iter(self._session_bindings))]
+            )
+            if not dead:
+                logger.warning("mcp.http.binding_table_full sid=%s", _sid_prefix(session_id))
+                return
+            for d_sid in dead:
+                self._session_bindings.pop(d_sid, None)
+                self._session_last_used.pop(d_sid, None)
         self._session_bindings[session_id] = (client_id, scopes)
+        self._session_last_used[session_id] = time.monotonic()
+
+    async def _evict_idle_sessions_if_needed(
+        self,
+        manager: StreamableHTTPSessionManager,
+        client_id: str,
+    ) -> bool:
+        """Evict idle LRU sessions to make room; return False if capped with zero idle slots."""
+        async with self._admission_lock:
+            self._prune_dead_bindings(manager)
+            live = manager._server_instances
+            client_sids = [
+                sid
+                for sid, (cid, _sc) in self._session_bindings.items()
+                if cid == client_id and sid in live
+            ]
+            while len(client_sids) >= _MAX_SESSIONS_PER_CLIENT:
+                idle_client = [
+                    sid
+                    for sid in client_sids
+                    if getattr(live.get(sid), "_requests_in_flight", 0) == 0
+                ]
+                if not idle_client:
+                    logger.warning(
+                        "mcp.http.client_session_cap_exhausted client_id=%s live=%d",
+                        client_id,
+                        len(client_sids),
+                    )
+                    return False
+                victim = min(idle_client, key=lambda sid: self._session_last_used.get(sid, 0.0))
+                transport = live.get(victim)
+                self._session_bindings.pop(victim, None)
+                self._session_last_used.pop(victim, None)
+                client_sids.remove(victim)
+                if transport is not None:
+                    await manager._discard_session(victim, transport)
+                    logger.info(
+                        "mcp.http.session_lru_evicted reason=per_client sid=%s client_id=%s",
+                        _sid_prefix(victim),
+                        client_id,
+                    )
+
+            max_total = manager.max_sessions if manager.max_sessions is not None else _MAX_SESSIONS
+            while len(live) >= max_total:
+                idle_all = [
+                    sid
+                    for sid, tr in list(live.items())
+                    if getattr(tr, "_requests_in_flight", 0) == 0
+                ]
+                if not idle_all:
+                    logger.warning("mcp.http.global_session_cap_exhausted live=%d", len(live))
+                    return False
+                victim = min(idle_all, key=lambda sid: self._session_last_used.get(sid, 0.0))
+                transport = live.get(victim)
+                self._session_bindings.pop(victim, None)
+                self._session_last_used.pop(victim, None)
+                if transport is not None:
+                    await manager._discard_session(victim, transport)
+                    logger.info(
+                        "mcp.http.session_lru_evicted reason=global sid=%s client_id=%s",
+                        _sid_prefix(victim),
+                        client_id,
+                    )
+            return True
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         req = Request(scope, receive=receive)
@@ -496,14 +593,29 @@ class _MCPProtectedEndpoint:
             await resp_403(scope, receive, send)
             return
 
-        if req_sid and req_sid in self._session_bindings:
-            bound_cid, bound_scopes = self._session_bindings[req_sid]
-            if bound_cid != access_tok.client_id or bound_scopes != req_scopes:
+        if method == "HEAD":
+            head_ok = Response(
+                status_code=200,
+                headers={
+                    "Allow": _CORS_ALLOW_METHODS,
+                    "MCP-Protocol-Version": "2025-11-25",
+                },
+            )
+            await head_ok(scope, receive, send)
+            return
+
+        manager = self._get_manager()
+        is_live_session = bool(req_sid and req_sid in manager._server_instances)
+
+        # AGY-02: Fail closed for any live session missing or mismatching its pinned binding.
+        if req_sid and is_live_session:
+            binding = self._session_bindings.get(req_sid)
+            if binding is None or binding != (access_tok.client_id, req_scopes):
                 logger.warning(
-                    "mcp.http.session_scope_mismatch sid=%s client_id=%s bound_client=%s",
+                    "mcp.http.session_scope_mismatch sid=%s client_id=%s bound_present=%s",
                     _sid_prefix(req_sid),
                     access_tok.client_id,
-                    bound_cid,
+                    binding is not None,
                 )
                 headers_mismatch = _build_401_headers(
                     self.provider.public_issuer,
@@ -522,53 +634,86 @@ class _MCPProtectedEndpoint:
                 )
                 await resp_mismatch(scope, receive, send)
                 return
+            self._session_last_used[req_sid] = time.monotonic()
 
-        if method == "HEAD":
-            head_ok = Response(
-                status_code=200,
-                headers={
-                    "Allow": _CORS_ALLOW_METHODS,
-                    "MCP-Protocol-Version": "2025-11-25",
-                },
+        if method == "DELETE" and req_sid and not is_live_session:
+            self._session_bindings.pop(req_sid, None)
+            self._session_last_used.pop(req_sid, None)
+            logger.info(
+                "mcp.http.stale_session_delete sid=%s client_id=%s",
+                _sid_prefix(req_sid),
+                access_tok.client_id,
             )
-            await head_ok(scope, receive, send)
+            await Response(status_code=204)(scope, receive, send)
             return
 
-        manager = self._get_manager()
-        is_live_session = bool(req_sid and req_sid in manager._server_instances)
-
-        if method == "DELETE" and req_sid:
-            self._session_bindings.pop(req_sid, None)
-            if not is_live_session:
-                logger.info(
-                    "mcp.http.stale_session_delete sid=%s client_id=%s",
-                    _sid_prefix(req_sid),
-                    access_tok.client_id,
-                )
-                await Response(status_code=204)(scope, receive, send)
-                return
-
         async def _send_pinning_sid(message: Any) -> None:
-            if message["type"] == "http.response.start":
-                for k, v in message.get("headers") or ():
-                    if k.lower() == b"mcp-session-id":
-                        sid_val = v.decode("latin-1").strip()
-                        if sid_val:
-                            self._record_session_binding(
-                                sid_val,
-                                access_tok.client_id,
-                                req_scopes,
-                            )
-                        break
+            if message["type"] == "http.response.start" and method != "DELETE":
+                status_code = int(message.get("status", 200))
+                if status_code < 400:
+                    for k, v in message.get("headers") or ():
+                        if k.lower() == b"mcp-session-id":
+                            sid_val = v.decode("latin-1").strip()
+                            if sid_val and sid_val in manager._server_instances:
+                                self._record_session_binding(
+                                    sid_val,
+                                    access_tok.client_id,
+                                    req_scopes,
+                                    manager=manager,
+                                )
+                            break
             await send(message)
 
         authed_scope = dict(scope)
         authed_scope["user"] = AuthenticatedUser(access_tok)
         authed_scope["auth"] = AuthCredentials(access_tok.scopes)
+        authed_app = AuthContextMiddleware(manager.handle_request)
 
-        # Stale / cross-worker Mcp-Session-Id recovery (e.g. post-deploy or pooled Gemini workers)
+        async def _check_init_rate_and_evict() -> bool:
+            client_ip = (
+                self._client_ip_getter(req)
+                if self._client_ip_getter is not None
+                else (req.client.host if req.client else "127.0.0.1")
+            )
+            allowed = self._rate_limiter.allow(
+                f"mcp-init:{access_tok.client_id}",
+                client_ip,
+                limit=_MAX_INIT_PER_MINUTE,
+                window_seconds=60.0,
+            )
+            if not allowed:
+                logger.warning(
+                    "mcp.http.init_rate_limited client_id=%s",
+                    access_tok.client_id,
+                )
+                await JSONResponse(
+                    {
+                        "error": "rate_limit_exceeded",
+                        "error_description": "Too many new MCP session initializations.",
+                    },
+                    status_code=429,
+                    headers={"Retry-After": "60"},
+                )(scope, receive, send)
+                return False
+            if not await self._evict_idle_sessions_if_needed(manager, access_tok.client_id):
+                await JSONResponse(
+                    {
+                        "error": "too_many_sessions",
+                        "error_description": "No idle MCP session slots available.",
+                    },
+                    status_code=429,
+                    headers={"Retry-After": "30"},
+                )(scope, receive, send)
+                return False
+            return True
+
+        # Strict MCP Streamable HTTP stale-session handling:
+        # - Only POST initialize with a stale Mcp-Session-Id strips the header and starts fresh.
+        # - All other stale requests (tools/list, tools/call, GET) return spec-compliant 404
+        #   so clients evict dead session IDs and re-initialize with full capabilities & AGY-01.
         if req_sid and not is_live_session:
             self._session_bindings.pop(req_sid, None)
+            self._session_last_used.pop(req_sid, None)
             if method == "POST":
                 raw_body, too_large = await _buffer_post_body_bounded(receive)
                 if too_large or raw_body is None:
@@ -583,11 +728,6 @@ class _MCPProtectedEndpoint:
                     return
 
                 rpc_method = _peek_jsonrpc_method(raw_body)
-                authed_scope["headers"] = [
-                    (k, v)
-                    for k, v in (scope.get("headers") or [])
-                    if k.lower() != b"mcp-session-id"
-                ]
                 replayed = False
 
                 async def _replay_receive() -> Message:
@@ -597,25 +737,124 @@ class _MCPProtectedEndpoint:
                         return {"type": "http.request", "body": raw_body, "more_body": False}
                     return await receive()
 
+                if rpc_method == "initialize":
+                    if not await _check_init_rate_and_evict():
+                        return
+                    authed_scope["headers"] = [
+                        (k, v)
+                        for k, v in (scope.get("headers") or [])
+                        if k.lower() != b"mcp-session-id"
+                    ]
+                    logger.info(
+                        "mcp.http.stale_initialize_reset sid=%s client_id=%s",
+                        _sid_prefix(req_sid),
+                        access_tok.client_id,
+                    )
+                    await authed_app(authed_scope, _replay_receive, _send_pinning_sid)
+                    return
+
                 logger.warning(
-                    "mcp.http.stale_session_fallback sid=%s rpc_method=%s client_id=%s",
+                    "mcp.http.stale_session_404 method=POST sid=%s rpc_method=%s client_id=%s",
                     _sid_prefix(req_sid),
                     rpc_method,
                     access_tok.client_id,
                 )
-                target_mgr = (
-                    manager if rpc_method == "initialize" else self._get_stateless_manager()
-                )
-                authed_app = AuthContextMiddleware(target_mgr.handle_request)
                 await authed_app(authed_scope, _replay_receive, _send_pinning_sid)
                 return
 
             logger.info(
-                "mcp.http.stale_session_get_404 method=%s sid=%s client_id=%s",
+                "mcp.http.stale_session_404 method=%s sid=%s client_id=%s",
                 method,
                 _sid_prefix(req_sid),
                 access_tok.client_id,
             )
+            await authed_app(authed_scope, receive, _send_pinning_sid)
+            return
+
+        if method == "POST" and not req_sid and not await _check_init_rate_and_evict():
+            return
+
+        if method == "GET" and is_live_session:
+            logger.info(
+                "mcp.http.sse_open sid=%s client_id=%s",
+                _sid_prefix(req_sid),
+                access_tok.client_id,
+            )
+            sse_started = False
+            sse_ended = False
+
+            async def _send_tracking_sse(message: Any) -> None:
+                nonlocal sse_started, sse_ended
+                if message["type"] == "http.response.start":
+                    sse_started = True
+                elif message["type"] == "http.response.body" and not message.get(
+                    "more_body", False
+                ):
+                    sse_ended = True
+                await _send_pinning_sid(message)
+
+            sse_task = asyncio.create_task(authed_app(authed_scope, receive, _send_tracking_sse))
+
+            async def _monitor_sse_auth() -> None:
+                started = time.monotonic()
+                while not sse_task.done():
+                    elapsed = time.monotonic() - started
+                    remaining = _SSE_MAX_DURATION_SECONDS - elapsed
+                    if remaining <= 0.0:
+                        logger.info(
+                            "mcp.http.sse_max_duration sid=%s client_id=%s",
+                            _sid_prefix(req_sid),
+                            access_tok.client_id,
+                        )
+                        return
+                    await asyncio.sleep(min(_SSE_TOKEN_RECHECK_SECONDS, remaining))
+                    refreshed = await self.provider.load_access_token(token_str)
+                    if refreshed is None or frozenset(refreshed.scopes) != req_scopes:
+                        logger.info(
+                            "mcp.http.sse_token_revoked sid=%s client_id=%s",
+                            _sid_prefix(req_sid),
+                            access_tok.client_id,
+                        )
+                        return
+
+            monitor_task = asyncio.create_task(_monitor_sse_auth())
+            try:
+                _done, pending = await asyncio.wait(
+                    {sse_task, monitor_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await p
+                if (
+                    sse_task.done()
+                    and not sse_task.cancelled()
+                    and sse_task.exception() is not None
+                ):
+                    exc = sse_task.exception()
+                    if exc is not None:
+                        raise exc
+                elif sse_started and not sse_ended:
+                    await _send_pinning_sid(
+                        {"type": "http.response.body", "body": b"", "more_body": False}
+                    )
+                elif not sse_started:
+                    await JSONResponse(
+                        {
+                            "error": "invalid_token",
+                            "error_description": "The access token expired or was revoked.",
+                        },
+                        status_code=401,
+                        headers=_build_401_headers(self.provider.public_issuer),
+                    )(scope, receive, send)
+            except asyncio.CancelledError:
+                sse_task.cancel()
+                monitor_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.gather(sse_task, monitor_task, return_exceptions=True)
+                raise
+            return
 
         logger.info(
             "mcp.http.request method=%s sid=%s live=%s client_id=%s",
@@ -624,8 +863,10 @@ class _MCPProtectedEndpoint:
             is_live_session,
             access_tok.client_id,
         )
-        authed_app = AuthContextMiddleware(manager.handle_request)
         await authed_app(authed_scope, receive, _send_pinning_sid)
+        if method == "DELETE" and req_sid and req_sid not in manager._server_instances:
+            self._session_bindings.pop(req_sid, None)
+            self._session_last_used.pop(req_sid, None)
 
 
 def create_http_app(
@@ -707,16 +948,11 @@ def create_http_app(
                     stateless=False,
                     json_response=False,
                     security_settings=None,
-                )
-                stateless_mgr = StreamableHTTPSessionManager(
-                    app=mcp_srv,
-                    stateless=True,
-                    json_response=False,
-                    security_settings=None,
+                    session_idle_timeout=config.session_idle_timeout_seconds,
+                    max_sessions=_MAX_SESSIONS,
                 )
                 holder["mgr"] = mgr
-                holder["stateless_mgr"] = stateless_mgr
-                async with mgr.run(), stateless_mgr.run():
+                async with mgr.run():
                     yield
             else:
                 async with ensure_runner_client(
@@ -742,16 +978,11 @@ def create_http_app(
                         stateless=False,
                         json_response=False,
                         security_settings=None,
-                    )
-                    stateless_mgr = StreamableHTTPSessionManager(
-                        app=mcp_srv,
-                        stateless=True,
-                        json_response=False,
-                        security_settings=None,
+                        session_idle_timeout=config.session_idle_timeout_seconds,
+                        max_sessions=_MAX_SESSIONS,
                     )
                     holder["mgr"] = mgr
-                    holder["stateless_mgr"] = stateless_mgr
-                    async with mgr.run(), stateless_mgr.run():
+                    async with mgr.run():
                         yield
         finally:
             if own_db and "db" in active_db_box:
@@ -760,7 +991,8 @@ def create_http_app(
     mcp_endpoint = _MCPProtectedEndpoint(
         provider,
         lambda: holder["mgr"],
-        lambda: holder["stateless_mgr"],
+        rate_limiter=rate_limiter,
+        client_ip_getter=_client_ip,
     )
     oauth_routes = build_oauth_routes(
         provider,

@@ -13,14 +13,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from mcp_agy_link.config import AppConfig, validate_safe_workspace_root
+from mcp_agy_link.config import (
+    AppConfig,
+    no_project_dir_path,
+    validate_safe_workspace_root,
+)
 from mcp_agy_link.models import ConversationRef, JobStatus
 
 if TYPE_CHECKING:
     from mcp_agy_link.store.state_db import StateDB
 
 DEFAULT_CLI_PROJECT_ID = "default-cli-project"
+OUTSIDE_OF_PROJECT_ID = "outside-of-project"
 _CLI_PROJECT_ALIASES: frozenset[str] = frozenset({"default cli project", "cli project"})
+_OUTSIDE_PROJECT_ALIASES: frozenset[str] = frozenset(
+    {"outside of project", "none", "no project", "no workspace", "unscoped"}
+)
 
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -113,6 +121,7 @@ class ExistingConversationTarget:
     ref: ConversationRef
     workspace_root: Path
     workspace_uris: tuple[str, ...]
+    project_id: str = ""
 
 
 def _normalize_name(raw: str) -> str:
@@ -271,6 +280,13 @@ def resolve_project_entry(
         return resolve_project_for_workspace(config.default_dir, projects_dir=projects_dir)
 
     norm_query = _normalize_name(project)
+    if norm_query in _OUTSIDE_PROJECT_ALIASES:
+        return ProjectEntry(
+            project_id=OUTSIDE_OF_PROJECT_ID,
+            name="Outside of Project",
+            path=no_project_dir_path(config, pathway="low"),
+            source="outside_of_project",
+        )
     if norm_query in _CLI_PROJECT_ALIASES:
         return ProjectEntry(
             project_id=DEFAULT_CLI_PROJECT_ID,
@@ -437,6 +453,10 @@ def _conversation_matches_project(
     workspace_filter: Path | None,
 ) -> bool:
     if project_entry is not None:
+        if project_entry.source == "outside_of_project":
+            return conv.project_id == OUTSIDE_OF_PROJECT_ID or (
+                not conv.project_id and not conv.workspace_uris
+            )
         if project_entry.source == "default_cli":
             if conv.project_id == project_entry.project_id:
                 return True
@@ -534,16 +554,35 @@ def _extract_uuid_query(query: str) -> str | None:
 def _to_existing_target(
     summary: ConversationSummary,
     fallback_workspace: Path,
+    *,
+    config: AppConfig | None = None,
 ) -> ExistingConversationTarget:
+    is_outside = summary.project_id == OUTSIDE_OF_PROJECT_ID or (
+        not summary.project_id and not summary.workspace_uris
+    )
+    if is_outside and config is not None:
+        return ExistingConversationTarget(
+            ref=summary.to_ref(),
+            workspace_root=no_project_dir_path(config, pathway="low"),
+            workspace_uris=(),
+            project_id=OUTSIDE_OF_PROJECT_ID,
+        )
     workspace_root = fallback_workspace
     if summary.workspace_uris:
         parsed = _uri_to_path(summary.workspace_uris[0])
         if parsed is not None:
-            workspace_root = parsed
+            try:
+                workspace_root = validate_safe_workspace_root(
+                    parsed,
+                    state_dir=config.state_dir if config is not None else None,
+                )
+            except ValueError:
+                workspace_root = fallback_workspace
     return ExistingConversationTarget(
         ref=summary.to_ref(),
         workspace_root=workspace_root,
         workspace_uris=summary.workspace_uris,
+        project_id=summary.project_id,
     )
 
 
@@ -572,12 +611,13 @@ def resolve_conversation(
         )
         resolved_project_id = (
             entry.project_id
-            if entry is not None and entry.source == "projects_json"
+            if entry is not None
+            and entry.source in ("projects_json", "outside_of_project", "default_cli")
             else DEFAULT_CLI_PROJECT_ID
         )
         return NewConversationTarget(
             workspace_root=workspace,
-            project_name=norm_project,
+            project_name=entry.name if entry is not None else norm_project,
             project_id=resolved_project_id,
         )
 
@@ -615,7 +655,9 @@ def resolve_conversation(
     if stripped.lower() == "latest":
         if not scoped_convs:
             raise ConversationNotFoundError("No conversations found.")
-        return _to_existing_target(scoped_convs[0], explicit_workspace or config.default_dir)
+        return _to_existing_target(
+            scoped_convs[0], explicit_workspace or config.default_dir, config=config
+        )
 
     exact_uuid = _extract_uuid_query(stripped)
     if exact_uuid is not None:
@@ -629,20 +671,24 @@ def resolve_conversation(
             raise ProjectConversationMismatchError(
                 f"Conversation {chosen.conversation_id} does not belong to project {project!r}."
             )
-        return _to_existing_target(chosen, explicit_workspace or config.default_dir)
+        return _to_existing_target(chosen, explicit_workspace or config.default_dir, config=config)
 
     if _HEX_PREFIX_RE.match(stripped):
         prefix = stripped.lower()
         matches = [c for c in scoped_convs if c.conversation_id.lower().startswith(prefix)]
         if len(matches) == 1:
-            return _to_existing_target(matches[0], explicit_workspace or config.default_dir)
+            return _to_existing_target(
+                matches[0], explicit_workspace or config.default_dir, config=config
+            )
         if len(matches) > 1:
             raise AmbiguousConversationError([c.to_ref().format_canonical() for c in matches[:3]])
 
     lowered = stripped.lower()
     exact_title_matches = [c for c in scoped_convs if c.title.strip().lower() == lowered]
     if len(exact_title_matches) == 1:
-        return _to_existing_target(exact_title_matches[0], explicit_workspace or config.default_dir)
+        return _to_existing_target(
+            exact_title_matches[0], explicit_workspace or config.default_dir, config=config
+        )
     if len(exact_title_matches) > 1:
         raise AmbiguousConversationError(
             [c.to_ref().format_canonical() for c in exact_title_matches[:3]]
@@ -650,7 +696,9 @@ def resolve_conversation(
 
     substring_matches = [c for c in scoped_convs if lowered in c.title.lower()]
     if len(substring_matches) == 1:
-        return _to_existing_target(substring_matches[0], explicit_workspace or config.default_dir)
+        return _to_existing_target(
+            substring_matches[0], explicit_workspace or config.default_dir, config=config
+        )
     if len(substring_matches) > 1:
         raise AmbiguousConversationError(
             [c.to_ref().format_canonical() for c in substring_matches[:3]]
@@ -659,7 +707,9 @@ def resolve_conversation(
     tokens = [tok for tok in lowered.split() if tok]
     token_matches = [c for c in scoped_convs if all(tok in c.title.lower() for tok in tokens)]
     if len(token_matches) == 1:
-        return _to_existing_target(token_matches[0], explicit_workspace or config.default_dir)
+        return _to_existing_target(
+            token_matches[0], explicit_workspace or config.default_dir, config=config
+        )
     if len(token_matches) > 1:
         raise AmbiguousConversationError([c.to_ref().format_canonical() for c in token_matches[:3]])
 

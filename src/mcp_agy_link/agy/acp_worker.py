@@ -12,7 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mcp_agy_link.agy.conv_service import sync_new_conversation_to_daemon
+from mcp_agy_link.agy.conv_service import (
+    sync_new_conversation_to_daemon,
+    sync_resumed_conversation_to_daemon,
+)
 from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
 from mcp_agy_link.agy.overlay import (
     OverlayContext,
@@ -36,6 +39,7 @@ from mcp_agy_link.security.hook_guard import evaluate_pre_tool_use
 
 _MAX_DENIED_PERMS = 3
 _MAX_RPC_LINE_BYTES = 4 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 12 * 1024 * 1024
 logger = get_logger(__name__)
 
 
@@ -287,6 +291,8 @@ async def run_acp_turn(
     overlay_ctx: OverlayContext | None = None
     proc: asyncio.subprocess.Process | None = None
     chunks: list[str] = []
+    chunks_bytes = 0
+    chunks_truncated = False
     denied_perms = 0
     prompt_in_flight = False
     quarantine_needed = False
@@ -345,6 +351,20 @@ async def run_acp_turn(
             except Exception as exc:
                 logger.warning(
                     "acp.turn.daemon_sync_failed job_id=%s uuid=%s err=%s: %s",
+                    request.job_id,
+                    active_uuid,
+                    type(exc).__name__,
+                    exc,
+                )
+        elif not is_new_chat and active_uuid is not None and status is JobStatus.COMPLETED:
+            try:
+                await sync_resumed_conversation_to_daemon(
+                    active_uuid,
+                    app_data_dir=request.app_data_dir,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "acp.turn.resume_sync_failed job_id=%s uuid=%s err=%s: %s",
                     request.job_id,
                     active_uuid,
                     type(exc).__name__,
@@ -442,20 +462,34 @@ async def run_acp_turn(
             return obj if isinstance(obj, dict) else {}
 
         async def _handle_notification_or_request(msg: dict[str, Any]) -> str | None:
-            nonlocal title, denied_perms
+            nonlocal title, denied_perms, chunks_bytes, chunks_truncated
             method = msg.get("method")
             raw_params = msg.get("params")
             params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
             if method == "session/update":
+                event_sid = params.get("sessionId")
+                if event_sid is not None and active_uuid is not None and event_sid != active_uuid:
+                    return None
                 raw_update = params.get("update")
                 update: dict[str, Any] = raw_update if isinstance(raw_update, dict) else {}
                 kind = update.get("sessionUpdate")
                 if kind == "agent_message_chunk":
+                    if not prompt_in_flight:
+                        return None
                     chunk_text = _extract_chunk_text(update)
-                    if chunk_text:
-                        chunks.append(chunk_text)
-                        if on_chunk is not None:
-                            await on_chunk(chunk_text)
+                    if chunk_text and not chunks_truncated:
+                        encoded_len = len(chunk_text.encode("utf-8", errors="replace"))
+                        if chunks_bytes + encoded_len <= _MAX_RESPONSE_BYTES:
+                            chunks.append(chunk_text)
+                            chunks_bytes += encoded_len
+                            if on_chunk is not None:
+                                await on_chunk(chunk_text)
+                        else:
+                            chunks_truncated = True
+                            marker = "\n[TRUNCATED]"
+                            chunks.append(marker)
+                            if on_chunk is not None:
+                                await on_chunk(marker)
                 elif kind == "session_info_update" and is_new_chat:
                     new_title = update.get("title")
                     if isinstance(new_title, str) and new_title.strip():
@@ -463,11 +497,15 @@ async def run_acp_turn(
                         if on_title_update is not None:
                             await on_title_update(title)
             elif method == "session/request_permission" and "id" in msg:
-                allowed = _evaluate_acp_permission(
-                    params,
-                    workspace_root=request.workspace_root,
-                    pathway=request.pathway,
-                    state_dir=request.state_dir,
+                allowed = (
+                    _evaluate_acp_permission(
+                        params,
+                        workspace_root=request.workspace_root,
+                        pathway=request.pathway,
+                        state_dir=request.state_dir,
+                    )
+                    if prompt_in_flight
+                    else False
                 )
                 if allowed:
                     opt_id = _pick_option_id(params, "allow_once") or "allow_once"
@@ -569,6 +607,9 @@ async def run_acp_turn(
             enable_browser=request.enable_browser,
             slash_command=request.slash_command,
         )
+        chunks.clear()
+        chunks_bytes = 0
+        chunks_truncated = False
         prompt_in_flight = True
         prompt_resp = await _call_rpc(
             "session/prompt",

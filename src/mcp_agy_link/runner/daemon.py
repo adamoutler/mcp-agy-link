@@ -18,6 +18,7 @@ from typing import Any, cast
 
 from mcp_agy_link.agy.acp_worker import AcpTurnRequest, AcpTurnResult, run_acp_turn
 from mcp_agy_link.agy.catalog import (
+    OUTSIDE_OF_PROJECT_ID,
     ExistingConversationTarget,
     NewConversationTarget,
     resolve_conversation,
@@ -30,7 +31,7 @@ from mcp_agy_link.agy.locks import (
 )
 from mcp_agy_link.agy.overlay import OverlayContext
 from mcp_agy_link.agy.quota import QuotaStatus, get_quota_status
-from mcp_agy_link.config import AppConfig
+from mcp_agy_link.config import AppConfig, ensure_no_project_dir
 from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.models import (
     ConversationRef,
@@ -364,6 +365,41 @@ class RunnerDaemon:
             )
             if isinstance(new_target, NewConversationTarget):
                 target_project_id = new_target.project_id
+                ws = (
+                    ensure_no_project_dir(self.config, pathway=pathway)
+                    if target_project_id == OUTSIDE_OF_PROJECT_ID
+                    else new_target.workspace_root
+                )
+        else:
+            try:
+                existing_target = resolve_conversation(
+                    conv_uuid,
+                    self.config,
+                    project=proj_str,
+                    default_to_new=False,
+                    cli_db_path=self.cli_db_path,
+                    state_db=self._state_db,
+                    projects_dir=self.projects_dir,
+                )
+            except Exception as exc:
+                err_msg = redact(f"Failed to resolve queued conversation {conv_uuid}: {exc}")
+                self._state_db.update_job_status(job_id, JobStatus.FAILED, error_message=err_msg)
+                append_spool_event(
+                    self.config.state_dir,
+                    job_id,
+                    {
+                        "type": "completed",
+                        "status": JobStatus.FAILED.value,
+                        "error_message": err_msg,
+                    },
+                )
+                return
+            if isinstance(existing_target, ExistingConversationTarget):
+                ws = (
+                    ensure_no_project_dir(self.config, pathway=pathway)
+                    if existing_target.project_id == OUTSIDE_OF_PROJECT_ID
+                    else existing_target.workspace_root
+                )
         enable_browser = str(row.get("enable_browser") or "0") in ("1", "true", "True")
         slash_cmd = str(row["slash_command"]) if row.get("slash_command") else None
         job = self._state_db.get_job(job_id)
@@ -421,9 +457,18 @@ class RunnerDaemon:
         if isinstance(target, ExistingConversationTarget):
             conv_uuid = target.ref.uuid
             existing_title = target.ref.title
-            ws = target.workspace_root
+            ws = (
+                ensure_no_project_dir(self.config, pathway=pathway)
+                if target.project_id == OUTSIDE_OF_PROJECT_ID
+                else target.workspace_root
+            )
         else:
             target_project_id = target.project_id
+            ws = (
+                ensure_no_project_dir(self.config, pathway=pathway)
+                if target_project_id == OUTSIDE_OF_PROJECT_ID
+                else target.workspace_root
+            )
 
         job_id = f"job-{uuid.uuid4().hex[:16]}"
         initial_title = redact(

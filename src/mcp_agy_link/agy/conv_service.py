@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import urllib.parse
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -23,7 +24,10 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+OUTSIDE_OF_PROJECT_ID = "outside-of-project"
 _MAX_CLI_SERVER_BYTES = 16_384
+_MAX_PROTO_BYTES = 4 * 1024 * 1024
+_MAX_PROTO_FIELDS = 10_000
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -151,9 +155,16 @@ def load_cli_server_endpoint(
 
 def is_valid_named_project_id(project_id: str | None) -> bool:
     """Return True when *project_id* is a safe non-default Antigravity project identifier."""
-    if not project_id or project_id in {"default-cli-project", "outside-of-project", ".", ".."}:
+    if not project_id or project_id in {"default-cli-project", OUTSIDE_OF_PROJECT_ID, ".", ".."}:
         return False
     return bool(_SAFE_PROJECT_ID_RE.fullmatch(project_id))
+
+
+def is_stampable_project_id(project_id: str | None) -> bool:
+    """Return True when *project_id* may be stamped onto SQLite/protobuf metadata."""
+    if project_id == OUTSIDE_OF_PROJECT_ID:
+        return True
+    return is_valid_named_project_id(project_id)
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -182,10 +193,14 @@ def _encode_varint(val: int) -> bytes:
 
 
 def _iter_proto_fields(buf: bytes) -> list[tuple[int, int, bytes]]:
+    if len(buf) > _MAX_PROTO_BYTES:
+        raise ValueError(f"Protobuf blob exceeds maximum size ({len(buf)} > {_MAX_PROTO_BYTES}).")
     fields: list[tuple[int, int, bytes]] = []
     pos = 0
     length = len(buf)
     while pos < length:
+        if len(fields) >= _MAX_PROTO_FIELDS:
+            raise ValueError(f"Protobuf field count exceeds limit ({_MAX_PROTO_FIELDS}).")
         tag, pos = _read_varint(buf, pos)
         field_no = tag >> 3
         wire_type = tag & 0x07
@@ -225,42 +240,119 @@ def _encode_proto_fields(fields: list[tuple[int, int, bytes]]) -> bytes:
     return bytes(out)
 
 
-def rewrite_trajectory_metadata_project_id(meta_blob: bytes, project_id: str) -> bytes:
-    """Replace field 18 (``project_id``) in a serialized ``TrajectoryMetadata`` protobuf."""
+def rewrite_trajectory_metadata_project_id(
+    meta_blob: bytes,
+    project_id: str,
+    *,
+    clear_workspaces: bool = False,
+) -> bytes:
+    """Replace field 18 (``project_id``) in a serialized ``TrajectoryMetadata`` protobuf.
+
+    When *clear_workspaces* is True (native ``outside-of-project`` chats), also removes
+    field 1 (``workspaces``) and field 7 (``workspace_uris``) — verified against live
+    Antigravity ``outside-of-project`` trajectory blobs.
+    """
+    if not _SAFE_PROJECT_ID_RE.fullmatch(project_id) or project_id in {".", ".."}:
+        raise ValueError(f"Invalid project_id for protobuf rewrite: {project_id!r}")
     if not meta_blob:
         return meta_blob
     fields = _iter_proto_fields(meta_blob)
     proj_bytes = project_id.encode("utf-8")
-    filtered = [(fno, wt, payload) for fno, wt, payload in fields if not (fno == 18 and wt == 2)]
+    drop_fields = {18} | ({1, 7} if clear_workspaces else set())
+    filtered = [
+        (fno, wt, payload) for fno, wt, payload in fields if not (fno in drop_fields and wt == 2)
+    ]
     filtered.append((18, 2, proj_bytes))
-    return _encode_proto_fields(filtered)
+    encoded = _encode_proto_fields(filtered)
+    _iter_proto_fields(encoded)
+    return encoded
 
 
-def rewrite_raw_summary_project_id(raw_summary: bytes, project_id: str) -> bytes:
-    """Replace nested ``TrajectoryMetadata.project_id`` (field 17 -> 18) in ``raw_summary``."""
+def rewrite_raw_summary_project_id(
+    raw_summary: bytes,
+    project_id: str,
+    *,
+    clear_workspaces: bool = False,
+) -> bytes:
+    """Replace nested ``TrajectoryMetadata.project_id`` (field 17 -> 18) in ``raw_summary``.
+
+    When *clear_workspaces* is True (native ``outside-of-project`` chats), also removes
+    top-level field 9 (``workspaces``) alongside nested fields 1 and 7 inside field 17.
+    """
+    if not _SAFE_PROJECT_ID_RE.fullmatch(project_id) or project_id in {".", ".."}:
+        raise ValueError(f"Invalid project_id for protobuf rewrite: {project_id!r}")
     if not raw_summary:
         return raw_summary
     fields = _iter_proto_fields(raw_summary)
     updated: list[tuple[int, int, bytes]] = []
     for fno, wt, payload in fields:
+        if clear_workspaces and fno == 9 and wt == 2:
+            continue
         if fno == 17 and wt == 2:
-            updated.append((17, 2, rewrite_trajectory_metadata_project_id(payload, project_id)))
+            updated.append(
+                (
+                    17,
+                    2,
+                    rewrite_trajectory_metadata_project_id(
+                        payload,
+                        project_id,
+                        clear_workspaces=clear_workspaces,
+                    ),
+                )
+            )
         else:
             updated.append((fno, wt, payload))
-    return _encode_proto_fields(updated)
+    encoded = _encode_proto_fields(updated)
+    _iter_proto_fields(encoded)
+    return encoded
 
 
-def _open_regular_sqlite_rw(db_path: Path) -> sqlite3.Connection | None:
+def _open_regular_sqlite_rw(
+    db_path: Path,
+    *,
+    expected_uid: int | None = None,
+) -> sqlite3.Connection | None:
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    for ancestor in (db_path.parent, db_path.parent.parent):
+        try:
+            anc_st = os.lstat(ancestor)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
+            raise ConversationServiceSecurityError(
+                f"Refusing symlinked or non-directory SQLite parent: {ancestor}"
+            )
+        if anc_st.st_uid != uid:
+            raise ConversationServiceSecurityError(
+                f"SQLite parent {ancestor} owned by uid={anc_st.st_uid}, expected {uid}."
+            )
+        if (anc_st.st_mode & 0o022) != 0:
+            raise ConversationServiceSecurityError(
+                f"SQLite parent {ancestor} is group- or world-writable."
+            )
     try:
         st = os.lstat(db_path)
     except FileNotFoundError:
         return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ConversationServiceSecurityError(f"Refusing non-regular SQLite DB: {db_path}")
+    if st.st_uid != uid:
+        raise ConversationServiceSecurityError(
+            f"SQLite DB {db_path} owned by uid={st.st_uid}, expected {uid}."
+        )
     for sidecar in ("-wal", "-shm", "-journal"):
-        if Path(f"{db_path}{sidecar}").is_symlink():
+        sidecar_path = Path(f"{db_path}{sidecar}")
+        try:
+            sc_st = os.lstat(sidecar_path)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(sc_st.st_mode) or not stat.S_ISREG(sc_st.st_mode):
             raise ConversationServiceSecurityError(
-                f"Refusing symlinked SQLite sidecar: {db_path}{sidecar}"
+                f"Refusing symlinked or non-regular SQLite sidecar: {sidecar_path}"
+            )
+        if sc_st.st_uid != uid:
+            raise ConversationServiceSecurityError(
+                f"SQLite sidecar {sidecar_path} owned by uid={sc_st.st_uid}, expected {uid}."
             )
     uri = f"file:{urllib.parse.quote(str(db_path))}?mode=rw"
     conn = sqlite3.connect(uri, uri=True, isolation_level=None)
@@ -289,7 +381,8 @@ def stamp_project_id_and_read_title(
         return None
     base = app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
     conv_id = conversation_uuid.lower()
-    should_stamp = is_valid_named_project_id(project_id)
+    should_stamp = is_stampable_project_id(project_id)
+    clear_ws = project_id == OUTSIDE_OF_PROJECT_ID
 
     conv_db = base / "conversations" / f"{conv_id}.db"
     conv_conn = _open_regular_sqlite_rw(conv_db)
@@ -301,7 +394,11 @@ def stamp_project_id_and_read_title(
                     "SELECT data FROM trajectory_metadata_blob WHERE id = 'main';"
                 ).fetchone()
                 if row is not None and isinstance(row[0], bytes):
-                    patched_meta = rewrite_trajectory_metadata_project_id(row[0], project_id)
+                    patched_meta = rewrite_trajectory_metadata_project_id(
+                        row[0],
+                        project_id,
+                        clear_workspaces=clear_ws,
+                    )
                     conv_conn.execute(
                         "UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main';",
                         (patched_meta,),
@@ -333,6 +430,7 @@ def stamp_project_id_and_read_title(
                     for r in sum_conn.execute("PRAGMA table_info(conversation_summaries);")
                 }
                 has_raw = "raw_summary" in cols
+                has_ws_uris = "workspace_uris" in cols
                 sel_sql = (
                     "SELECT title, raw_summary FROM conversation_summaries "
                     "WHERE conversation_id = ?;"
@@ -344,11 +442,31 @@ def stamp_project_id_and_read_title(
                     if isinstance(srow[0], str) and srow[0].strip():
                         db_title = srow[0].strip()
                     if has_raw and len(srow) > 1 and isinstance(srow[1], bytes):
-                        patched_raw = rewrite_raw_summary_project_id(srow[1], project_id)
+                        patched_raw = rewrite_raw_summary_project_id(
+                            srow[1],
+                            project_id,
+                            clear_workspaces=clear_ws,
+                        )
+                        if clear_ws and has_ws_uris:
+                            sum_conn.execute(
+                                "UPDATE conversation_summaries "
+                                "SET project_id = ?, workspace_uris = ?, raw_summary = ? "
+                                "WHERE conversation_id = ?;",
+                                (project_id, "", patched_raw, conv_id),
+                            )
+                        else:
+                            sum_conn.execute(
+                                "UPDATE conversation_summaries "
+                                "SET project_id = ?, raw_summary = ? "
+                                "WHERE conversation_id = ?;",
+                                (project_id, patched_raw, conv_id),
+                            )
+                    elif clear_ws and has_ws_uris:
                         sum_conn.execute(
-                            "UPDATE conversation_summaries SET project_id = ?, raw_summary = ? "
+                            "UPDATE conversation_summaries "
+                            "SET project_id = ?, workspace_uris = ? "
                             "WHERE conversation_id = ?;",
-                            (project_id, patched_raw, conv_id),
+                            (project_id, "", conv_id),
                         )
                     else:
                         sum_conn.execute(
@@ -464,6 +582,121 @@ async def sync_new_conversation_to_daemon(
             "conv_service.daemon_sync_http_error uuid=%s err=%s", conv_id, type(exc).__name__
         )
         return False, db_title
+
+
+async def sync_resumed_conversation_to_daemon(
+    conversation_uuid: str,
+    *,
+    app_data_dir: Path | None = None,
+    expected_uid: int | None = None,
+) -> bool:
+    """WAL-checkpoint a resumed chat, reconcile summary step_count/recency, and call LoadTrajectory.
+
+    Never overwrites manual ``title``, ``project_id``, or ``raw_summary`` annotations.
+    Calling ``LoadTrajectory`` (without ``UpdateConversation``) cold-loads uncached chats
+    into ``agy remote-control serve`` and is a harmless no-op when already cached.
+    """
+    if not _UUID_RE.fullmatch(conversation_uuid):
+        return False
+
+    base = app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
+    conv_id = conversation_uuid.lower()
+    disk_steps: int | None = None
+
+    conv_db = base / "conversations" / f"{conv_id}.db"
+    conv_conn = _open_regular_sqlite_rw(conv_db, expected_uid=expected_uid)
+    if conv_conn is not None:
+        try:
+            with contextlib.suppress(sqlite3.Error):
+                conv_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            with contextlib.suppress(sqlite3.Error):
+                row = conv_conn.execute("SELECT COUNT(*) FROM steps;").fetchone()
+                if row is not None and isinstance(row[0], int):
+                    disk_steps = row[0]
+        finally:
+            conv_conn.close()
+
+    sum_db = base / "conversation_summaries.db"
+    if disk_steps is not None:
+        sum_conn = _open_regular_sqlite_rw(sum_db, expected_uid=expected_uid)
+        if sum_conn is not None:
+            try:
+                sum_conn.execute("BEGIN IMMEDIATE;")
+                cols = {
+                    str(r[1])
+                    for r in sum_conn.execute("PRAGMA table_info(conversation_summaries);")
+                }
+                if "step_count" in cols and "last_modified_time" in cols:
+                    srow = sum_conn.execute(
+                        "SELECT step_count FROM conversation_summaries WHERE conversation_id = ?;",
+                        (conv_id,),
+                    ).fetchone()
+                    existing_steps = (
+                        int(srow[0]) if (srow is not None and isinstance(srow[0], int)) else -1
+                    )
+                    if srow is not None and disk_steps > existing_steps:
+                        now_ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
+                        sum_conn.execute(
+                            "UPDATE conversation_summaries SET step_count = ?, "
+                            "last_modified_time = ? WHERE conversation_id = ?;",
+                            (disk_steps, now_ts, conv_id),
+                        )
+                        logger.info(
+                            "conv_service.resumed_summary_reconciled uuid=%s "
+                            "old_steps=%d new_steps=%d",
+                            conv_id,
+                            existing_steps,
+                            disk_steps,
+                        )
+                sum_conn.execute("COMMIT;")
+            except sqlite3.Error as exc:
+                with contextlib.suppress(sqlite3.Error):
+                    sum_conn.execute("ROLLBACK;")
+                logger.warning(
+                    "conv_service.resumed_summary_failed uuid=%s err=%s",
+                    conv_id,
+                    exc,
+                )
+            finally:
+                sum_conn.close()
+
+    endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
+    if endpoint is None:
+        logger.info("conv_service.resumed_daemon_offline uuid=%s", conv_id)
+        return False
+
+    headers = {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": endpoint.csrf_token,
+        "x-codeium-csrf-token": endpoint.csrf_token,
+    }
+    timeout = httpx.Timeout(connect=1.0, read=2.5, write=1.5, pool=1.0)
+    try:
+        async with httpx.AsyncClient(
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout,
+        ) as client:
+            load_resp = await client.post(
+                f"{endpoint.ls_base_url}/LoadTrajectory",
+                headers=headers,
+                content=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
+            )
+        logger.info(
+            "conv_service.resumed_daemon_synced uuid=%s disk_steps=%s load_status=%d",
+            conv_id,
+            disk_steps,
+            load_resp.status_code,
+        )
+        return load_resp.status_code == 200
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "conv_service.resumed_daemon_http_error uuid=%s err=%s",
+            conv_id,
+            type(exc).__name__,
+        )
+        return False
 
 
 async def delete_conversation_best_effort(

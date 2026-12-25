@@ -23,8 +23,11 @@ from mcp.server.stdio import stdio_server
 from mcp_agy_link import __version__
 from mcp_agy_link.agy.brain import search_brain
 from mcp_agy_link.agy.catalog import (
+    DEFAULT_CLI_PROJECT_ID,
+    OUTSIDE_OF_PROJECT_ID,
     CatalogError,
     ExistingConversationTarget,
+    NewConversationTarget,
     discover_projects,
     list_conversations,
     open_readonly_summary_db,
@@ -33,7 +36,7 @@ from mcp_agy_link.agy.catalog import (
 )
 from mcp_agy_link.agy.quota import get_quota_status
 from mcp_agy_link.assets import build_server_icons
-from mcp_agy_link.config import AppConfig
+from mcp_agy_link.config import AppConfig, no_project_dir_path
 from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.mcp_server.formatting import format_tts_reply
 from mcp_agy_link.mcp_server.yolo_gate import (
@@ -67,7 +70,9 @@ SEND_MSG_TOOL = types.Tool(
     description=(
         "Send a message to Antigravity in hands-free Low Permissions (read-only plan) mode. "
         "Omit conversation_id to start a NEW chat; provide conversation_id to continue an "
-        "existing chat. Omit project to use the default workspace folder."
+        "existing chat. Omit project for the configured default workspace; pass a project name "
+        "for a project workspace, 'outside-of-project' (or 'no project'/'no workspace'/'none') "
+        "for a disposable chat with no project, or 'CLI Project' for default-cli-project."
     ),
     inputSchema={
         "type": "object",
@@ -75,10 +80,12 @@ SEND_MSG_TOOL = types.Tool(
             "message": {
                 "type": "string",
                 "minLength": 1,
+                "maxLength": 131072,
                 "description": "Prompt to send in read-only plan mode.",
             },
             "conversation_id": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
                 "description": (
                     "Omit or null to start a NEW conversation; pass UUID, prefix, title, "
@@ -87,8 +94,13 @@ SEND_MSG_TOOL = types.Tool(
             },
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Omit or null for default workspace; pass project name otherwise.",
+                "description": (
+                    "Omit/null for default workspace; named project for a project workspace; "
+                    "'outside-of-project' (aliases: 'no project', 'no workspace', 'none') for "
+                    "an isolated empty no-project chat; or 'CLI Project'."
+                ),
             },
             "wait_seconds": {
                 "type": "integer",
@@ -129,10 +141,12 @@ SEND_MSG_YOLO_TOOL = types.Tool(
             "message": {
                 "type": "string",
                 "minLength": 1,
+                "maxLength": 131072,
                 "description": "Prompt to execute in unsandboxed always-proceed YOLO mode.",
             },
             "conversation_id": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
                 "description": (
                     "Omit or null to start a NEW YOLO conversation; pass UUID, prefix, title, "
@@ -141,8 +155,14 @@ SEND_MSG_YOLO_TOOL = types.Tool(
             },
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Omit or null for default workspace; pass project name otherwise.",
+                "description": (
+                    "Omit/null for default workspace; named project; 'outside-of-project' "
+                    "(aliases: 'no project', 'no workspace', 'none') sets an empty starting "
+                    "directory ONLY and remains unsandboxed YOLO with full host/MCP access; "
+                    "or 'CLI Project'."
+                ),
             },
             "enable_browser": {
                 "type": "boolean",
@@ -151,6 +171,7 @@ SEND_MSG_YOLO_TOOL = types.Tool(
             },
             "slash_command": {
                 "type": ["string", "null"],
+                "maxLength": 64,
                 "default": None,
                 "description": "Optional leading Antigravity slash command (e.g. '/plan').",
             },
@@ -187,13 +208,18 @@ GET_CONVERSATION_TOOL = types.Tool(
         "properties": {
             "conversation_id": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": "latest",
                 "description": "UUID, prefix, title/tokens, or 'latest' (default).",
             },
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Optional project filter.",
+                "description": (
+                    "Optional project filter (named project, 'outside-of-project' / "
+                    "'no project', or 'CLI Project')."
+                ),
             },
             "wait_seconds": {
                 "type": "integer",
@@ -229,13 +255,18 @@ CANCEL_TURN_TOOL = types.Tool(
         "properties": {
             "conversation_id": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": "latest",
                 "description": "UUID, prefix, title/tokens, or 'latest' (default).",
             },
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Optional project filter.",
+                "description": (
+                    "Optional project filter (named project, 'outside-of-project' / "
+                    "'no project', or 'CLI Project')."
+                ),
             },
         },
         "additionalProperties": False,
@@ -257,8 +288,12 @@ LIST_CONVERSATIONS_TOOL = types.Tool(
         "properties": {
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Optional project name filter.",
+                "description": (
+                    "Optional project filter (named project, 'outside-of-project' / "
+                    "'no project', or 'CLI Project')."
+                ),
             },
             "limit": {
                 "type": "integer",
@@ -288,12 +323,17 @@ SEARCH_BRAIN_TOOL = types.Tool(
             "query": {
                 "type": "string",
                 "minLength": 1,
+                "maxLength": 1024,
                 "description": "Search query across conversations and brain Markdown/transcripts.",
             },
             "project": {
                 "type": ["string", "null"],
+                "maxLength": 256,
                 "default": None,
-                "description": "Optional project name filter.",
+                "description": (
+                    "Optional project filter (named project, 'outside-of-project' / "
+                    "'no project', or 'CLI Project')."
+                ),
             },
             "limit": {
                 "type": "integer",
@@ -702,11 +742,28 @@ def create_mcp_server(
                     )
                 if isinstance(target, ExistingConversationTarget):
                     pinned_conv = target.ref.uuid
-                    ws_label = str(target.workspace_root)
+                    if target.project_id == OUTSIDE_OF_PROJECT_ID:
+                        pinned_project: str | None = OUTSIDE_OF_PROJECT_ID
+                        ws_label = str(no_project_dir_path(config, pathway="yolo"))
+                    else:
+                        pinned_project = project
+                        ws_label = str(target.workspace_root)
                     chat_label = target.ref.format_canonical()
                 else:
                     pinned_conv = None
-                    ws_label = str(target.workspace_root)
+                    if target.project_id == OUTSIDE_OF_PROJECT_ID:
+                        pinned_project = OUTSIDE_OF_PROJECT_ID
+                        ws_label = str(no_project_dir_path(config, pathway="yolo"))
+                    elif isinstance(target, NewConversationTarget) and project is not None:
+                        pinned_project = (
+                            target.project_name
+                            if (target.project_id == DEFAULT_CLI_PROJECT_ID and target.project_name)
+                            else target.project_id
+                        )
+                        ws_label = str(target.workspace_root)
+                    else:
+                        pinned_project = None
+                        ws_label = str(target.workspace_root)
                     chat_label = "New Chat"
 
                 # 3. Uncached per-launch elicitation/create gate
@@ -723,11 +780,11 @@ def create_mcp_server(
                     slash_command=clean_slash,
                 )
 
-                # 4. Dispatch pinned target to runnerd
+                # 4. Dispatch pinned target (both conversation_id and canonical project) to runnerd
                 payload = await runner_client.dispatch_turn(
                     message=msg,
                     pathway="yolo",
-                    project=project,
+                    project=pinned_project,
                     conversation_id=pinned_conv,
                     wait_seconds=wait_s,
                     when_quota_ready=when_ready,
@@ -881,6 +938,7 @@ def create_mcp_server(
                         projects_dir=projects_dir,
                     )
                 proj_lines = [f"- {p.name}: {p.path}" for p in projects]
+                proj_lines.append("- Outside of Project (outside-of-project): (no workspace)")
                 proj_lines.append(
                     f"- CLI Project (default-cli-project): {config.default_dir} (default CLI)"
                 )

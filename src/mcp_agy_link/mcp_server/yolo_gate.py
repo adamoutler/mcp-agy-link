@@ -100,7 +100,34 @@ def resolve_client_auth_context(
             supports_elicitation=explicit.supports_elicitation or supports_elic,
         )
 
-    oauth_token = get_access_token()
+    oauth_token = None
+    has_http_request = False
+    if server is not None:
+        try:
+            req_obj = server.request_context.request
+            if req_obj is not None:
+                has_http_request = True
+            scope_obj = getattr(req_obj, "scope", None)
+            user_obj = scope_obj.get("user") if isinstance(scope_obj, Mapping) else None
+            live_tok = getattr(user_obj, "access_token", None)
+            if (
+                live_tok is not None
+                and hasattr(live_tok, "client_id")
+                and hasattr(live_tok, "scopes")
+            ):
+                oauth_token = live_tok
+        except LookupError:
+            oauth_token = None
+
+    if has_http_request and oauth_token is None:
+        return ClientAuthContext(
+            client_id="unauthenticated-http",
+            scopes=frozenset(),
+            supports_elicitation=supports_elic,
+        )
+
+    if oauth_token is None:
+        oauth_token = get_access_token()
     if oauth_token is not None:
         return ClientAuthContext(
             client_id=oauth_token.client_id,

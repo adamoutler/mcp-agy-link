@@ -58,6 +58,7 @@ def configure_logging(level: str | int | None = None) -> None:
 
     pkg_logger = get_logger("mcp_agy_link")
     pkg_logger.setLevel(resolved_level)
+    pkg_logger.propagate = False
 
     has_stream = any(
         isinstance(h, logging.StreamHandler) and getattr(h, "_mcp_agy_link_handler", False)
