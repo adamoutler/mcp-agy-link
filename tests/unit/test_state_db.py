@@ -31,7 +31,7 @@ def test_state_db_permissions_and_reopen(tmp_path: Path) -> None:
         db.create_job(job)
 
     # Relax permissions externally, then verify StateDB re-enforces 0o600 on reopen
-    os.chmod(db_path, 0o644)
+    os.chmod(db_path, 0o640)
     with StateDB(db_path) as db2:
         assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
         loaded = db2.get_job("job-1")

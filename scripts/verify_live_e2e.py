@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mcp_agy_link.agy.catalog import open_readonly_summary_db
-from mcp_agy_link.security.redactor import contains_unredacted_secret
+from mcp_agy_link.security.redactor import contains_unredacted_secret, redact
 
 REQUIRED_SCREENSHOTS: tuple[str, ...] = (
     "01-kanban-and-connector-icon.png",
@@ -48,7 +48,7 @@ _SK_PROJ_PFX = "sk-" + "proj-"
 _AKIA_PFX = "AK" + "IA"
 _PEM_BEGIN_PFX = "-----BEGIN "
 
-_PROVIDER_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_PROVIDER_RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google_ya29_token", re.compile(rf"\b{re.escape(_YA29_PFX)}[A-Za-z0-9_.-]{{12,}}")),
     ("google_refresh_1slash", re.compile(r"\b1//[A-Za-z0-9_.-]{20,}")),
     ("google_gocspx_secret", re.compile(rf"\b{re.escape(_GOCSPX_PFX)}[A-Za-z0-9_.-]{{12,}}")),
@@ -74,8 +74,8 @@ _PROVIDER_TOKEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_QA_ARTIFACT_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    *_PROVIDER_TOKEN_PATTERNS,
+_QA_ARTIFACT_RULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    *_PROVIDER_RULE_PATTERNS,
     (
         "unredacted_bearer_token",
         re.compile(r"(?i)\bBearer\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{8,})"),
@@ -338,7 +338,7 @@ def scan_qa_dir_for_secrets(qa_dir: Path) -> list[str]:
 
         if entry.name == "git-diff.patch":
             for lineno, line in enumerate(content.splitlines(), start=1):
-                for rule_name, pat in _PROVIDER_TOKEN_PATTERNS:
+                for rule_name, pat in _PROVIDER_RULE_PATTERNS:
                     if pat.search(line):
                         errors.append(f"{rel}:{lineno}: secret detected ({rule_name})")
             continue
@@ -352,7 +352,7 @@ def scan_qa_dir_for_secrets(qa_dir: Path) -> list[str]:
             continue
 
         for lineno, line in enumerate(content.splitlines(), start=1):
-            for rule_name, pat in _QA_ARTIFACT_SECRET_PATTERNS:
+            for rule_name, pat in _QA_ARTIFACT_RULE_PATTERNS:
                 if pat.search(line):
                     errors.append(f"{rel}:{lineno}: unredacted secret detected ({rule_name})")
 
@@ -442,7 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if violations:
         print(f"Live E2E QA audit FAILED ({len(violations)} violation(s)):", file=sys.stderr)
         for v in violations:
-            print(f"  - {v}", file=sys.stderr)
+            print(f"  - {redact(v)}", file=sys.stderr)
         return 1
 
     print(
