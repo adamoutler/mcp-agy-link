@@ -308,8 +308,8 @@ def validate_coexistence_audit(cfg: AuditConfig) -> list[str]:
     return errors
 
 
-def scan_qa_dir_for_secrets(qa_dir: Path) -> list[str]:
-    """Scan all QA files recursively for unredacted secrets without echoing leaked values."""
+def scan_qa_dir_for_leaks(qa_dir: Path) -> list[str]:
+    """Scan all QA files recursively for unredacted credentials without echoing leaked values."""
     errors: list[str] = []
     for entry in sorted(qa_dir.rglob("*")):
         rel = entry.relative_to(qa_dir)
@@ -362,6 +362,9 @@ def scan_qa_dir_for_secrets(qa_dir: Path) -> list[str]:
     return errors
 
 
+scan_qa_dir_for_secrets = scan_qa_dir_for_leaks
+
+
 def verify_qa_bundle(cfg: AuditConfig) -> list[str]:
     """Run all AGYLINK-12 forensic checks and return violation descriptions (empty == pass)."""
     if cfg.qa_dir.is_symlink() or not cfg.qa_dir.is_dir():
@@ -371,7 +374,7 @@ def verify_qa_bundle(cfg: AuditConfig) -> list[str]:
         validate_screenshots(cfg.qa_dir, min_width=cfg.min_width, min_height=cfg.min_height)
     )
     violations.extend(validate_coexistence_audit(cfg))
-    violations.extend(scan_qa_dir_for_secrets(cfg.qa_dir))
+    violations.extend(scan_qa_dir_for_leaks(cfg.qa_dir))
     return violations
 
 
