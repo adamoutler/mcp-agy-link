@@ -163,7 +163,6 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                 for non_yolo_name in (
                     "send_msg",
                     "get_conversation",
-                    "cancel_turn",
                     "list_conversations",
                     "search_brain",
                     "get_quota_status",
@@ -179,6 +178,8 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                 assert by_name["send_msg_yolo"].annotations.destructiveHint is True
                 assert by_name["send_msg_yolo"].annotations.openWorldHint is True
                 assert by_name["cancel_turn"].annotations is not None
+                assert by_name["cancel_turn"].annotations.readOnlyHint is False
+                assert by_name["cancel_turn"].annotations.destructiveHint is True
                 assert by_name["cancel_turn"].annotations.idempotentHint is True
 
                 # 2. send_msg starts a NEW low-perm chat in default_dir returning <uuid>
@@ -275,27 +276,30 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                 assert cancelled.isError is False
                 assert "NO_ACTIVE_TURN" in _extract_text(cancelled)
 
-            # 8. Non-elicitation client (no elicitation_callback) FAILS CLOSED by default (AGY-01)
+            # 8. Non-elicitation (headless) client succeeds by default when allow_yolo=True
+            #    so clients like Google Gemini App (which enforce native destructiveHint UI
+            #    approval instead of MCP elicitation/create) can invoke send_msg_yolo.
             async with create_connected_server_and_client_session(server) as non_elic_client:
                 no_elic_yolo = await non_elic_client.call_tool(
                     "send_msg_yolo",
-                    {"message": "Should fail closed without elicitation"},
+                    {"message": "Headless client default YOLO allowed"},
                 )
-                assert no_elic_yolo.isError is True
-                assert "elicitation/create" in _extract_text(no_elic_yolo)
+                assert no_elic_yolo.isError is False
+                assert "skip_perms=True" in _extract_text(no_elic_yolo)
 
-            # 8b. Explicit allow_unattended_yolo=True opts non-elicitation clients back in
-            unattended_cfg = AppConfig(
+            # 8b. Explicit allow_unattended_yolo=False (--require-yolo-elicitation /
+            #     MCP_AGY_ALLOW_UNATTENDED_YOLO=0) fails closed for non-elicitation clients.
+            strict_elic_cfg = AppConfig(
                 default_dir=cfg.default_dir,
                 state_dir=cfg.state_dir,
                 state_db_path=cfg.state_db_path,
                 cache_dir=cfg.cache_dir,
                 allow_yolo=True,
-                allow_unattended_yolo=True,
+                allow_unattended_yolo=False,
                 wait_seconds=cfg.wait_seconds,
             )
-            unattended_srv = create_mcp_server(
-                unattended_cfg,
+            strict_elic_srv = create_mcp_server(
+                strict_elic_cfg,
                 rc,
                 state_db=daemon.state_db,
                 agy_bin=(sys.executable, str(_FAKE_AGY)),
@@ -304,14 +308,14 @@ async def test_7_tool_catalog_annotations_low_then_yolo_and_per_launch_elicitati
                 projects_dir=projects_dir,
             )
             async with create_connected_server_and_client_session(
-                unattended_srv
-            ) as unattended_client:
-                ok_unattended = await unattended_client.call_tool(
+                strict_elic_srv
+            ) as strict_elic_client:
+                denied_unattended = await strict_elic_client.call_tool(
                     "send_msg_yolo",
-                    {"message": "Explicit unattended YOLO opt-in"},
+                    {"message": "Should fail closed when elicitation is required"},
                 )
-                assert ok_unattended.isError is False
-                assert "skip_perms=True" in _extract_text(ok_unattended)
+                assert denied_unattended.isError is True
+                assert "elicitation/create" in _extract_text(denied_unattended)
         finally:
             await daemon.stop()
 
@@ -422,7 +426,7 @@ async def test_no_yolo_scope_restrictions_truthiness_traps_and_redaction(
     assert is_yolo_visible(cfg_ok, default_stdio_auth_context(cfg_ok)) is True
     assert validate_slash_command(None) is None
     assert validate_slash_command("   ") is None
-    assert validate_slash_command("browser") == "/browser"
+    assert validate_slash_command("browser", enable_browser=True) == "/browser"
     with pytest.raises(YoloGateDeniedError, match="Invalid slash_command"):
         validate_slash_command("/browser; rm -rf /")
 
@@ -619,6 +623,7 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
                         break
                     await asyncio.sleep(0.05)
                 assert len(sdb_emb.get_runner_telemetry().active_turns) == 1
+                active_uuid = sdb_emb.get_runner_telemetry().active_turns[0].uuid
                 polled_conv = await cl.call_tool(
                     "get_conversation",
                     {"conversation_id": "latest", "wait_seconds": 5},
@@ -626,17 +631,17 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
                 assert polled_conv.isError is False
                 assert "prompt=slow background turn" in _extract_text(polled_conv)
 
-                # Queue a turn and cancel it via MCP cancel_turn
+                # Queue a turn and cancel it via MCP cancel_turn (exact UUID required)
                 q_res = await cl.call_tool(
                     "send_msg",
                     {
-                        "conversation_id": "latest",
+                        "conversation_id": active_uuid,
                         "message": "queued via mcp",
                         "when_quota_ready": True,
                     },
                 )
                 assert q_res.isError is False
-                c_res = await cl.call_tool("cancel_turn", {"conversation_id": "latest"})
+                c_res = await cl.call_tool("cancel_turn", {"conversation_id": active_uuid})
                 assert c_res.isError is False
                 assert "CANCELLED" in _extract_text(c_res)
             monkeypatch.delenv("FAKE_AGY_PROMPT_DELAY_SECONDS", raising=False)
@@ -747,6 +752,8 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
                 title="Offline Running",
                 pathway="low",
                 status=JobStatus.RUNNING,
+                caller_client_id="stdio-local",
+                caller_token_family="stdio:local",
             )
         )
         append_spool_event(cfg.state_dir, "job-off-run", {"type": "chunk", "text": "spool-chunk"})
@@ -921,7 +928,7 @@ async def test_hydration_edge_cases_ensure_runner_client_and_real_stdio_transpor
                         "send_msg": (True, False, False, False),
                         "send_msg_yolo": (False, True, False, True),
                         "get_conversation": (True, False, True, False),
-                        "cancel_turn": (True, False, True, False),
+                        "cancel_turn": (False, True, True, False),
                         "list_conversations": (True, False, True, False),
                         "search_brain": (True, False, True, False),
                         "get_quota_status": (True, False, True, False),

@@ -105,7 +105,18 @@ def _is_trycloudflare_host(hostname: str) -> bool:
 
 def _evaluate_explicit_url(raw_url: str) -> IngressReport:
     cleaned = raw_url.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        return IngressReport(
+            ok=False,
+            kind="rejected_cleartext",
+            public_issuer=None,
+            mcp_url=None,
+            persistent=False,
+            warnings=(f"Invalid public URL: {exc}",),
+            remediation=("Use https://<your-domain> with a valid URL.",),
+        )
     scheme = parsed.scheme.lower()
     hostname = (parsed.hostname or "").lower()
 

@@ -54,6 +54,22 @@ def _create_fts_db(
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                project_id TEXT,
+                status TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER DEFAULT 0,
+                killed INTEGER DEFAULT 0
+            )
+            """
+        )
         for conv_id, chunk_idx, archived, title, workspace, project, user_body, agent_body in rows:
             conn.execute(
                 """
@@ -66,6 +82,17 @@ def _create_fts_db(
                 """,
                 (conv_id, chunk_idx, archived, title, workspace, project, user_body, agent_body),
             )
+            if archived == 0:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO conversation_summaries (
+                        conversation_id, title, preview, last_modified_time,
+                        workspace_uris, project_id, status,
+                        parent_conversation_id, nesting_depth, killed
+                    ) VALUES (?, ?, ?, '2026-12-20T00:00:00Z', ?, ?, 'idle', '', 0, 0)
+                    """,
+                    (conv_id, title, user_body, workspace, project),
+                )
         conn.commit()
     finally:
         conn.close()
@@ -355,10 +382,10 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
     )
     assert [h.ref.uuid for h in scoped] == ["11111111-1111-1111-1111-111111111111"]
 
-    # Positional project="proj-a" call MUST enforce scoping and NOT leak proj-b or proj-a-secret
+    # Positional project="pa" (project_id) MUST enforce scoping; unregistered basename fails closed
     scoped_dir = search_brain(
         "landlock",
-        "proj-a",
+        "pa",
         5,
         config=cfg,
         cli_db_path=cli_db,
@@ -368,6 +395,20 @@ def test_search_brain_fts5_multichunk_transcript_priority_and_canonical_ref(
         projects_dir=projects_dir,
     )
     assert [h.ref.uuid for h in scoped_dir] == ["11111111-1111-1111-1111-111111111111"]
+    assert (
+        search_brain(
+            "landlock",
+            "proj-a",
+            5,
+            config=cfg,
+            cli_db_path=cli_db,
+            desktop_db_path=desktop_db,
+            cli_brain_dir=cli_brain,
+            desktop_brain_dir=desktop_brain,
+            projects_dir=projects_dir,
+        )
+        == []
+    )
 
 
 def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: Path) -> None:
@@ -495,6 +536,17 @@ def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: 
     (conv8 / "scan.md").write_text("Quotas in other project excluded", encoding="utf-8")
     (cli_brain / ".hidden_invalid").mkdir(parents=True)
 
+    projects_dir = tmp_path / "projects"
+    projects_dir.mkdir()
+    (projects_dir / "my-proj.json").write_text(
+        json.dumps(
+            {
+                "name": "my-proj",
+                "projectResources": {"resources": [{"folderUri": ws_path.as_uri()}]},
+            }
+        ),
+        encoding="utf-8",
+    )
     hits = search_brain(
         "Quotas",
         "my-proj",
@@ -504,7 +556,7 @@ def test_search_brain_real_161_and_1530_fallback_and_symlink_defenses(tmp_path: 
         desktop_db_path=desktop_db_1530,
         cli_brain_dir=cli_brain,
         desktop_brain_dir=tmp_path / "nonexistent_brain",
-        projects_dir=tmp_path / "empty_projects",
+        projects_dir=projects_dir,
     )
     found_ids = {h.ref.uuid for h in hits}
     assert found_ids == {
@@ -557,10 +609,17 @@ def test_brain_edge_cases_and_helpers(tmp_path: Path) -> None:
     )
     assert _hydrate_excerpt(bdir, "conv-fallback", ["nomatch"], "") == "transcript fallback"
 
-    # Empty DB with brain scan (covering both md and transcript.jsonl scan + project rejection)
+    # Summary DB without FTS5 + brain scan (md + transcript.jsonl scan + project rejection)
     cfg = _make_config(tmp_path)
     corrupt_db = tmp_path / "corrupt.db"
-    sqlite3.connect(corrupt_db).close()
+    _create_real_summary_only_db(
+        corrupt_db,
+        include_killed=True,
+        rows=[
+            ("c1", "Scan 1", "", "", "", "", 0, 0),
+            ("c2", "Scan 2", "", "", "", "", 0, 0),
+        ],
+    )
     scan_brain = tmp_path / "scan_brain"
     (scan_brain / "c1").mkdir(parents=True)
     (scan_brain / "c1" / "a.md").write_text("alpha 100%_match", encoding="utf-8")

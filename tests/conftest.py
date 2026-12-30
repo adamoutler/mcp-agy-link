@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+# Explicit test-only opt-in for FAKE_AGY_* passthrough (never derived from PYTEST_CURRENT_TEST).
+os.environ.setdefault("MCP_AGY_TEST_ALLOW_FAKE_AGY", "1")
+
 _STDLIB_SEND_SIGNAL_MODULES: frozenset[str] = frozenset({"subprocess.py", "base_subprocess.py"})
 
 

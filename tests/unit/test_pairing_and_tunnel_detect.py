@@ -459,12 +459,28 @@ def test_pair_wizard_preflight_single_active_window_sigint_and_cli(
         assert sdb.has_active_pairing_session() is False
 
     # 7. Full CLI `mcp-agy-link pair --dry-run` with real fake_agy subprocess + invalid default-dir
+    from mcp_agy_link.agy import doctor as doctor_mod
+
     fake_agy_cmd = f"{sys.executable} {_FAKE_AGY}"
     home = tmp_path / "home"
     (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv(
-        "FAKE_AGY_DB_PATH", str(home / ".gemini" / "antigravity-cli" / "conversation_summaries.db")
+    fake_db_dir = tmp_path / "fake_db"
+    fake_db_dir.mkdir()
+    fake_db_path = fake_db_dir / "conversation_summaries.db"
+    orig_handshake = doctor_mod._run_acp_handshake
+    monkeypatch.setattr(
+        doctor_mod,
+        "_run_acp_handshake",
+        lambda *a, **kw: orig_handshake(
+            *a,
+            **{
+                **kw,
+                "extra_read_paths": (_FAKE_AGY,),
+                "extra_write_paths": (fake_db_dir,),
+                "probe_env_overrides": {"FAKE_AGY_DB_PATH": str(fake_db_path)},
+            },
+        ),
     )
 
     rc_cli_dry = cli.main(
@@ -520,9 +536,14 @@ def test_dockerfile_and_release_workflow_security_contracts() -> None:
     assert 'max-size: "10m"' in compose_yml
     assert "/.local/bin/agy:" in compose_yml
     assert "/.gemini:" in compose_yml
-    assert "https://agylink.hackedyour.info" in compose_yml
+    assert "network_mode: host" not in compose_yml
+    assert "${MCP_AGY_PUBLISH_HOST:-127.0.0.1}:${MCP_AGY_PORT:-8787}:8787" in compose_yml
+    assert "agylink.hackedyour.info" not in compose_yml
     assert "192.168.1.0/24" not in compose_yml
-    assert "127.0.0.1,::1,192.168.1.107" in compose_yml
+    assert "192.168.1.107" not in compose_yml
+    assert "127.0.0.1,::1" in compose_yml
+    assert "bubblewrap" in dockerfile
+    assert 'CMD ["up", "--bind", "127.0.0.1", "--port", "8787"]' in dockerfile
 
     jenkinsfile = (repo_root / "Jenkinsfile").read_text(encoding="utf-8")
     assert "hlab-a25 || 192.168.1.133" in jenkinsfile

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 import urllib.parse
 
 from mcp_agy_link.assets import icon_svg_markup
@@ -49,9 +50,18 @@ def build_consent_csp_header(
     """
     if not redirect_uri:
         return CONSENT_CSP_HEADER
-    parsed = urllib.parse.urlsplit(redirect_uri.strip())
+    if any(unicodedata.category(ch) in ("Cc", "Cf") for ch in redirect_uri):
+        return CONSENT_CSP_HEADER
+    try:
+        parsed = urllib.parse.urlsplit(redirect_uri.strip())
+    except ValueError:
+        return CONSENT_CSP_HEADER
     scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or parsed.username or parsed.password:
+    if (
+        scheme not in ("http", "https")
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return CONSENT_CSP_HEADER
     try:
         port = parsed.port
@@ -423,6 +433,11 @@ body {
 """.strip()
 
 
+def _strip_unsafe_unicode(value: str) -> str:
+    """Strip Unicode control (Cc) and format/bidi (Cf) characters from UI strings."""
+    return "".join(ch for ch in value if unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
 def render_consent_page(
     *,
     client_name: str,
@@ -433,20 +448,28 @@ def render_consent_page(
     resource: str,
     csrf_token: str,
     allow_yolo: bool,
+    scope: str = "",
     default_dir_name: str = "default workspace",
 ) -> str:
     """Render self-contained, CSP-hardened 375px mobile OAuth 2.1 consent HTML."""
-    esc_name = html.escape(client_name, quote=True)
-    esc_cid = html.escape(client_id, quote=True)
-    esc_redir = html.escape(redirect_uri, quote=True)
-    esc_cc = html.escape(code_challenge, quote=True)
-    esc_res = html.escape(resource, quote=True)
-    esc_csrf = html.escape(csrf_token, quote=True)
-    esc_folder = html.escape(default_dir_name, quote=True)
+    esc_name = html.escape(_strip_unsafe_unicode(client_name), quote=True)
+    esc_cid = html.escape(_strip_unsafe_unicode(client_id), quote=True)
+    esc_redir = html.escape(_strip_unsafe_unicode(redirect_uri), quote=True)
+    esc_cc = html.escape(_strip_unsafe_unicode(code_challenge), quote=True)
+    esc_res = html.escape(_strip_unsafe_unicode(resource), quote=True)
+    esc_csrf = html.escape(_strip_unsafe_unicode(csrf_token), quote=True)
+    esc_folder = html.escape(_strip_unsafe_unicode(default_dir_name), quote=True)
 
     state_input = (
-        f'<input type="hidden" name="state" value="{html.escape(state, quote=True)}">'
+        '<input type="hidden" name="state" '
+        f'value="{html.escape(_strip_unsafe_unicode(state), quote=True)}">'
         if state is not None
+        else ""
+    )
+    scope_input = (
+        '<input type="hidden" name="scope" '
+        f'value="{html.escape(_strip_unsafe_unicode(scope), quote=True)}">'
+        if scope
         else ""
     )
 
@@ -503,6 +526,7 @@ def render_consent_page(
         '<input type="hidden" name="code_challenge_method" value="S256">'
         f'<input type="hidden" name="resource" value="{esc_res}">'
         f"{state_input}"
+        f"{scope_input}"
         '<div class="field-group">'
         '<label class="field-label" for="pairing-code">One-Time Pairing Code</label>'
         '<input class="pairing-input" id="pairing-code" type="text" name="pairing_code" '

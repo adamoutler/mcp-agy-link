@@ -4,8 +4,71 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import math
 import os
 import subprocess
+import sys
+from typing import Any
+
+_QUARANTINED_PROCS: set[asyncio.subprocess.Process] = set()
+_QUARANTINED_RESOURCES: dict[asyncio.subprocess.Process, tuple[Any, Any]] = {}
+_PR_SET_DUMPABLE = 4
+
+
+def _validate_nonneg_finite(value: float, name: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def set_process_non_dumpable() -> bool:
+    """Set ``prctl(PR_SET_DUMPABLE, 0)`` on Linux to shield ``/proc/<pid>/{environ,fd}``."""
+    if sys.platform != "linux":
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl_fn = libc.prctl
+        prctl_fn.restype = ctypes.c_int
+        return int(prctl_fn(_PR_SET_DUMPABLE, 0, 0, 0, 0)) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def quarantine_turn_resources(
+    proc: asyncio.subprocess.Process,
+    *,
+    lock: Any = None,
+    overlay: Any = None,
+) -> None:
+    """Retain quarantined proc, PresenceLock, and OverlayContext until child exits."""
+    if lock is not None:
+        mark = getattr(lock, "mark_quarantined", None)
+        if callable(mark):
+            mark()
+    _QUARANTINED_PROCS.add(proc)
+    _QUARANTINED_RESOURCES[proc] = (lock, overlay)
+
+
+def unquarantine_turn_resources(proc: asyncio.subprocess.Process) -> None:
+    """Drop *proc* from quarantine once clean child exit is confirmed."""
+    _QUARANTINED_PROCS.discard(proc)
+    _QUARANTINED_RESOURCES.pop(proc, None)
+
+
+def reap_quarantined_processes() -> int:
+    """Drop references to quarantined processes that have exited; return remaining count."""
+    exited = [p for p in _QUARANTINED_PROCS if p.returncode is not None]
+    for p in exited:
+        _QUARANTINED_PROCS.discard(p)
+        lock, overlay = _QUARANTINED_RESOURCES.pop(p, (None, None))
+        if lock is not None:
+            with contextlib.suppress(Exception):
+                lock.release()
+        if overlay is not None:
+            with contextlib.suppress(Exception):
+                overlay.cleanup()
+    return len(_QUARANTINED_PROCS)
 
 
 class UnsafeProcessHandleError(RuntimeError):
@@ -40,21 +103,31 @@ def safe_terminate_sync(
         )
     validate_live_child_pid(proc.pid)
 
+    sigterm_sent = False
     try:
+        eof_wait = _validate_nonneg_finite(eof_wait_seconds, "eof_wait_seconds")
+        term_wait = _validate_nonneg_finite(term_wait_seconds, "term_wait_seconds")
         if proc.stdin is not None and not proc.stdin.closed:
             with contextlib.suppress(OSError, ValueError):
                 proc.stdin.close()
-        if proc.poll() is None and eof_wait_seconds > 0:
+        if proc.poll() is None and eof_wait > 0:
             with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=eof_wait_seconds)
+                proc.wait(timeout=eof_wait)
         if proc.poll() is None:
             validate_live_child_pid(proc.pid)
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.terminate()
-            if term_wait_seconds > 0:
+                sigterm_sent = True
+            if term_wait > 0:
                 with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=term_wait_seconds)
+                    proc.wait(timeout=term_wait)
         return proc.poll() is not None
+    except BaseException:
+        if proc.poll() is None and not sigterm_sent:
+            with contextlib.suppress(UnsafeProcessHandleError, ProcessLookupError, OSError):
+                validate_live_child_pid(proc.pid)
+                proc.terminate()
+        raise
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None and not stream.closed:
@@ -99,22 +172,41 @@ async def safe_terminate_async(
             f"Expected real asyncio.subprocess.Process instance, got {type(proc).__name__}"
         )
     validate_live_child_pid(proc.pid)
+    reap_quarantined_processes()
 
+    sigterm_sent = False
     try:
+        eof_wait = _validate_nonneg_finite(eof_wait_seconds, "eof_wait_seconds")
+        term_wait = _validate_nonneg_finite(term_wait_seconds, "term_wait_seconds")
+        close_wait = _validate_nonneg_finite(stdin_close_timeout, "stdin_close_timeout")
         if proc.stdin is not None and not proc.stdin.is_closing():
-            proc.stdin.close()
-            with contextlib.suppress(TimeoutError, OSError, ConnectionError):
-                await asyncio.wait_for(proc.stdin.wait_closed(), timeout=stdin_close_timeout)
-        if proc.returncode is None and eof_wait_seconds > 0:
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                proc.stdin.close()
+            if close_wait > 0:
+                with contextlib.suppress(TimeoutError, OSError, ConnectionError, RuntimeError):
+                    await asyncio.wait_for(proc.stdin.wait_closed(), timeout=close_wait)
+        if proc.returncode is None and eof_wait > 0:
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(proc.wait(), timeout=eof_wait_seconds)
+                await asyncio.wait_for(proc.wait(), timeout=eof_wait)
         if proc.returncode is None:
             validate_live_child_pid(proc.pid)
             with contextlib.suppress(ProcessLookupError, OSError):
                 proc.terminate()
-            if term_wait_seconds > 0:
+                sigterm_sent = True
+            if term_wait > 0:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=term_wait_seconds)
-        return proc.returncode is not None
+                    await asyncio.wait_for(proc.wait(), timeout=term_wait)
+        exited = proc.returncode is not None
+        if not exited:
+            _QUARANTINED_PROCS.add(proc)
+        return exited
+    except BaseException:
+        if proc.returncode is None and not sigterm_sent:
+            with contextlib.suppress(UnsafeProcessHandleError, ProcessLookupError, OSError):
+                validate_live_child_pid(proc.pid)
+                proc.terminate()
+        if proc.returncode is None:
+            _QUARANTINED_PROCS.add(proc)
+        raise
     finally:
         _sever_async_pipe_transports(proc)

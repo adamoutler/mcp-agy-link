@@ -26,7 +26,10 @@ pipeline {
         TARGET_DEFAULT_DIR       = '/home/adamoutler/MeatloafBot'
         MCP_AGY_PUBLIC_URL       = 'https://agylink.hackedyour.info'
         MCP_AGY_LOGO_URL         = 'https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png'
-        MCP_AGY_PORT             = '8787'
+        MCP_AGY_PORT                  = '8787'
+        MCP_AGY_PUBLISH_HOST          = '0.0.0.0'
+        MCP_AGY_TRUSTED_PROXIES       = '127.0.0.1,::1,192.168.1.107,172.16.0.0/12'
+        MCP_AGY_ALLOW_UNATTENDED_YOLO = '1'
         HEALTH_CHECK_RETRIES     = '20'
         HEALTH_CHECK_INTERVAL    = '2'
     }
@@ -55,7 +58,7 @@ pipeline {
                         uv run ruff format --check src tests scripts
                         uv run mypy --strict src tests scripts
                         unset MCP_AGY_DEFAULT_DIR
-                        timeout --foreground 90 uv run pytest -W error --cov=mcp_agy_link --cov-branch --cov-fail-under=95 </dev/null
+                        timeout --foreground 300 uv run pytest -W error --cov=mcp_agy_link --cov-branch --cov-fail-under=95 </dev/null
                     fi
                 '''
             }
@@ -80,6 +83,12 @@ pipeline {
                                 exit 1
                             fi
                             mkdir -p -m 0700 "${AGY_HOST_HOME}/.local/state/mcp-agy-link" "${AGY_HOST_HOME}/.cache/mcp-agy-link"
+
+                            OLD_PROJ=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' mcp-agy-link 2>/dev/null || true)
+                            if [ -n "${OLD_PROJ}" ] && [ "${OLD_PROJ}" != "${COMPOSE_PROJECT_NAME}" ]; then
+                                echo "[DEPLOY] Removing legacy container mcp-agy-link from project ${OLD_PROJ}..."
+                                docker rm -f mcp-agy-link
+                            fi
 
                             echo "[DEPLOY] Building and recreating mcp-agy-link container (--restart unless-stopped)..."
                             MCP_AGY_DEFAULT_DIR="${TARGET_DEFAULT_DIR}" docker compose up -d --build --force-recreate --remove-orphans

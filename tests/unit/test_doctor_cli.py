@@ -21,10 +21,29 @@ def _write_python_executable(path: Path, body: str) -> str:
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(path))}"
 
 
-def test_doctor_cli_json_and_human(capsys: pytest.CaptureFixture[str]) -> None:
+def test_doctor_cli_json_and_human(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp_agy_link.agy import doctor as doctor_mod
+
     repo_root = Path(__file__).resolve().parents[2]
     fake_cli = repo_root / "tests" / "fake_agy" / "cli.py"
     fake_agy = f"{shlex.quote(sys.executable)} {shlex.quote(str(fake_cli))}"
+    fake_db_dir = tmp_path / "fake_db"
+    fake_db_dir.mkdir()
+    orig_handshake = doctor_mod._run_acp_handshake
+    monkeypatch.setattr(
+        doctor_mod,
+        "_run_acp_handshake",
+        lambda *a, **kw: orig_handshake(
+            *a,
+            **{
+                **kw,
+                "extra_write_paths": (fake_db_dir,),
+                "probe_env_overrides": {"FAKE_AGY_DB_PATH": str(fake_db_dir / "fake.db")},
+            },
+        ),
+    )
 
     rc = main(["doctor", "--json", "--agy-bin", fake_agy, "--workspace", str(repo_root)])
     assert rc == 0
@@ -61,7 +80,16 @@ def test_doctor_uid_and_root_checks(tmp_path: Path) -> None:
 
     # Absent DB path still verifies non-root euid cleanly
     missing_db = tmp_path / "absent_summaries.db"
-    rep_absent = run_doctor(agy_bin=fake_agy, workspace_root=repo_root, cli_db_path=missing_db)
+    fake_db_dir = tmp_path / "fake_uid_db"
+    fake_db_dir.mkdir()
+    fake_env = {"FAKE_AGY_DB_PATH": str(fake_db_dir / "fake.db")}
+    rep_absent = run_doctor(
+        agy_bin=fake_agy,
+        workspace_root=repo_root,
+        cli_db_path=missing_db,
+        extra_write_paths=(fake_db_dir,),
+        probe_env_overrides=fake_env,
+    )
     assert rep_absent.healthy is True
     assert rep_absent.uid_check_ok is True
     assert "not yet present" in rep_absent.uid_check_detail
@@ -69,7 +97,13 @@ def test_doctor_uid_and_root_checks(tmp_path: Path) -> None:
     # Existing matching-UID DB path passes
     db = tmp_path / "conversation_summaries.db"
     db.write_text("db", encoding="utf-8")
-    rep_ok = run_doctor(agy_bin=fake_agy, workspace_root=repo_root, cli_db_path=db)
+    rep_ok = run_doctor(
+        agy_bin=fake_agy,
+        workspace_root=repo_root,
+        cli_db_path=db,
+        extra_write_paths=(fake_db_dir,),
+        probe_env_overrides=fake_env,
+    )
     assert rep_ok.healthy is True
     assert rep_ok.uid_check_ok is True
 
@@ -163,13 +197,13 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     assert main(["pair", "--timeout", "0"]) == 2
     _ = capsys.readouterr()
 
-    # 1. Real spawn OSError (non-executable file exists on disk -> PermissionError)
+    # 1. Non-executable binary is rejected fail-closed before spawn
     non_exec = tmp_path / "not_executable_agy"
     non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     non_exec.chmod(0o644)
     rep_spawn = run_doctor(agy_bin=str(non_exec), workspace_root=tmp_path)
     assert rep_spawn.acp_handshake_ok is False
-    assert "failed to spawn" in rep_spawn.acp_handshake_detail
+    assert "not executable" in rep_spawn.acp_handshake_detail
 
     # 2. Real subprocess timeout terminated via safe_terminate_sync (SIGTERM only, zero MagicMock)
     sleep_cmd = _write_python_executable(
@@ -237,7 +271,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
         agy_bin=notif_cmd,
         workspace_root=tmp_path,
         cli_db_path=tmp_path / "no.db",
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_notif.acp_handshake_ok is True
     assert "s-notif" in rep_notif.acp_handshake_detail
@@ -257,7 +291,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     rep_sess_err = run_doctor(
         agy_bin=sess_err_cmd,
         workspace_root=tmp_path,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_sess_err.acp_handshake_ok is False
     assert "JSON-RPC error" in rep_sess_err.acp_handshake_detail
@@ -353,7 +387,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
         agy_bin=live_banner_cmd,
         workspace_root=tmp_path,
         handshake_timeout=0.5,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert (_time.monotonic() - t0) < 2.5
     assert rep_banner.acp_handshake_ok is False
@@ -375,7 +409,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
         agy_bin=sess_bad_json_cmd,
         workspace_root=tmp_path,
         handshake_timeout=0.5,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_sess_bad.acp_handshake_ok is False
     assert "invalid JSON-RPC response" in rep_sess_bad.acp_handshake_detail
@@ -393,7 +427,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     rep_sess_nondict = run_doctor(
         agy_bin=sess_nondict_res_cmd,
         workspace_root=tmp_path,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_sess_nondict.acp_handshake_ok is False
     assert "JSON-RPC error" in rep_sess_nondict.acp_handshake_detail
@@ -414,7 +448,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     rep_bp = run_doctor(
         agy_bin=broken_pipe_cmd,
         workspace_root=tmp_path,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_bp.acp_handshake_ok is False
 
@@ -432,7 +466,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     rep_sess_eof = run_doctor(
         agy_bin=sess_eof_cmd,
         workspace_root=tmp_path,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_sess_eof.acp_handshake_ok is False
     assert "got 1" in rep_sess_eof.acp_handshake_detail
@@ -449,7 +483,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
         agy_bin=sess_timeout_cmd,
         workspace_root=tmp_path,
         handshake_timeout=0.15,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_sess_to.acp_handshake_ok is False
     assert rep_sess_to.acp_handshake_detail == "acp handshake timed out"
@@ -461,7 +495,7 @@ def test_doctor_real_subprocess_timeout_and_protocol_errors(
     rep_non_dict = run_doctor(
         agy_bin=non_dict_cmd,
         workspace_root=tmp_path,
-        overlay_app_data_dir=tmp_path / "app_data",
+        overlay_app_data_dir=tmp_path.parent / f"{tmp_path.name}_app_data",
     )
     assert rep_non_dict.acp_handshake_ok is False
     assert "invalid JSON-RPC frame" in rep_non_dict.acp_handshake_detail

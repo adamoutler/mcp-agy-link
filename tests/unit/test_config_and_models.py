@@ -309,14 +309,14 @@ def test_app_config_xdg_and_prefix_and_bounds(tmp_path: Path) -> None:
             default_dir=state_sub,
             state_dir=state_sub,
             state_db_path=state_sub / "state.db",
-            cache_dir=tmp_path,
+            cache_dir=tmp_path / "cache",
         )
 
     cfg_hi = AppConfig(
         default_dir=ws_sub,
         state_dir=state_sub,
         state_db_path=state_sub / "state.db",
-        cache_dir=tmp_path,
+        cache_dir=tmp_path / "cache",
         wait_seconds=99,
     )
     assert cfg_hi.wait_seconds == 15
@@ -325,7 +325,7 @@ def test_app_config_xdg_and_prefix_and_bounds(tmp_path: Path) -> None:
         default_dir=ws_sub,
         state_dir=state_sub,
         state_db_path=state_sub / "state.db",
-        cache_dir=tmp_path,
+        cache_dir=tmp_path / "cache",
         wait_seconds=-1,
     )
     assert cfg_lo.wait_seconds == 0
@@ -361,3 +361,47 @@ def test_cli_runtime_subparsers_accept_default_dir_and_no_yolo(tmp_path: Path) -
         assert parsed.command == sub
         assert parsed.default_dir == str(tmp_path)
         assert parsed.no_yolo is True
+        assert parsed.allow_unattended_yolo is None
+        assert parsed.require_yolo_elicitation is False
+        assert cli._resolve_cli_unattended_yolo(parsed) is None
+
+        parsed_allow = parser.parse_args(
+            [sub, "--default-dir", str(tmp_path), "--allow-unattended-yolo"]
+        )
+        assert cli._resolve_cli_unattended_yolo(parsed_allow) is True
+
+        parsed_req = parser.parse_args(
+            [sub, "--default-dir", str(tmp_path), "--require-yolo-elicitation"]
+        )
+        assert cli._resolve_cli_unattended_yolo(parsed_req) is False
+
+
+def test_app_config_allow_unattended_yolo_defaults_and_opt_out(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    cfg_default = AppConfig.from_env(default_dir=ws, env={})
+    assert cfg_default.allow_yolo is True
+    assert cfg_default.allow_unattended_yolo is True
+
+    cfg_env_off = AppConfig.from_env(default_dir=ws, env={"MCP_AGY_ALLOW_UNATTENDED_YOLO": "0"})
+    assert cfg_env_off.allow_unattended_yolo is False
+
+    cfg_arg_off = AppConfig.from_env(
+        default_dir=ws,
+        allow_unattended_yolo=False,
+        env={"MCP_AGY_ALLOW_UNATTENDED_YOLO": "1"},
+    )
+    assert cfg_arg_off.allow_unattended_yolo is False
+
+    cfg_no_yolo = AppConfig.from_env(
+        default_dir=ws,
+        no_yolo=True,
+        allow_unattended_yolo=True,
+        env={"MCP_AGY_ALLOW_UNATTENDED_YOLO": "1"},
+    )
+    assert cfg_no_yolo.allow_yolo is False
+    assert cfg_no_yolo.allow_unattended_yolo is False
+
+    with pytest.raises(ValueError, match="Invalid boolean"):
+        AppConfig.from_env(default_dir=ws, env={"MCP_AGY_ALLOW_UNATTENDED_YOLO": "invalid"})

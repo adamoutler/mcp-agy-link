@@ -109,23 +109,25 @@ def test_build_sanitized_child_env_low_and_yolo() -> None:
         "GIT_INDEX_FILE": "/tmp/idx",
         "GIT_CONFIG": "/tmp/cfg",
         "GIT_CONFIG_SYSTEM": "/tmp/syscfg",
+        "LANG": "C.UTF-8",
         "KEEP_ME": "yes",
     }
-    low_env = build_sanitized_child_env(base, pathway="low")
+    low_env = build_sanitized_child_env(base, pathway="low", workspace_root=Path("/nonexistent-ws"))
     assert "GIT_EXTERNAL_DIFF" not in low_env
     assert "GIT_SSH_COMMAND" not in low_env
     assert "GIT_DIR" not in low_env
     assert "GIT_WORK_TREE" not in low_env
     assert "GIT_INDEX_FILE" not in low_env
     assert "GIT_CONFIG" not in low_env
-    assert low_env["KEEP_ME"] == "yes"
+    assert "KEEP_ME" not in low_env
+    assert low_env["LANG"] == "C.UTF-8"
     assert low_env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert low_env["GIT_CONFIG_GLOBAL"] == "/dev/null"
     assert low_env["GIT_PAGER"] == "cat"
     assert low_env["PAGER"] == "cat"
     assert low_env["GIT_TERMINAL_PROMPT"] == "0"
     assert low_env["GIT_OPTIONAL_LOCKS"] == "0"
-    assert low_env["GIT_CONFIG_COUNT"] == "4"
+    assert low_env["GIT_CONFIG_COUNT"] == "13"
     assert low_env["GIT_CONFIG_KEY_0"] == "core.fsmonitor"
     assert low_env["GIT_CONFIG_VALUE_0"] == "false"
     assert low_env["GIT_CONFIG_KEY_1"] == "core.hooksPath"
@@ -136,7 +138,9 @@ def test_build_sanitized_child_env_low_and_yolo() -> None:
     assert low_env["GIT_CONFIG_VALUE_3"] == "false"
 
     yolo_env = build_sanitized_child_env(base, pathway="yolo")
-    assert yolo_env["GIT_EXTERNAL_DIFF"] == "/tmp/evil"
+    assert "GIT_EXTERNAL_DIFF" not in yolo_env
+    assert "KEEP_ME" not in yolo_env
+    assert yolo_env["LANG"] == "C.UTF-8"
     assert yolo_env is not base
 
     with pytest.raises(ValueError, match="Unsupported pathway"):
@@ -192,7 +196,7 @@ def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -
     git_index.chmod(0o444)
     git_dir.chmod(0o555)
     try:
-        sanitized_env = build_sanitized_child_env(pathway="low")
+        sanitized_env = build_sanitized_child_env(pathway="low", workspace_root=ws)
         for git_argv in ([git_exe, "status"], [git_exe, "diff", "--stat"]):
             proc_git = _sp.run(
                 git_argv,
@@ -212,7 +216,7 @@ def test_hook_guard_allows_normal_workspace_reads_and_safe_git(tmp_path: Path) -
         "git status",
         "git diff --stat",
         "git log -n 5 --oneline",
-        "git show --max-count=1",
+        "git show --stat --max-count=1",
     ):
         res = evaluate_pre_tool_use(
             {"tool_name": "run_command", "tool_input": {"command": cmd}},
@@ -921,7 +925,9 @@ def test_hook_guard_adversarial_bypasses_closed(
     # 8. Cross-tool cmd_value parameter injection (A1), Cwd/env escape (A2), percent-encoded URI
     #    globs (A3), gpg/showSignature & .git/modules/*/config (A4), and duplicate JSON keys
     (ws / ".git" / "modules" / "sub").mkdir(parents=True, exist_ok=True)
-    (ws / ".git" / "modules" / "sub" / "config").write_text("url = secret", encoding="utf-8")
+    (ws / ".git" / "modules" / "sub" / "config").write_text(
+        '[remote "origin"]\n\turl = secret\n', encoding="utf-8"
+    )
     for a1_to_a4_escape in (
         {
             "tool_name": "read_file",

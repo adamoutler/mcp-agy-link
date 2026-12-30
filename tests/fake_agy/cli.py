@@ -179,7 +179,7 @@ def _run_acp(
             }
         elif method == "session/set_mode":
             active_mode = str(params.get("modeId") or params.get("mode") or "default")
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"modeId": active_mode}}
         elif method == "session/prompt":
             sid = str(params.get("sessionId") or session_id)
             if prompt_delay > 0:

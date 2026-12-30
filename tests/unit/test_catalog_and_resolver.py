@@ -237,9 +237,9 @@ def test_resolve_workspace_normalization_fuzzy_and_errors(tmp_path: Path) -> Non
     assert (
         resolve_workspace("Gemini Agy Link", config, projects_dir=projects_dir) == ws_one.resolve()
     )
-    assert (
-        resolve_workspace("gemini agy lnk", config, projects_dir=projects_dir) == ws_one.resolve()
-    )
+    with pytest.raises(UnknownProjectError) as exc_typo:
+        resolve_workspace("gemini agy lnk", config, projects_dir=projects_dir)
+    assert "gemini-agy-link" in exc_typo.value.suggestions
 
     with pytest.raises(AmbiguousProjectError) as exc_amb:
         resolve_workspace("project alpha", config, projects_dir=projects_dir)
@@ -495,7 +495,7 @@ def test_resolve_conversation_precedence_ambiguity_and_mismatch(tmp_path: Path) 
     projects_dir.mkdir()
     ws_other = tmp_path / "other-ws"
     ws_other.mkdir()
-    (projects_dir / "other.json").write_text(
+    (projects_dir / "p2.json").write_text(
         json.dumps(
             {
                 "name": "other-ws",
@@ -773,8 +773,9 @@ def test_discover_projects_edge_cases_and_fuzzy_ambiguity(tmp_path: Path) -> Non
         encoding="utf-8",
     )
 
-    with pytest.raises(AmbiguousProjectError):
+    with pytest.raises(UnknownProjectError) as exc_near:
         resolve_workspace("service-alphx", config, projects_dir=projects_dir)
+    assert "service-alpha" in exc_near.value.suggestions
 
 
 def test_catalog_edge_branches_for_coverage(tmp_path: Path) -> None:
@@ -808,7 +809,7 @@ def test_catalog_edge_branches_for_coverage(tmp_path: Path) -> None:
                 "p",
                 1,
                 "2026-12-20T11:00:00Z",
-                "[not-json",
+                "",
                 "IDLE",
                 "cli",
                 "p1",

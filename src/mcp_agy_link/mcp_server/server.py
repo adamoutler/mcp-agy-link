@@ -10,7 +10,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -36,21 +36,38 @@ from mcp_agy_link.agy.catalog import (
 )
 from mcp_agy_link.agy.quota import get_quota_status
 from mcp_agy_link.assets import build_server_icons
-from mcp_agy_link.config import AppConfig, no_project_dir_path
+from mcp_agy_link.config import AppConfig, ensure_no_project_dir, no_project_dir_path
 from mcp_agy_link.logging_utils import get_logger
 from mcp_agy_link.mcp_server.formatting import format_tts_reply
 from mcp_agy_link.mcp_server.yolo_gate import (
     READ_SCOPE,
+    YOLO_SCOPE,
     YoloGateDeniedError,
+    _derive_oauth_token_family,
+    _safe_log_token,
+    build_yolo_approval_proof,
     enforce_yolo_launch_gate,
     is_yolo_visible,
+    pin_directory_stat,
     resolve_client_auth_context,
     validate_slash_command,
 )
-from mcp_agy_link.models import ClientAuthContext, ConversationRef, JobStatus, provisional_slug
+from mcp_agy_link.models import (
+    ClientAuthContext,
+    ConversationRef,
+    JobRecord,
+    JobStatus,
+    provisional_slug,
+)
 from mcp_agy_link.runner.client import RunnerClient, RunnerClientError
 from mcp_agy_link.runner.daemon import RunnerDaemon
 from mcp_agy_link.runner.spool import read_spool_events
+from mcp_agy_link.security.redactor import (
+    redact,
+    redact_unclosed_secrets,
+    redact_unclosed_secrets_async,
+    scrub_orphan_pem,
+)
 from mcp_agy_link.store.state_db import StateDB
 
 _SYSTEM_REF = ConversationRef(
@@ -58,8 +75,24 @@ _SYSTEM_REF = ConversationRef(
     title="Antigravity System",
 )
 _SAFE_CONV_UUID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_EXACT_CONV_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_ALLOWED_CANCEL_STATUSES: frozenset[str] = frozenset(
+    {
+        JobStatus.QUEUED.value,
+        JobStatus.RUNNING.value,
+        JobStatus.COMPLETED.value,
+        JobStatus.FAILED.value,
+        JobStatus.CANCELLED.value,
+        "NO_ACTIVE_TURN",
+    }
+)
+_TRUNCATED_OVERSIZED_LINE = "[TRUNCATED_OVERSIZED_LINE]"
 _MAX_TAIL_BYTES = 262_144  # 256 KiB tail window
+_MAX_STEP_PAYLOAD_CHARS = 65_536  # 64 KiB per hydrated step/turn/spool slice
 _MAX_RENDER_CHARS = 16_384
+_ASYNC_OFFLOAD_CHARS = 4096
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -291,8 +324,8 @@ CANCEL_TURN_TOOL = types.Tool(
     title="Cancel Active Antigravity / AGY Turn",
     description=(
         "Gracefully stop or abort an active or queued local Google Antigravity (agy) coding "
-        "agent turn or runnerd job via ACP session/cancel and SIGTERM (by UUID, prefix, "
-        "title, or 'latest'). Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, "
+        "agent turn or runnerd job via ACP session/cancel and SIGTERM by exact 36-character "
+        "conversation UUID. Aliases/triggers: agy, AGY, a g y, aggie, Antigravity, "
         "anti-gravity, anti gravity, agylink, my Agent, stop turn, abort runner, cancel "
         "active session."
     ),
@@ -302,10 +335,7 @@ CANCEL_TURN_TOOL = types.Tool(
             "conversation_id": {
                 "type": ["string", "null"],
                 "maxLength": 256,
-                "default": "latest",
-                "description": (
-                    "Antigravity conversation UUID, prefix, title keywords, or 'latest' (default)."
-                ),
+                "description": "Exact 36-character Antigravity conversation UUID to cancel.",
             },
             "project": {
                 "type": ["string", "null"],
@@ -321,8 +351,8 @@ CANCEL_TURN_TOOL = types.Tool(
     },
     annotations=types.ToolAnnotations(
         title="Cancel Active Antigravity / AGY Turn",
-        readOnlyHint=True,
-        destructiveHint=False,
+        readOnlyHint=False,
+        destructiveHint=True,
         idempotentHint=True,
         openWorldHint=False,
     ),
@@ -461,7 +491,82 @@ def _tool_result(
     )
 
 
-def _read_regular_tail_bounded(path: Path, max_bytes: int = _MAX_TAIL_BYTES) -> str | None:
+async def _tool_result_async(
+    lead: str,
+    ref: ConversationRef,
+    body: str | None = None,
+    *,
+    is_error: bool = False,
+) -> types.CallToolResult:
+    if (body is not None and len(body) > _ASYNC_OFFLOAD_CHARS) or len(lead) > _ASYNC_OFFLOAD_CHARS:
+        text = await asyncio.to_thread(
+            format_tts_reply,
+            lead_summary=lead,
+            ref=ref,
+            untrusted_body=body,
+        )
+    else:
+        text = format_tts_reply(lead_summary=lead, ref=ref, untrusted_body=body)
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)],
+        isError=is_error,
+    )
+
+
+def _scrub_orphan_pem(text: str) -> str:
+    """Delegate orphan PEM/PuTTY scrubbing strictly to canonical linear-time redactor."""
+    return scrub_orphan_pem(text)
+
+
+def _is_caller_authorized_for_job(job: JobRecord, auth_ctx: ClientAuthContext) -> bool:
+    """Verify exact owner client_id, grant/token_family, and YOLO scope for *job*."""
+    if not job.caller_client_id or not auth_ctx.client_id:
+        return False
+    if job.caller_client_id != auth_ctx.client_id:
+        return False
+    if job.caller_token_family != auth_ctx.token_family:
+        return False
+    return not (job.pathway == "yolo" and YOLO_SCOPE not in auth_ctx.scopes)
+
+
+def _read_regular_head_bounded(
+    path: Path,
+    max_bytes: int = 32_768,
+) -> str | None:
+    """Open *path* with O_NOFOLLOW|O_NONBLOCK, verify S_ISREG, read *max_bytes* from offset 0."""
+    if path.is_symlink():
+        return None
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw_bytes = b"".join(chunks)[:max_bytes]
+        return raw_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_regular_tail_bounded(
+    path: Path,
+    max_bytes: int = _MAX_TAIL_BYTES,
+    *,
+    scrub_orphans: bool = True,
+) -> str | None:
     """Open *path* with O_NOFOLLOW|O_NONBLOCK, verify S_ISREG, and read up to *max_bytes* tail."""
     if path.is_symlink():
         return None
@@ -475,11 +580,18 @@ def _read_regular_tail_bounded(path: Path, max_bytes: int = _MAX_TAIL_BYTES) -> 
         if not stat.S_ISREG(st.st_mode):
             return None
         partial_first = False
+        overread_tail = False
+        read_limit = max_bytes
         if st.st_size > max_bytes:
-            os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
-            partial_first = True
+            # Over-read a 4 KiB margin so trimming the partial first line keeps up to max_bytes.
+            overread_tail = True
+            margin = 4096
+            seek_pos = max(0, st.st_size - (max_bytes + margin))
+            os.lseek(fd, seek_pos, os.SEEK_SET)
+            partial_first = seek_pos > 0
+            read_limit = max_bytes + margin
         chunks: list[bytes] = []
-        remaining = max_bytes
+        remaining = read_limit
         while remaining > 0:
             chunk = os.read(fd, min(remaining, 65536))
             if not chunk:
@@ -487,9 +599,22 @@ def _read_regular_tail_bounded(path: Path, max_bytes: int = _MAX_TAIL_BYTES) -> 
             chunks.append(chunk)
             remaining -= len(chunk)
         decoded = b"".join(chunks).decode("utf-8", errors="replace")
-        if partial_first and "\n" in decoded:
+        truncated_line = False
+        if partial_first:
+            if "\n" not in decoded:
+                return _TRUNCATED_OVERSIZED_LINE
             decoded = decoded.split("\n", 1)[1]
-        return decoded
+            truncated_line = True
+        if overread_tail and len(decoded.encode("utf-8")) > max_bytes:
+            encoded = decoded.encode("utf-8")[-max_bytes:]
+            decoded = encoded.decode("utf-8", errors="ignore")
+            if "\n" not in decoded:
+                return _TRUNCATED_OVERSIZED_LINE
+            decoded = decoded.split("\n", 1)[1]
+            truncated_line = True
+        if truncated_line and not decoded:
+            return _TRUNCATED_OVERSIZED_LINE
+        return scrub_orphan_pem(decoded) if scrub_orphans else decoded
     except OSError:
         return None
     finally:
@@ -505,8 +630,9 @@ def _hydrate_conversation_turns(
     spooled_output: str,
 ) -> str:
     """Hydrate up to *max_turns* recent turns from transcript.jsonl, <uuid>.db, or spool."""
+    bounded_preview = fallback_preview[:_MAX_STEP_PAYLOAD_CHARS]
     if not _SAFE_CONV_UUID_RE.fullmatch(conv_uuid):
-        return fallback_preview[:_MAX_RENDER_CHARS]
+        return redact_unclosed_secrets(bounded_preview)[:_MAX_RENDER_CHARS]
 
     turns: list[str] = []
     # Source A: brain/<uuid>/.system_generated/logs/transcript.jsonl + brain/<uuid>/*.md
@@ -525,9 +651,12 @@ def _hydrate_conversation_turns(
         sys_dir = conv_dir / ".system_generated"
         logs_dir = sys_dir / "logs"
         if not sys_dir.is_symlink() and not logs_dir.is_symlink() and logs_dir.is_dir():
-            raw_jsonl = _read_regular_tail_bounded(logs_dir / "transcript.jsonl")
-            if raw_jsonl:
-                for line in raw_jsonl.splitlines():
+            raw_jsonl = _read_regular_tail_bounded(
+                logs_dir / "transcript.jsonl", scrub_orphans=False
+            )
+            if raw_jsonl and raw_jsonl != _TRUNCATED_OVERSIZED_LINE:
+                collected: list[str] = []
+                for line in reversed(raw_jsonl.splitlines()):
                     stripped = line.strip()
                     if not stripped:
                         continue
@@ -540,20 +669,33 @@ def _hydrate_conversation_turns(
                     role = str(obj.get("role") or obj.get("type") or "turn")
                     content = obj.get("text") or obj.get("content") or obj.get("message") or ""
                     if isinstance(content, str) and content.strip():
-                        turns.append(f"[{role}] {content.strip()}")
+                        redacted_content = redact_unclosed_secrets(content)
+                        bounded_content = (
+                            redacted_content[-_MAX_STEP_PAYLOAD_CHARS:]
+                            if len(redacted_content) > _MAX_STEP_PAYLOAD_CHARS
+                            else redacted_content
+                        )
+                        collected.append(f"[{role}] {bounded_content.strip()}")
+                        if len(collected) >= max_turns:
+                            break
+                if collected:
+                    collected.reverse()
+                    turns.extend(collected)
         if turns:
             break
 
         md_snippets: list[str] = []
         for md_path in sorted(conv_dir.glob("*.md"))[:3]:
-            md_text = _read_regular_tail_bounded(md_path, max_bytes=32_768)
+            md_text = _read_regular_head_bounded(md_path, max_bytes=32_768)
             if md_text and md_text.strip():
-                md_snippets.append(f"[{md_path.name}] {md_text.strip()[:2000]}")
+                md_snippets.append(
+                    f"[{md_path.name}] {redact_unclosed_secrets(md_text).strip()[:2000]}"
+                )
         if md_snippets:
             turns.extend(md_snippets)
             break
 
-    # Source B: conversations/<uuid>.db (read-only SQLite steps table)
+    # Source B: conversations/<uuid>.db (read-only SQLite steps table, bounded per row in SQL)
     if not turns:
         for base in app_data_dirs:
             conv_dir_db = base / "conversations"
@@ -567,40 +709,51 @@ def _hydrate_conversation_turns(
             try:
                 with contextlib.suppress(sqlite3.Error):
                     rows = conn.execute(
-                        "SELECT payload FROM steps ORDER BY idx DESC LIMIT ?",
-                        (max_turns,),
+                        "SELECT substr(payload, 1, ?) FROM steps "
+                        "WHERE payload IS NOT NULL ORDER BY idx DESC LIMIT ?",
+                        (_MAX_STEP_PAYLOAD_CHARS, max_turns),
                     ).fetchall()
                     for row in reversed(rows):
                         val = row[0]
                         if isinstance(val, str) and val.strip():
-                            turns.append(val.strip())
+                            scrubbed_step = scrub_orphan_pem(val).strip()
+                            if scrubbed_step:
+                                turns.append(scrubbed_step)
             finally:
                 conn.close()
             if turns:
                 break
 
     if spooled_output.strip():
-        turns.append(f"[live_spool] {spooled_output.strip()}")
+        redacted_spool = redact_unclosed_secrets(spooled_output)
+        bounded_spool = (
+            redacted_spool[-_MAX_STEP_PAYLOAD_CHARS:]
+            if len(redacted_spool) > _MAX_STEP_PAYLOAD_CHARS
+            else redacted_spool
+        )
+        turns.append(f"[live_spool] {bounded_spool.strip()}")
 
-    if not turns and fallback_preview.strip():
-        turns.append(fallback_preview.strip())
+    if not turns and bounded_preview.strip():
+        turns.append(scrub_orphan_pem(bounded_preview).strip())
 
     selected = turns[-max_turns:] if turns else ["No recorded turns yet."]
-    return "\n\n".join(selected)[:_MAX_RENDER_CHARS]
+    return redact_unclosed_secrets("\n\n".join(selected))[:_MAX_RENDER_CHARS]
 
 
-def _render_dispatch_result(
+def _prepare_dispatch_reply(
     payload: dict[str, Any],
     *,
     fallback_title: str,
-) -> types.CallToolResult:
+) -> tuple[str, ConversationRef, str, bool]:
     if not payload.get("ok", False):
-        err = str(payload.get("error") or payload.get("error_message") or "Runner dispatch failed.")
-        return _tool_result(
-            f"Antigravity turn failed to start. {err}",
+        err = redact(
+            str(payload.get("error") or payload.get("error_message") or "Runner dispatch failed.")
+        )
+        return (
+            "Antigravity turn failed to start. See the spotlighted error details below.",
             _SYSTEM_REF,
             err,
-            is_error=True,
+            True,
         )
 
     status = str(payload.get("status") or JobStatus.RUNNING.value)
@@ -611,43 +764,98 @@ def _render_dispatch_result(
     err_msg = payload.get("error_message")
 
     if status == JobStatus.COMPLETED.value:
-        lead = body.strip()[:280] if body.strip() else f"Completed Antigravity turn in {title}."
-        return _tool_result(lead, ref, body or "Turn completed with no text output.")
+        return (
+            "Completed Antigravity turn.",
+            ref,
+            body or "Turn completed with no text output.",
+            False,
+        )
     if status == JobStatus.QUEUED.value:
-        return _tool_result(
+        return (
             "Queued Antigravity turn waiting for model quota. "
             "Use get_conversation or cancel_turn to inspect or abort it.",
             ref,
             f"status={status} job_id={payload.get('job_id')}",
+            False,
         )
     if status == JobStatus.RUNNING.value:
-        return _tool_result(
+        return (
             "Antigravity turn is actively running in the background. "
             "Call get_conversation to check progress or cancel_turn to stop it.",
             ref,
             body or f"status={status} job_id={payload.get('job_id')}",
+            False,
         )
     if status == JobStatus.CANCELLED.value:
-        return _tool_result(
+        return (
             "Antigravity turn was cancelled cleanly.",
             ref,
             body or "Turn cancelled.",
+            False,
         )
-    fail_detail = str(err_msg or "Turn failed.")
+    fail_detail = redact(str(err_msg or "Turn failed."))
     if "already locked" in fail_detail or "presence lock held" in fail_detail:
-        return _tool_result(
-            f"Could not submit message because {ref.title} is locked by another Antigravity "
+        return (
+            "Could not submit message because the conversation is locked by another Antigravity "
             "session. Omit conversation_id to start a new chat, or close it in Antigravity first.",
             ref,
             f"{fail_detail}\n{body}".strip(),
-            is_error=True,
+            True,
         )
-    return _tool_result(
-        f"Antigravity turn failed during execution. {fail_detail}",
+    return (
+        "Antigravity turn failed during execution. See the spotlighted error details below.",
         ref,
         f"{fail_detail}\n{body}".strip(),
-        is_error=True,
+        True,
     )
+
+
+def _render_dispatch_result(
+    payload: dict[str, Any],
+    *,
+    fallback_title: str,
+) -> types.CallToolResult:
+    lead, ref, body_text, is_err = _prepare_dispatch_reply(payload, fallback_title=fallback_title)
+    return _tool_result(lead, ref, body_text, is_error=is_err)
+
+
+async def _render_dispatch_result_async(
+    payload: dict[str, Any],
+    *,
+    fallback_title: str,
+) -> types.CallToolResult:
+    resp_len = len(payload["response_text"]) if isinstance(payload.get("response_text"), str) else 0
+    title_len = len(payload["title"]) if isinstance(payload.get("title"), str) else 0
+    err_len = len(payload["error_message"]) if isinstance(payload.get("error_message"), str) else 0
+    if resp_len + title_len + err_len > _ASYNC_OFFLOAD_CHARS:
+        lead, ref, body_text, is_err = await asyncio.to_thread(
+            _prepare_dispatch_reply, payload, fallback_title=fallback_title
+        )
+    else:
+        lead, ref, body_text, is_err = _prepare_dispatch_reply(
+            payload, fallback_title=fallback_title
+        )
+    return await _tool_result_async(lead, ref, body_text, is_error=is_err)
+
+
+def _canonicalize_target_project(
+    target: ExistingConversationTarget | NewConversationTarget,
+    raw_project: str | None,
+) -> str | None:
+    """Return canonical project identifier for runnerd without raw fuzzy/whitespace drift."""
+    if target.project_id == OUTSIDE_OF_PROJECT_ID:
+        return OUTSIDE_OF_PROJECT_ID
+    if raw_project is None:
+        return None
+    if (
+        isinstance(target, NewConversationTarget)
+        and target.project_id == DEFAULT_CLI_PROJECT_ID
+        and target.project_name
+    ):
+        return target.project_name
+    if target.project_id:
+        return target.project_id
+    return None
 
 
 def create_mcp_server(
@@ -661,6 +869,7 @@ def create_mcp_server(
     projects_dir: Path | None = None,
     default_auth_ctx: ClientAuthContext | None = None,
     public_issuer: str | None = None,
+    token_revalidator: Callable[[str], Awaitable[Any]] | None = None,
 ) -> Server[object, object]:
     """Create the 7-tool MCP lowlevel Server instance."""
     server: Server[object, object] = Server(
@@ -672,8 +881,9 @@ def create_mcp_server(
             logo_url=config.logo_url,
         ),
     )
-    cli_home = app_data_dir or (Path.home() / ".gemini" / "antigravity-cli")
-    desk_home = desktop_data_dir or (Path.home() / ".gemini" / "antigravity")
+    eff_home = config.home_dir if config.home_dir is not None else Path.home()
+    cli_home = app_data_dir or (eff_home / ".gemini" / "antigravity-cli")
+    desk_home = desktop_data_dir or (eff_home / ".gemini" / "antigravity")
     cli_db_path = cli_home / "conversation_summaries.db"
     desktop_db_path = desk_home / "conversation_summaries.db"
 
@@ -683,6 +893,22 @@ def create_mcp_server(
             return ctx.session, ctx.request_id
         except LookupError:
             return None, None
+
+    def _current_http_bearer_token() -> str | None:
+        try:
+            req_obj = server.request_context.request
+        except LookupError:
+            return None
+        if req_obj is None:
+            return None
+        headers = getattr(req_obj, "headers", None)
+        if headers is None:
+            return None
+        auth_hdr = str(headers.get("authorization", ""))
+        if auth_hdr.lower().startswith("bearer "):
+            tok = auth_hdr[7:].strip()
+            return tok or None
+        return None
 
     @contextlib.contextmanager
     def _borrow_state_db() -> Any:
@@ -697,7 +923,9 @@ def create_mcp_server(
 
     @server.list_tools()  # type: ignore[no-untyped-call, untyped-decorator]
     async def handle_list_tools() -> list[types.Tool]:
-        auth_ctx = resolve_client_auth_context(config, server=server, fallback=default_auth_ctx)
+        auth_ctx = resolve_client_auth_context(
+            config, server=server, fallback=default_auth_ctx, state_db=state_db
+        )
         if READ_SCOPE not in auth_ctx.scopes:
             return []
         tools: list[types.Tool] = [SEND_MSG_TOOL]
@@ -720,16 +948,24 @@ def create_mcp_server(
         arguments: dict[str, Any] | None,
     ) -> types.CallToolResult:
         args = arguments or {}
-        auth_ctx = resolve_client_auth_context(config, server=server, fallback=default_auth_ctx)
+        auth_ctx = resolve_client_auth_context(
+            config, server=server, fallback=default_auth_ctx, state_db=state_db
+        )
+        log_tool = _safe_log_token(name)
+        log_cid = _safe_log_token(auth_ctx.client_id)
         logger.info(
-            "mcp.tool.call tool=%s client_id=%s project=%r conversation_id=%r",
-            name,
-            auth_ctx.client_id,
-            args.get("project"),
-            args.get("conversation_id"),
+            "mcp.tool.call tool=%r client_id=%r project=%r conversation_id=%r",
+            log_tool,
+            log_cid,
+            _safe_log_token(str(args["project"])) if args.get("project") is not None else None,
+            (
+                _safe_log_token(str(args["conversation_id"]))
+                if args.get("conversation_id") is not None
+                else None
+            ),
         )
         if READ_SCOPE not in auth_ctx.scopes:
-            logger.warning("mcp.tool.denied_scope tool=%s client_id=%s", name, auth_ctx.client_id)
+            logger.warning("mcp.tool.denied_scope tool=%r client_id=%r", log_tool, log_cid)
             return _tool_result(
                 "Access denied because client lacks the required agy:read scope.",
                 _SYSTEM_REF,
@@ -742,9 +978,9 @@ def create_mcp_server(
                 msg = str(args.get("message") or "")
                 if not msg.strip():
                     logger.info(
-                        "mcp.tool.rejected_empty_message tool=%s conversation_id=%r",
-                        name,
-                        args.get("conversation_id"),
+                        "mcp.tool.rejected_empty_message tool=%r conversation_id=%r",
+                        log_tool,
+                        _safe_log_token(str(args.get("conversation_id") or "")),
                     )
                     return _tool_result(
                         "Message cannot be empty.",
@@ -766,23 +1002,40 @@ def create_mcp_server(
                         desktop_db_path=desktop_db_path,
                         state_db=sdb,
                         projects_dir=projects_dir,
+                        pathway="low",
                     )
                 pinned_conv = (
                     target.ref.uuid if isinstance(target, ExistingConversationTarget) else None
                 )
+                pinned_project = _canonicalize_target_project(target, project)
+                pinned_ws = (
+                    no_project_dir_path(config, pathway="low")
+                    if target.project_id == OUTSIDE_OF_PROJECT_ID
+                    else target.workspace_root
+                )
                 payload = await runner_client.dispatch_turn(
                     message=msg,
                     pathway="low",
-                    project=project,
+                    project=pinned_project,
                     conversation_id=pinned_conv,
                     wait_seconds=wait_s,
                     when_quota_ready=when_ready,
+                    pinned_workspace_root=str(pinned_ws.resolve()),
+                    pinned_project_id=target.project_id,
+                    caller_client_id=auth_ctx.client_id,
+                    caller_token_family=auth_ctx.token_family,
                 )
-                return _render_dispatch_result(payload, fallback_title=provisional_slug(msg))
+                return await _render_dispatch_result_async(
+                    payload, fallback_title=provisional_slug(msg)
+                )
 
             if name == "send_msg_yolo":
                 # 1. Fail-closed config & scope check BEFORE target resolution or elicitation
                 if not config.allow_yolo or not is_yolo_visible(config, auth_ctx):
+                    logger.warning(
+                        "mcp.yolo.denied reason=precheck_disabled_or_scope client_id=%r",
+                        log_cid,
+                    )
                     raise YoloGateDeniedError(
                         "send_msg_yolo is disabled (--no-yolo) or client lacks 'agy:yolo' scope."
                     )
@@ -794,16 +1047,28 @@ def create_mcp_server(
                         "Provide a non-empty message string.",
                         is_error=True,
                     )
-                clean_slash = validate_slash_command(
-                    str(args["slash_command"]) if args.get("slash_command") is not None else None
-                )
                 enable_browser = bool(args.get("enable_browser", False))
+                try:
+                    clean_slash = validate_slash_command(
+                        (
+                            str(args["slash_command"])
+                            if args.get("slash_command") is not None
+                            else None
+                        ),
+                        enable_browser=enable_browser,
+                    )
+                except YoloGateDeniedError:
+                    logger.warning(
+                        "mcp.yolo.denied reason=invalid_slash_command client_id=%r",
+                        log_cid,
+                    )
+                    raise
                 project = str(args["project"]) if args.get("project") else None
                 conv_arg = str(args["conversation_id"]) if args.get("conversation_id") else None
                 wait_s = max(0, min(15, int(args.get("wait_seconds", config.wait_seconds))))
                 when_ready = bool(args.get("when_quota_ready", False))
 
-                # 2. Resolve workspace & conversation BEFORE elicitation (prevents spoofing/TOCTOU)
+                # 2. Resolve & pin workspace/conversation BEFORE elicitation (no TOCTOU)
                 with _borrow_state_db() as sdb:
                     target = resolve_conversation(
                         conv_arg,
@@ -814,32 +1079,34 @@ def create_mcp_server(
                         desktop_db_path=desktop_db_path,
                         state_db=sdb,
                         projects_dir=projects_dir,
+                        pathway="yolo",
                     )
-                if isinstance(target, ExistingConversationTarget):
-                    pinned_conv = target.ref.uuid
-                    if target.project_id == OUTSIDE_OF_PROJECT_ID:
-                        pinned_project: str | None = OUTSIDE_OF_PROJECT_ID
-                        ws_label = str(no_project_dir_path(config, pathway="yolo"))
-                    else:
-                        pinned_project = project
-                        ws_label = str(target.workspace_root)
-                    chat_label = target.ref.format_canonical()
+                pinned_conv = (
+                    target.ref.uuid if isinstance(target, ExistingConversationTarget) else None
+                )
+                pinned_project = _canonicalize_target_project(target, project)
+                pinned_project_id = target.project_id
+                log_pid = _safe_log_token(pinned_project_id)
+                if target.project_id == OUTSIDE_OF_PROJECT_ID:
+                    pinned_ws = ensure_no_project_dir(config, pathway="yolo", clean_contents=False)
                 else:
-                    pinned_conv = None
-                    if target.project_id == OUTSIDE_OF_PROJECT_ID:
-                        pinned_project = OUTSIDE_OF_PROJECT_ID
-                        ws_label = str(no_project_dir_path(config, pathway="yolo"))
-                    elif isinstance(target, NewConversationTarget) and project is not None:
-                        pinned_project = (
-                            target.project_name
-                            if (target.project_id == DEFAULT_CLI_PROJECT_ID and target.project_name)
-                            else target.project_id
-                        )
-                        ws_label = str(target.workspace_root)
-                    else:
-                        pinned_project = None
-                        ws_label = str(target.workspace_root)
-                    chat_label = "New Chat"
+                    pinned_ws = target.workspace_root
+                pinned_ws_str = str(pinned_ws.resolve())
+                pinned_stat = pin_directory_stat(Path(pinned_ws_str))
+                if pinned_stat is None:
+                    logger.warning(
+                        "mcp.yolo.denied reason=invalid_workspace_stat client_id=%r project_id=%r",
+                        log_cid,
+                        log_pid,
+                    )
+                    raise YoloGateDeniedError(
+                        "Target workspace directory does not exist or is not a safe directory."
+                    )
+                chat_label = (
+                    target.ref.format_canonical()
+                    if isinstance(target, ExistingConversationTarget)
+                    else "New Chat"
+                )
 
                 # 3. Uncached per-launch elicitation/create gate
                 session, req_id = _current_session_and_req_id()
@@ -848,14 +1115,96 @@ def create_mcp_server(
                     auth_ctx=auth_ctx,
                     session=session,
                     related_request_id=req_id,
-                    target_workspace_label=ws_label,
+                    target_workspace_label=pinned_ws_str,
                     target_chat_label=chat_label,
                     message=msg,
                     enable_browser=enable_browser,
                     slash_command=clean_slash,
+                    wait_seconds=wait_s,
+                    when_quota_ready=when_ready,
+                    pinned_project_id=pinned_project_id,
                 )
 
-                # 4. Dispatch pinned target (both conversation_id and canonical project) to runnerd
+                # 4. Revalidate token/scope/allow_yolo/inode AFTER elicitation wait
+                if not config.allow_yolo or not is_yolo_visible(config, auth_ctx):
+                    logger.warning(
+                        "mcp.yolo.denied reason=postcheck_disabled_or_scope "
+                        "client_id=%r project_id=%r",
+                        log_cid,
+                        log_pid,
+                    )
+                    raise YoloGateDeniedError(
+                        "send_msg_yolo is disabled or client scope is no longer authorized."
+                    )
+                post_stat = pin_directory_stat(Path(pinned_ws_str))
+                if post_stat is None or post_stat != pinned_stat:
+                    logger.warning(
+                        "mcp.yolo.denied reason=workspace_stat_changed client_id=%r project_id=%r",
+                        log_cid,
+                        log_pid,
+                    )
+                    raise YoloGateDeniedError(
+                        "Pinned workspace directory changed or became a symlink during approval."
+                    )
+                if token_revalidator is not None:
+                    bearer_tok = _current_http_bearer_token()
+                    if bearer_tok is not None:
+                        refreshed = await token_revalidator(bearer_tok)
+                        refreshed_fam = (
+                            _derive_oauth_token_family(refreshed, state_db=state_db)
+                            if refreshed is not None
+                            else None
+                        )
+                        if (
+                            refreshed is None
+                            or getattr(refreshed, "client_id", None) != auth_ctx.client_id
+                            or READ_SCOPE not in getattr(refreshed, "scopes", ())
+                            or YOLO_SCOPE not in getattr(refreshed, "scopes", ())
+                            or (
+                                auth_ctx.token_family is not None
+                                and refreshed_fam is not None
+                                and refreshed_fam != auth_ctx.token_family
+                            )
+                        ):
+                            logger.warning(
+                                "mcp.yolo.denied reason=token_revoked_or_downgraded "
+                                "client_id=%r project_id=%r",
+                                log_cid,
+                                log_pid,
+                            )
+                            raise YoloGateDeniedError(
+                                "Access token was revoked, expired, or downgraded "
+                                "during YOLO approval."
+                            )
+
+                with _borrow_state_db() as sdb:
+                    hmac_key = getattr(sdb, "hmac_key", None)
+                    if not isinstance(hmac_key, bytes) or len(hmac_key) < 32:
+                        logger.warning(
+                            "mcp.yolo.denied reason=missing_hmac_key client_id=%r project_id=%r",
+                            log_cid,
+                            log_pid,
+                        )
+                        raise YoloGateDeniedError(
+                            "Server HMAC key is unavailable; refusing YOLO dispatch."
+                        )
+                    approval_proof = build_yolo_approval_proof(
+                        hmac_key,
+                        message=msg,
+                        workspace_root=pinned_ws_str,
+                        st_dev=pinned_stat[0],
+                        st_ino=pinned_stat[1],
+                        conversation_id=pinned_conv,
+                        enable_browser=enable_browser,
+                        slash_command=clean_slash,
+                        caller_client_id=auth_ctx.client_id,
+                        caller_token_family=auth_ctx.token_family,
+                        pinned_project_id=pinned_project_id,
+                        when_quota_ready=when_ready,
+                        wait_seconds=wait_s,
+                    )
+
+                # 5. Dispatch pinned target (conversation_id, project, workspace_root, stat, proof)
                 payload = await runner_client.dispatch_turn(
                     message=msg,
                     pathway="yolo",
@@ -865,8 +1214,16 @@ def create_mcp_server(
                     when_quota_ready=when_ready,
                     enable_browser=enable_browser,
                     slash_command=clean_slash,
+                    pinned_workspace_root=pinned_ws_str,
+                    pinned_project_id=pinned_project_id,
+                    pinned_workspace_stat=pinned_stat,
+                    approval_proof=approval_proof,
+                    caller_client_id=auth_ctx.client_id,
+                    caller_token_family=auth_ctx.token_family,
                 )
-                return _render_dispatch_result(payload, fallback_title=provisional_slug(msg))
+                return await _render_dispatch_result_async(
+                    payload, fallback_title=provisional_slug(msg)
+                )
 
             if name == "get_conversation":
                 conv_arg = (
@@ -894,30 +1251,98 @@ def create_mcp_server(
                     )
                     active_job = sdb.find_active_or_queued_job_for_conversation(target.ref.uuid)
 
-                job_status = active_job.status.value if active_job is not None else "IDLE"
+                job_status = "IDLE"
                 spooled_text = ""
                 if active_job is not None:
-                    deadline = time.monotonic() + wait_s
-                    while job_status == JobStatus.RUNNING.value and time.monotonic() < deadline:
-                        try:
-                            polled = await runner_client.get_job(active_job.job_id)
+                    log_jid = _safe_log_token(active_job.job_id)
+                    if not _is_caller_authorized_for_job(active_job, auth_ctx):
+                        logger.warning(
+                            "mcp.tool.get_conversation_denied client_id=%r job_id=%r",
+                            log_cid,
+                            log_jid,
+                        )
+                    else:
+                        job_status = active_job.status.value
+                        caller_scopes_list = sorted(auth_ctx.scopes)
+                        transport_failed = False
+                        poll_denied = False
+                        polled_once = False
+                        deadline = time.monotonic() + wait_s
+                        while job_status == JobStatus.RUNNING.value and time.monotonic() < deadline:
+                            try:
+                                polled = await runner_client.get_job(
+                                    active_job.job_id,
+                                    caller_client_id=auth_ctx.client_id,
+                                    caller_token_family=auth_ctx.token_family,
+                                    caller_scopes=caller_scopes_list,
+                                )
+                                polled_once = True
+                            except RunnerClientError:
+                                transport_failed = True
+                                break
+                            if not polled.get("ok", False):
+                                logger.warning(
+                                    "mcp.tool.get_conversation_denied client_id=%r job_id=%r",
+                                    log_cid,
+                                    log_jid,
+                                )
+                                poll_denied = True
+                                job_status = "IDLE"
+                                spooled_text = ""
+                                break
                             job_status = str(polled.get("status") or job_status)
                             spooled_text = str(polled.get("response_text") or spooled_text)
-                        except RunnerClientError:
-                            break
-                        if job_status != JobStatus.RUNNING.value:
-                            break
-                        await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
-                    if not spooled_text:
-                        with contextlib.suppress(RunnerClientError):
-                            polled = await runner_client.get_job(active_job.job_id)
-                            job_status = str(polled.get("status") or job_status)
-                            spooled_text = str(polled.get("response_text") or "")
-                    if not spooled_text:
-                        evs = read_spool_events(config.state_dir, active_job.job_id)
-                        spooled_text = "".join(
-                            str(e.get("text", "")) for e in evs if e.get("type") == "chunk"
-                        )
+                            if job_status != JobStatus.RUNNING.value:
+                                break
+                            await asyncio.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+
+                        if not polled_once and not transport_failed and not poll_denied:
+                            try:
+                                polled = await runner_client.get_job(
+                                    active_job.job_id,
+                                    caller_client_id=auth_ctx.client_id,
+                                    caller_token_family=auth_ctx.token_family,
+                                    caller_scopes=caller_scopes_list,
+                                )
+                            except RunnerClientError:
+                                transport_failed = True
+                            else:
+                                if not polled.get("ok", False):
+                                    logger.warning(
+                                        "mcp.tool.get_conversation_denied client_id=%r job_id=%r",
+                                        log_cid,
+                                        log_jid,
+                                    )
+                                    poll_denied = True
+                                    job_status = "IDLE"
+                                    spooled_text = ""
+                                else:
+                                    job_status = str(polled.get("status") or job_status)
+                                    spooled_text = str(polled.get("response_text") or "")
+
+                        if (
+                            transport_failed
+                            and not poll_denied
+                            and not spooled_text
+                            and _is_caller_authorized_for_job(active_job, auth_ctx)
+                        ):
+                            evs = await asyncio.to_thread(
+                                read_spool_events,
+                                config.state_dir,
+                                active_job.job_id,
+                                max_bytes=_MAX_TAIL_BYTES,
+                            )
+                            joined_chunks = "".join(
+                                str(ev.get("text", ""))
+                                for ev in evs
+                                if ev.get("type") == "chunk" and ev.get("text")
+                            )
+                            redacted_chunks = await redact_unclosed_secrets_async(joined_chunks)
+                            spooled_text = (
+                                redacted_chunks[-_MAX_STEP_PAYLOAD_CHARS:]
+                                if len(redacted_chunks) > _MAX_STEP_PAYLOAD_CHARS
+                                else redacted_chunks
+                            )
 
                 # Look up summary preview from read-only catalog
                 convs = list_conversations(
@@ -932,7 +1357,8 @@ def create_mcp_server(
                     (c.preview for c in convs if c.conversation_id == target.ref.uuid),
                     "",
                 )
-                hydrated = _hydrate_conversation_turns(
+                hydrated = await asyncio.to_thread(
+                    _hydrate_conversation_turns,
                     target.ref.uuid,
                     max_turns=max_turns,
                     app_data_dirs=(cli_home, desk_home),
@@ -940,22 +1366,30 @@ def create_mcp_server(
                     spooled_output=spooled_text,
                 )
                 if job_status == JobStatus.RUNNING.value:
-                    lead = (
-                        f"Conversation {target.ref.title} is currently running. "
-                        "Showing the latest live output."
-                    )
+                    lead = "Conversation is currently running. Showing the latest live output."
                 elif job_status == JobStatus.QUEUED.value:
-                    lead = f"Conversation {target.ref.title} has a turn queued waiting for quota."
+                    lead = "Conversation has a turn queued waiting for quota."
                 else:
-                    lead = f"Retrieved the latest {max_turns} turns for {target.ref.title}."
-                return _tool_result(lead, target.ref, hydrated)
+                    lead = f"Retrieved up to {max_turns} recent conversation turns."
+                return await _tool_result_async(lead, target.ref, hydrated)
 
             if name == "cancel_turn":
-                conv_arg = (
-                    str(args["conversation_id"])
-                    if args.get("conversation_id") is not None
-                    else "latest"
-                )
+                raw_conv_arg = args.get("conversation_id")
+                conv_arg = str(raw_conv_arg).strip() if raw_conv_arg is not None else ""
+                if not conv_arg:
+                    return _tool_result(
+                        "conversation_id is required to cancel a turn.",
+                        _SYSTEM_REF,
+                        "Provide an explicit 36-character conversation UUID.",
+                        is_error=True,
+                    )
+                if conv_arg.lower() == "latest" or not _EXACT_CONV_UUID_RE.fullmatch(conv_arg):
+                    return _tool_result(
+                        "cancel_turn requires an exact 36-character conversation UUID.",
+                        _SYSTEM_REF,
+                        "Fuzzy queries and 'latest' are forbidden on cancel_turn.",
+                        is_error=True,
+                    )
                 project = str(args["project"]) if args.get("project") else None
                 with _borrow_state_db() as sdb:
                     target = cast(
@@ -971,22 +1405,48 @@ def create_mcp_server(
                             projects_dir=projects_dir,
                         ),
                     )
-                resp = await runner_client.cancel_turn(
-                    conversation_id=target.ref.uuid,
-                    project=project,
-                )
-                if not resp.get("ok", False):
-                    err = str(resp.get("error") or "Cancel failed.")
-                    return _tool_result(f"Cancel failed. {err}", target.ref, err, is_error=True)
-                st = str(resp.get("status") or "NO_ACTIVE_TURN")
-                if st == "NO_ACTIVE_TURN":
+                    active_job = sdb.find_active_or_queued_job_for_conversation(target.ref.uuid)
+                if active_job is not None and not _is_caller_authorized_for_job(
+                    active_job, auth_ctx
+                ):
                     return _tool_result(
-                        f"No active turn is running for {target.ref.title}.",
+                        "No active turn is running for this conversation.",
                         target.ref,
                         "status=NO_ACTIVE_TURN",
                     )
+                pinned_project = _canonicalize_target_project(target, project)
+                resp = await runner_client.cancel_turn(
+                    conversation_id=target.ref.uuid,
+                    project=pinned_project,
+                    caller_scopes=sorted(auth_ctx.scopes),
+                    caller_client_id=auth_ctx.client_id,
+                    caller_token_family=auth_ctx.token_family,
+                )
+                if not resp.get("ok", False):
+                    raw_err = str(resp.get("error") or "")
+                    low_err = raw_err.lower()
+                    if (
+                        "access denied" in low_err
+                        or "job not found" in low_err
+                        or "no matching active" in low_err
+                    ):
+                        return _tool_result(
+                            "No active turn is running for this conversation.",
+                            target.ref,
+                            "status=NO_ACTIVE_TURN",
+                        )
+                    err = redact(raw_err or "Cancel failed.")
+                    return _tool_result("Cancel failed.", target.ref, err, is_error=True)
+                st = str(resp.get("status") or "NO_ACTIVE_TURN")
+                if st == "NO_ACTIVE_TURN":
+                    return _tool_result(
+                        "No active turn is running for this conversation.",
+                        target.ref,
+                        "status=NO_ACTIVE_TURN",
+                    )
+                safe_st = st if st in _ALLOWED_CANCEL_STATUSES else "UPDATED"
                 return _tool_result(
-                    f"Turn status for {target.ref.title} is now {st}.",
+                    f"Turn status is now {safe_st}.",
                     target.ref,
                     f"status={st} job_id={resp.get('job_id', '')}",
                 )
@@ -999,39 +1459,56 @@ def create_mcp_server(
                 target_proj_dir = (
                     projects_dir
                     if projects_dir is not None
-                    else Path.home() / ".gemini" / "config" / "projects"
+                    else eff_home / ".gemini" / "config" / "projects"
                 )
-                projects = discover_projects(target_proj_dir, default_dir=config.default_dir)
-                with _borrow_state_db() as sdb:
-                    convs = list_conversations(
-                        config,
-                        project=project,
-                        limit=limit,
-                        cli_db_path=cli_db_path,
-                        desktop_db_path=desktop_db_path,
-                        state_db=sdb,
-                        projects_dir=projects_dir,
+
+                def _list_and_format_conversations() -> tuple[list[Any], list[Any], str]:
+                    projs = discover_projects(
+                        target_proj_dir,
+                        default_dir=config.default_dir,
+                        home_dir=config.home_dir,
+                        state_dir=config.state_dir,
+                        cache_dir=config.cache_dir,
                     )
-                proj_lines = [f"- {p.name}: {p.path}" for p in projects]
-                proj_lines.append("- Outside of Project (outside-of-project): (no workspace)")
-                proj_lines.append(
-                    f"- CLI Project (default-cli-project): {config.default_dir} (default CLI)"
-                )
-                conv_lines = [
-                    f"- {c.to_ref().format_canonical()} [{c.status}] {c.preview[:120]}"
-                    for c in convs
-                ]
-                body = (
-                    "Projects:\n"
-                    + ("\n".join(proj_lines) or "(none)")
-                    + "\n\nConversations:\n"
-                    + ("\n".join(conv_lines) or "(none)")
-                )
+                    temp_sdb = (
+                        StateDB(config.state_db_path) if config.state_db_path.exists() else None
+                    )
+                    try:
+                        convs_local = list_conversations(
+                            config,
+                            project=project,
+                            limit=limit,
+                            cli_db_path=cli_db_path,
+                            desktop_db_path=desktop_db_path,
+                            state_db=temp_sdb,
+                            projects_dir=projects_dir,
+                        )
+                    finally:
+                        if temp_sdb is not None:
+                            temp_sdb.close()
+                    p_lines = [f"- {p.name}: {p.path}" for p in projs]
+                    p_lines.append("- Outside of Project (outside-of-project): (no workspace)")
+                    p_lines.append(
+                        f"- CLI Project (default-cli-project): {config.default_dir} (default CLI)"
+                    )
+                    c_lines = [
+                        f"- {c.to_ref().format_canonical()} [{c.status}] {redact(c.preview)[:120]}"
+                        for c in convs_local
+                    ]
+                    rendered = (
+                        "Projects:\n"
+                        + ("\n".join(p_lines) or "(none)")
+                        + "\n\nConversations:\n"
+                        + ("\n".join(c_lines) or "(none)")
+                    )
+                    return projs, convs_local, rendered
+
+                projects, convs, body = await asyncio.to_thread(_list_and_format_conversations)
                 top_ref = convs[0].to_ref() if convs else _SYSTEM_REF
                 lead = (
                     f"Found {len(convs)} conversations across {len(projects)} discovered projects."
                 )
-                return _tool_result(lead, top_ref, body)
+                return await _tool_result_async(lead, top_ref, body)
 
             if name == "search_brain":
                 query = str(args.get("query") or "")
@@ -1053,13 +1530,15 @@ def create_mcp_server(
                 top_ref = hits[0].ref if hits else _SYSTEM_REF
                 hit_lines = [h.format_canonical() for h in hits]
                 lead = f"Found {len(hits)} brain matches for your search query."
-                return _tool_result(lead, top_ref, "\n\n".join(hit_lines) or "No matches found.")
+                return await _tool_result_async(
+                    lead, top_ref, "\n\n".join(hit_lines) or "No matches found."
+                )
 
             if name == "get_quota_status":
                 with _borrow_state_db() as sdb:
                     quota = await get_quota_status(sdb, agy_bin=tuple(agy_bin))
                 lines = [f"Mode: {quota.raw_mode} (cached={quota.cached})"]
-                bucket_summaries: list[str] = []
+                bucket_pcts: list[float] = []
                 for grp in quota.groups:
                     lines.append(f"Group {grp.name}:")
                     for bkt in grp.buckets:
@@ -1067,7 +1546,7 @@ def create_mcp_server(
                             f"  - {bkt.name} ({bkt.window}): {bkt.remaining_percent:.1f}% "
                             f"remaining (reset={bkt.reset_time or 'n/a'})"
                         )
-                        bucket_summaries.append(f"{bkt.name} {bkt.remaining_percent:.1f}%")
+                        bucket_pcts.append(float(bkt.remaining_percent))
                 lines.append(
                     f"Active turns: {len(quota.telemetry.active_job_ids)}, "
                     f"Queued turns: {quota.telemetry.queued_count}"
@@ -1075,46 +1554,50 @@ def create_mcp_server(
                 top_ref = (
                     quota.telemetry.active_turns[0] if quota.telemetry.active_turns else _SYSTEM_REF
                 )
-                summary_str = ", ".join(bucket_summaries[:3]) or f"mode {quota.raw_mode}"
+                if bucket_pcts:
+                    pct_summary = f" (lowest bucket {min(bucket_pcts):.1f}% remaining)"
+                else:
+                    pct_summary = ""
                 lead = (
-                    f"Antigravity quota status is {summary_str}. "
+                    f"Retrieved Antigravity quota status{pct_summary}. "
                     f"{len(quota.telemetry.active_job_ids)} active and "
                     f"{quota.telemetry.queued_count} queued turns."
                 )
                 return _tool_result(lead, top_ref, "\n".join(lines))
 
+            safe_unknown = redact(name[:256])
             return _tool_result(
-                f"Unknown tool {name}.",
+                "Unknown tool requested.",
                 _SYSTEM_REF,
-                f"Tool {name!r} is not registered.",
+                f"Tool {safe_unknown!r} is not registered.",
                 is_error=True,
             )
         except YoloGateDeniedError as exc:
             return _tool_result(
-                f"YOLO launch denied. {exc}",
+                "YOLO launch denied. See the spotlighted reason below.",
                 _SYSTEM_REF,
-                str(exc),
+                redact(str(exc)),
                 is_error=True,
             )
         except CatalogError as exc:
             return _tool_result(
-                f"Could not resolve target workspace or conversation. {exc}",
+                "Could not resolve target workspace or conversation.",
                 _SYSTEM_REF,
-                str(exc),
+                redact(str(exc)),
                 is_error=True,
             )
         except RunnerClientError as exc:
             return _tool_result(
-                f"Local Antigravity runner daemon is unavailable. {exc}",
+                "Local Antigravity runner daemon is unavailable.",
                 _SYSTEM_REF,
-                str(exc),
+                redact(str(exc)),
                 is_error=True,
             )
         except ValueError as exc:
             return _tool_result(
-                f"Invalid request parameter. {exc}",
+                "Invalid request parameter.",
                 _SYSTEM_REF,
-                str(exc),
+                redact(str(exc)),
                 is_error=True,
             )
 

@@ -250,17 +250,18 @@ async def test_quota_scheduler_dispatches_on_available_quota(tmp_path: Path) -> 
         finally:
             db.list_queued_turns = orig_list  # type: ignore[method-assign]
 
-    # Cover default MCP_AGY_ALLOW_LAN_WEBHOOK env + plain int/bool scrub + HTTP non-TLS branch
+    # Cover plain int/bool scrub + HTTP non-TLS branch under explicit allow_lan=True
     target_env = resolve_and_validate_webhook_url(
         "http://home.lan/hook",
-        allow_lan=None,
-        resolver=_make_resolver(["93.184.216.34"]),
+        allow_lan=True,
+        resolver=_make_resolver(["192.168.1.101"]),
     )
-    assert target_env.pinned_url == "http://93.184.216.34:80/hook"
+    assert target_env.pinned_url == "http://192.168.1.101:80/hook"
     http_code = await send_completion_webhook(
         "http://home.lan/hook",
         {"count": 3, "flag": True},
-        resolver=_make_resolver(["93.184.216.34"]),
+        allow_lan=True,
+        resolver=_make_resolver(["192.168.1.101"]),
         transport=httpx.MockTransport(lambda req: httpx.Response(204, content=b"")),
     )
     assert http_code == 204

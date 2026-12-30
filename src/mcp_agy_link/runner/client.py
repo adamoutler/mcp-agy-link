@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ class RunnerClient:
             writer.write(encoded)
             await asyncio.wait_for(writer.drain(), timeout=self.timeout_seconds)
             raw = await asyncio.wait_for(reader.readline(), timeout=self.timeout_seconds)
-        except (OSError, TimeoutError, asyncio.LimitOverrunError) as exc:
+        except (OSError, TimeoutError, asyncio.LimitOverrunError, ValueError) as exc:
             raise RunnerClientError(f"runnerd RPC failed: {exc}") from exc
         finally:
             writer.close()
@@ -80,25 +81,56 @@ class RunnerClient:
         when_quota_ready: bool = False,
         enable_browser: bool = False,
         slash_command: str | None = None,
+        pinned_workspace_root: str | None = None,
+        pinned_project_id: str | None = None,
+        pinned_workspace_stat: tuple[int, int] | None = None,
+        approval_proof: str | None = None,
+        caller_client_id: str | None = None,
+        caller_token_family: str | None = None,
     ) -> dict[str, Any]:
         """Dispatch a turn to runnerd."""
-        return await self.request(
-            {
-                "action": "dispatch_turn",
-                "message": message,
-                "pathway": pathway,
-                "project": project,
-                "conversation_id": conversation_id,
-                "wait_seconds": wait_seconds,
-                "when_quota_ready": when_quota_ready,
-                "enable_browser": enable_browser,
-                "slash_command": slash_command,
-            }
-        )
+        payload: dict[str, Any] = {
+            "action": "dispatch_turn",
+            "message": message,
+            "pathway": pathway,
+            "project": project,
+            "conversation_id": conversation_id,
+            "wait_seconds": wait_seconds,
+            "when_quota_ready": when_quota_ready,
+            "enable_browser": enable_browser,
+            "slash_command": slash_command,
+        }
+        if pinned_workspace_root is not None:
+            payload["pinned_workspace_root"] = pinned_workspace_root
+        if pinned_project_id is not None:
+            payload["pinned_project_id"] = pinned_project_id
+        if pinned_workspace_stat is not None:
+            payload["pinned_workspace_stat"] = list(pinned_workspace_stat)
+        if approval_proof is not None:
+            payload["approval_proof"] = approval_proof
+        if caller_client_id is not None:
+            payload["caller_client_id"] = caller_client_id
+        if caller_token_family is not None:
+            payload["caller_token_family"] = caller_token_family
+        return await self.request(payload)
 
-    async def get_job(self, job_id: str) -> dict[str, Any]:
+    async def get_job(
+        self,
+        job_id: str,
+        *,
+        caller_client_id: str | None = None,
+        caller_token_family: str | None = None,
+        caller_scopes: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         """Fetch job status and spooled output."""
-        return await self.request({"action": "get_job", "job_id": job_id})
+        payload: dict[str, Any] = {"action": "get_job", "job_id": job_id}
+        if caller_client_id is not None:
+            payload["caller_client_id"] = caller_client_id
+        if caller_token_family is not None:
+            payload["caller_token_family"] = caller_token_family
+        if caller_scopes is not None:
+            payload["caller_scopes"] = list(caller_scopes)
+        return await self.request(payload)
 
     async def cancel_turn(
         self,
@@ -106,16 +138,24 @@ class RunnerClient:
         job_id: str | None = None,
         conversation_id: str | None = None,
         project: str | None = None,
+        caller_scopes: Sequence[str] | None = None,
+        caller_client_id: str | None = None,
+        caller_token_family: str | None = None,
     ) -> dict[str, Any]:
         """Request graceful cancellation of a queued or active turn."""
-        return await self.request(
-            {
-                "action": "cancel_turn",
-                "job_id": job_id,
-                "conversation_id": conversation_id,
-                "project": project,
-            }
-        )
+        payload: dict[str, Any] = {
+            "action": "cancel_turn",
+            "job_id": job_id,
+            "conversation_id": conversation_id,
+            "project": project,
+        }
+        if caller_scopes is not None:
+            payload["caller_scopes"] = list(caller_scopes)
+        if caller_client_id is not None:
+            payload["caller_client_id"] = caller_client_id
+        if caller_token_family is not None:
+            payload["caller_token_family"] = caller_token_family
+        return await self.request(payload)
 
     async def telemetry(self) -> dict[str, Any]:
         """Fetch active runner telemetry."""

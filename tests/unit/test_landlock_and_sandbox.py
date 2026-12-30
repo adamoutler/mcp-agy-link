@@ -84,21 +84,25 @@ def test_probe_bwrap_variants() -> None:
         assert "timed out" in msg
 
 
-def test_build_seatbelt_profile() -> None:
+def test_build_seatbelt_profile(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    rw = tmp_path / "rw"
+    ws.mkdir()
+    rw.mkdir()
     spec = SandboxSpec(
-        workspace_root=Path("/ws"),
-        read_paths=(Path("/ws"),),
-        write_paths=(Path("/tmp"),),
+        workspace_root=ws,
+        read_paths=(ws,),
+        write_paths=(rw,),
         allow_network=False,
     )
     prof = build_seatbelt_profile(spec)
     assert "(deny default)" in prof
     assert "(deny network*)" in prof
-    assert '(allow file-read* (subpath "/ws"))' in prof
-    assert '(allow file-read* file-write* (subpath "/tmp"))' in prof
+    assert f'(allow file-read* (subpath "{ws}"))' in prof
+    assert f'(allow file-read* file-write* (subpath "{rw}"))' in prof
 
     spec_net = SandboxSpec(
-        workspace_root=Path("/ws"),
+        workspace_root=ws,
         read_paths=(),
         write_paths=(),
         allow_network=True,
@@ -469,7 +473,7 @@ def test_fake_agy_acp_under_real_landlock(tmp_path: Path) -> None:
         write_paths=(prep_db, prep_wal, prep_dir / "acp-logs"),
     )
     bwrap_argv = build_bwrap_argv(nonsym_spec, ["agy", "acp"])
-    assert bwrap_argv[0] == "bwrap"
+    assert Path(bwrap_argv[0]).name == "bwrap"
     assert "--die-with-parent" in bwrap_argv
     assert "--unshare-net" in bwrap_argv
     assert bwrap_argv[-3:] == ["--", "agy", "acp"]

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-agy-link"
-version = "0.1.0"
+version = "0.2.0"
 description = "Auditable pure-Python MCP server and local async supervisor bridging remote/local AI clients to Google Antigravity."
 readme = "README.md"
 license = "MIT"

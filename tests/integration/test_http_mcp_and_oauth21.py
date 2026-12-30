@@ -360,6 +360,21 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                         in auth_get.headers["content-security-policy"]
                     )
                     assert auth_get.headers["referrer-policy"] == "same-origin"
+                    # Re-fetch consent page after failed POSTs cleared the single-use CSRF cookie
+                    auth_get_2 = await tls_client.get(
+                        "/oauth/authorize",
+                        params={
+                            "response_type": "code",
+                            "client_id": client_id,
+                            "redirect_uri": redir_target,
+                            "code_challenge": challenge,
+                            "code_challenge_method": "S256",
+                            "state": big_state,
+                            "resource": "https://agy.hackedyour.info/mcp",
+                        },
+                    )
+                    assert auth_get_2.status_code == 200
+                    csrf_tok = _extract_csrf_token(auth_get_2.text)
                     auth_post = await tls_client.post(
                         "/oauth/authorize",
                         headers={
@@ -561,15 +576,22 @@ async def test_full_gemini_oauth21_persistent_linking_and_streamable_http_mcp(
                         )
                     ).status_code == 400
 
-                    # AGY-02: Scope mismatch on existing Mcp-Session-Id is rejected with 403
+                    # AGY-02: Same-grant scope mismatch on existing Mcp-Session-Id -> 403
                     ro_access = "ro-mismatch-test-token"
+                    row_gid = daemon.state_db._conn.execute(
+                        "SELECT grant_id FROM oauth_tokens WHERE client_id = ? LIMIT 1",
+                        (client_id,),
+                    ).fetchone()
+                    same_grant_id = (
+                        str(row_gid[0]) if row_gid and row_gid[0] else "grant-ro-mismatch"
+                    )
                     daemon.state_db.store_oauth_token_digest(
                         token_digest=hash_token(ro_access, key=daemon.state_db.hmac_key),
                         client_id=client_id,
                         scopes="agy:read",
                         token_type="access",
                         resource_aud="https://agy.hackedyour.info/mcp",
-                        grant_id="grant-ro-mismatch",
+                        grant_id=same_grant_id,
                         expires_at="2099-01-01T00:00:00+00:00",
                     )
                     mismatch_res = await tls_client.post(
@@ -638,7 +660,17 @@ async def test_oauth21_adversarial_security_boundaries_and_cimd_ssrf(
         "http://localhost:3000/callback",
         "http://127.0.0.1:8080/cb",
     ]
-    assert len(validate_redirect_uri_list(valid_extra)) == 5
+    assert (
+        len(
+            validate_redirect_uri_list(
+                valid_extra,
+                allowed_redirect_origins=("https://webui.example.com",),
+            )
+        )
+        == 5
+    )
+    with pytest.raises(OAuthFlowError):
+        validate_redirect_uri("https://webui.example.com/api/v1/auths/oauth/callback")
     for bad_uri in [
         " https://claude.ai/api/mcp/auth_callback ",
         "https://claude.ai/api/mcp/auth_callback#frag",
@@ -875,6 +907,19 @@ async def test_oauth21_adversarial_security_boundaries_and_cimd_ssrf(
                 assert bad_aud.status_code == 400
 
                 # Approve CIMD client, test wrong code_verifier, then succeed & test CLI auth revoke
+                ok_approve_get = await cl.get(
+                    "/oauth/authorize",
+                    params={
+                        "response_type": "code",
+                        "client_id": cimd_url,
+                        "redirect_uri": redir,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "state": state_1450,
+                    },
+                )
+                assert ok_approve_get.status_code == 200
+                csrf_1450 = _extract_csrf_token(ok_approve_get.text)
                 approve = await cl.post(
                     "/oauth/authorize",
                     headers={"Origin": "https://agy.example.com"},
@@ -1057,7 +1102,8 @@ async def test_http_oauth_and_statedb_exhaustive_branch_matrix(
         mdb.create_pairing_session(session_id="old-exp", code_digest="d2", expires_at=past_iso)
         assert mdb.has_active_pairing_session() is False
         assert mdb.verify_and_consume_any_pairing_code("ANY") is False
-        assert mdb.revoke_oauth_client("--all") == 1
+        assert mdb.revoke_oauth_client("--all") == 0
+        assert mdb.revoke_all_oauth_clients() == 1
 
     # 3. Direct AgyOAuthProvider & validate_redirect_uri / fetch_cimd_client edge branches
     with pytest.raises(OAuthFlowError):

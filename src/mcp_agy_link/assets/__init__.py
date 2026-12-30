@@ -74,9 +74,9 @@ def build_server_icons(
     """Build SEP-973 MCP ``Implementation.icons`` descriptors for stdio and HTTP transports.
 
     When an external CSP-approved ``logo_url`` (such as ``https://storage.googleapis.com/...``)
-    is configured, it is placed first so Google Gemini Web UI (``gemini.google.com``) renders it
-    under its strict ``img-src https://*.googleapis.com ... data:`` Content-Security-Policy,
-    followed by inline ``data:`` URIs and same-origin icon endpoints.
+    is configured, it is placed first and same-origin ``public_issuer`` URLs are omitted so
+    clients like Google Gemini Web UI (``gemini.google.com``) never select a CSP-blocked
+    ``https://<fqdn>/icon.svg`` fallback under ``img-src https://*.googleapis.com ... data:``.
     """
     icons: list[types.Icon] = []
     if logo_url:
@@ -87,7 +87,7 @@ def build_server_icons(
             types.Icon(src=icon_png64_data_uri(), mimeType="image/png", sizes=["64x64"]),
         ]
     )
-    if public_issuer:
+    if public_issuer and not logo_url:
         base = public_issuer.rstrip("/")
         icons.extend(
             [

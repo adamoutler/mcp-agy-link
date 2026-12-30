@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
+import threading
+import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,7 +19,19 @@ from pathlib import Path
 
 import httpx
 
+from mcp_agy_link.agy.locks import _has_symlink_ancestor, _verify_trusted_ancestor_chain
 from mcp_agy_link.logging_utils import get_logger
+from mcp_agy_link.security.redactor import (
+    _ANSI_ESCAPE_RE,
+    has_ansi_escape,
+    redact_unclosed_secrets,
+)
+from mcp_agy_link.security.spotlight import (
+    _SPOOFED_NONCE_COMMENT_RE,
+    _SPOOFED_TAG_RE,
+    _neutralize_tag,
+    _strip_invisibles,
+)
 
 logger = get_logger(__name__)
 
@@ -24,13 +40,241 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+DEFAULT_CLI_PROJECT_ID = "default-cli-project"
 OUTSIDE_OF_PROJECT_ID = "outside-of-project"
+_RESERVED_NAMED_PROJECT_IDS_LOWER: frozenset[str] = frozenset(
+    {DEFAULT_CLI_PROJECT_ID, OUTSIDE_OF_PROJECT_ID, ".", ".."}
+)
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_CLI_SERVER_BYTES = 16_384
+_MAX_DAEMON_RESP_BYTES = 256 * 1024
 _MAX_PROTO_BYTES = 4 * 1024 * 1024
 _MAX_PROTO_FIELDS = 10_000
+_MAX_TITLE_CHARS = 200
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _sanitize_conv_text(raw: str, *, max_len: int = _MAX_TITLE_CHARS) -> str:
+    redacted = redact_unclosed_secrets(raw)
+    no_ansi = _ANSI_ESCAPE_RE.sub(" ", redacted) if has_ansi_escape(redacted) else redacted
+    no_invis = _strip_invisibles(no_ansi)
+    cleaned = _CTRL_RE.sub(" ", no_invis).strip()
+    neutralized = _SPOOFED_TAG_RE.sub(_neutralize_tag, cleaned)
+    return _SPOOFED_NONCE_COMMENT_RE.sub("&lt;!-- nonce=", neutralized)[:max_len]
+
+
+def _safe_log_field(
+    value: str | None,
+    *,
+    default: str = "default-cli-project",
+    max_len: int = 128,
+) -> str:
+    raw = value if value is not None and value != "" else default
+    cleaned = _sanitize_conv_text(raw, max_len=max_len)
+    return cleaned if cleaned else default
+
+
+def _pid_owns_socket_inodes(expected_pid: int, matched_inodes: set[str]) -> bool:
+    """Verify *expected_pid* is alive, != self, and owns ALL listening socket inodes."""
+    if expected_pid == os.getpid():
+        raise ConversationServiceSecurityError(
+            f"Refusing self-SSRF loopback listener owned by current process (pid={expected_pid})."
+        )
+    fd_dir = Path(f"/proc/{expected_pid}/fd")
+    try:
+        entries = list(os.scandir(fd_dir))
+    except FileNotFoundError:
+        return False
+    except PermissionError as exc:
+        raise ConversationServiceSecurityError(
+            f"Cannot inspect /proc/{expected_pid}/fd for loopback listener binding."
+        ) from exc
+    except OSError:
+        return False
+
+    if not matched_inodes or any(not ino or ino == "0" for ino in matched_inodes):
+        raise ConversationServiceSecurityError(
+            f"Loopback listener socket inode missing for pid={expected_pid} verification."
+        )
+    targets = {f"socket:[{ino}]" for ino in matched_inodes}
+    owned: set[str] = set()
+    for entry in entries:
+        try:
+            link_target = os.readlink(entry.path)
+        except OSError:
+            continue
+        if link_target.startswith("socket:["):
+            owned.add(link_target)
+    if targets.issubset(owned):
+        return True
+    raise ConversationServiceSecurityError(
+        f"Loopback listener socket is not owned by expected daemon pid={expected_pid}."
+    )
+
+
+def _verify_loopback_listener_uid(
+    port: int,
+    expected_uid: int,
+    *,
+    expected_pid: int | None = None,
+    require_pid: bool = False,
+) -> bool:
+    """Verify IPv4 loopback listener UID (and required/optional PID) on Linux; fail closed.
+
+    Matches strictly IPv4 loopback sockets (``127.0.0.1`` or IPv4-mapped ``::ffff:127.0.0.1``)
+    because ``CliServerEndpoint`` connects exclusively to ``http://127.0.0.1:<port>``.
+    """
+    if require_pid and (type(expected_pid) is not int or expected_pid <= 1):
+        return False
+    proc_tcp = Path("/proc/net/tcp")
+    proc_tcp6 = Path("/proc/net/tcp6")
+    if not proc_tcp.exists():
+        return False
+
+    port_hex = f"{port:04X}"
+    v4_strict = {f"0100007F:{port_hex}"}
+    v4_wildcard = {f"00000000:{port_hex}"}
+    v6_strict = {f"0000000000000000FFFF00000100007F:{port_hex}"}
+    v6_wildcard = {f"00000000000000000000000000000000:{port_hex}"}
+
+    found_listener = False
+    matched_inodes: set[str] = set()
+
+    try:
+        tcp_text = proc_tcp.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+
+    tables: list[tuple[Path, str, set[str], set[str]]] = [
+        (proc_tcp, tcp_text, v4_strict, v4_wildcard)
+    ]
+    if proc_tcp6.exists():
+        try:
+            tcp6_text = proc_tcp6.read_text(encoding="ascii", errors="replace")
+        except FileNotFoundError:
+            tcp6_text = ""
+        except OSError:
+            return False
+        if tcp6_text:
+            tables.append((proc_tcp6, tcp6_text, v6_strict, v6_wildcard))
+
+    for proc_file, text, strict_targets, wildcard_targets in tables:
+        for line in text.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            local_addr, state, uid_str = parts[1].upper(), parts[3].upper(), parts[7]
+            if state != "0A":
+                continue
+            is_strict = local_addr in strict_targets
+            is_wild = local_addr in wildcard_targets
+            if not (is_strict or is_wild):
+                continue
+            try:
+                sock_uid = int(uid_str)
+            except ValueError as exc:
+                raise ConversationServiceSecurityError(
+                    f"Unparseable UID for loopback port {port} in {proc_file}."
+                ) from exc
+            if sock_uid != expected_uid:
+                raise ConversationServiceSecurityError(
+                    f"Loopback port {port} owned by uid={sock_uid}, expected {expected_uid}."
+                )
+            inode_tok = parts[9] if (len(parts) >= 10 and parts[9].isdigit()) else "0"
+            matched_inodes.add(inode_tok)
+            if is_strict:
+                found_listener = True
+
+    if not found_listener:
+        return False
+    if expected_pid is not None:
+        return _pid_owns_socket_inodes(expected_pid, matched_inodes)
+    return True
+
+
+async def _post_json_bounded_async(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: bytes,
+) -> int:
+    async with client.stream("POST", url, headers=headers, content=payload) as resp:
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > _MAX_DAEMON_RESP_BYTES:
+                raise httpx.ReadError("Daemon response exceeded maximum size")
+        return resp.status_code
+
+
+def _post_json_bounded_sync(
+    client: httpx.Client,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: bytes,
+    total_timeout_seconds: float = 5.0,
+) -> int:
+    if (
+        isinstance(total_timeout_seconds, bool)
+        or not math.isfinite(total_timeout_seconds)
+        or total_timeout_seconds <= 0
+    ):
+        raise ValueError(
+            f"total_timeout_seconds must be a finite positive number, got {total_timeout_seconds!r}"
+        )
+    deadline = time.monotonic() + total_timeout_seconds
+    read_step = max(0.01, min(0.5, total_timeout_seconds))
+    req_timeout = httpx.Timeout(
+        connect=min(1.0, total_timeout_seconds),
+        read=read_step,
+        write=min(1.5, total_timeout_seconds),
+        pool=min(1.0, total_timeout_seconds),
+    )
+    result_box: list[int] = []
+    err_box: list[BaseException] = []
+    done_event = threading.Event()
+    cancel_flag = threading.Event()
+
+    def _run_request() -> None:
+        try:
+            with client.stream(
+                "POST", url, headers=headers, content=payload, timeout=req_timeout
+            ) as resp:
+                if cancel_flag.is_set() or time.monotonic() > deadline:
+                    raise httpx.ReadTimeout(
+                        "Daemon response headers exceeded total wall-clock deadline"
+                    )
+                total = 0
+                for chunk in resp.iter_bytes():
+                    if cancel_flag.is_set() or time.monotonic() > deadline:
+                        raise httpx.ReadTimeout(
+                            "Daemon response exceeded total wall-clock deadline"
+                        )
+                    total += len(chunk)
+                    if total > _MAX_DAEMON_RESP_BYTES:
+                        raise httpx.ReadError("Daemon response exceeded maximum size")
+                result_box.append(resp.status_code)
+        except BaseException as exc:
+            err_box.append(exc)
+        finally:
+            done_event.set()
+
+    worker = threading.Thread(target=_run_request, name="conv-service-bounded-post", daemon=True)
+    worker.start()
+    if not done_event.wait(timeout=total_timeout_seconds):
+        cancel_flag.set()
+        with contextlib.suppress(Exception):
+            client.close()
+        worker.join(timeout=0.05)
+        raise httpx.ReadTimeout("Daemon response exceeded total wall-clock deadline")
+    if err_box:
+        raise err_box[0]
+    return result_box[0]
 
 
 class ConversationServiceSecurityError(PermissionError):
@@ -43,6 +287,7 @@ class CliServerEndpoint:
 
     port: int
     csrf_token: str
+    pid: int | None = None
 
     @property
     def root_url(self) -> str:
@@ -79,35 +324,82 @@ def load_cli_server_endpoint(
     """
     base = app_data_dir if app_data_dir is not None else Path.home() / ".gemini" / "antigravity-cli"
     daemon_dir = base / "daemon"
-    try:
-        dir_st = os.lstat(daemon_dir)
-    except FileNotFoundError:
-        return None
-
     uid = os.geteuid() if expected_uid is None else expected_uid
-    if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+    if _has_symlink_ancestor(daemon_dir):
         raise ConversationServiceSecurityError(
-            "Refusing symlinked or non-directory Antigravity daemon path."
+            "Refusing symlinked Antigravity daemon ancestor path."
         )
-    if dir_st.st_uid != uid:
-        raise ConversationServiceSecurityError(
-            f"Antigravity daemon directory owned by uid={dir_st.st_uid}, expected {uid}."
-        )
-    if (dir_st.st_mode & 0o022) != 0:
-        raise ConversationServiceSecurityError(
-            "Antigravity daemon directory is group- or world-writable."
-        )
-
-    meta_path = daemon_dir / "cli-server.json"
-    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
     try:
-        fd = os.open(meta_path, flags)
+        _verify_trusted_ancestor_chain(base, expected_uid=uid, require_strict_leaf=True)
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise ConversationServiceSecurityError(
-            f"Refusing unsafe cli-server.json open (errno={exc.errno})."
+            f"Refusing unsafe Antigravity app_data_dir ancestor chain: {exc}"
         ) from exc
+
+    try:
+        base_fd = os.open(base, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConversationServiceSecurityError(
+            f"Refusing unsafe Antigravity app_data_dir (errno={exc.errno})."
+        ) from exc
+
+    try:
+        base_st = os.fstat(base_fd)
+        if not stat.S_ISDIR(base_st.st_mode):
+            raise ConversationServiceSecurityError("Antigravity app_data_dir is not a directory.")
+        if base_st.st_uid != uid:
+            raise ConversationServiceSecurityError(
+                f"Antigravity app_data_dir owned by uid={base_st.st_uid}, expected {uid}."
+            )
+        if (base_st.st_mode & 0o022) != 0:
+            raise ConversationServiceSecurityError(
+                "Antigravity app_data_dir is group- or world-writable."
+            )
+        try:
+            dir_fd = os.open(
+                "daemon",
+                os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+                dir_fd=base_fd,
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ConversationServiceSecurityError(
+                f"Refusing unsafe Antigravity daemon path (errno={exc.errno})."
+            ) from exc
+    finally:
+        os.close(base_fd)
+
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise ConversationServiceSecurityError(
+                "Refusing non-directory Antigravity daemon path."
+            )
+        if dir_st.st_uid != uid:
+            raise ConversationServiceSecurityError(
+                f"Antigravity daemon directory owned by uid={dir_st.st_uid}, expected {uid}."
+            )
+        if (dir_st.st_mode & 0o022) != 0:
+            raise ConversationServiceSecurityError(
+                "Antigravity daemon directory is group- or world-writable."
+            )
+
+        flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+        try:
+            fd = os.open("cli-server.json", flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ConversationServiceSecurityError(
+                f"Refusing unsafe cli-server.json open (errno={exc.errno})."
+            ) from exc
+    finally:
+        os.close(dir_fd)
 
     try:
         st = os.fstat(fd)
@@ -117,6 +409,8 @@ def load_cli_server_endpoint(
             raise ConversationServiceSecurityError(
                 f"cli-server.json owned by uid={st.st_uid}, expected {uid}."
             )
+        if st.st_nlink != 1:
+            raise ConversationServiceSecurityError("cli-server.json must not be hardlinked.")
         if (st.st_mode & 0o077) != 0:
             raise ConversationServiceSecurityError(
                 "cli-server.json must not grant group or world permissions."
@@ -132,7 +426,7 @@ def load_cli_server_endpoint(
 
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ConversationServiceSecurityError("cli-server.json contains malformed JSON.") from exc
 
     if not isinstance(parsed, dict):
@@ -140,30 +434,33 @@ def load_cli_server_endpoint(
 
     port = parsed.get("port")
     csrf_token = parsed.get("csrfToken")
-    if (
-        not isinstance(port, int)
-        or isinstance(port, bool)
-        or not (1024 <= port <= 65535)
-        or port in forbidden_ports
-    ):
+    daemon_pid: int | None = None
+    if "pid" in parsed:
+        raw_pid = parsed["pid"]
+        if type(raw_pid) is not int or raw_pid <= 1:
+            raise ConversationServiceSecurityError("cli-server.json pid is invalid.")
+        daemon_pid = raw_pid
+    if type(port) is not int or not (1024 <= port <= 65535) or port in forbidden_ports:
         raise ConversationServiceSecurityError("cli-server.json port is out of valid range.")
     if not isinstance(csrf_token, str) or not _is_printable_header_token(csrf_token):
         raise ConversationServiceSecurityError("cli-server.json csrfToken is missing or invalid.")
 
-    return CliServerEndpoint(port=port, csrf_token=csrf_token)
+    return CliServerEndpoint(port=port, csrf_token=csrf_token, pid=daemon_pid)
 
 
 def is_valid_named_project_id(project_id: str | None) -> bool:
     """Return True when *project_id* is a safe non-default Antigravity project identifier."""
-    if not project_id or project_id in {"default-cli-project", OUTSIDE_OF_PROJECT_ID, ".", ".."}:
+    if not project_id or project_id.strip().lower() in _RESERVED_NAMED_PROJECT_IDS_LOWER:
         return False
     return bool(_SAFE_PROJECT_ID_RE.fullmatch(project_id))
 
 
 def is_stampable_project_id(project_id: str | None) -> bool:
     """Return True when *project_id* may be stamped onto SQLite/protobuf metadata."""
-    if project_id == OUTSIDE_OF_PROJECT_ID:
-        return True
+    if not project_id:
+        return False
+    if project_id.strip().lower() == OUTSIDE_OF_PROJECT_ID:
+        return project_id == OUTSIDE_OF_PROJECT_ID
     return is_valid_named_project_id(project_id)
 
 
@@ -249,19 +546,16 @@ def rewrite_trajectory_metadata_project_id(
     """Replace field 18 (``project_id``) in a serialized ``TrajectoryMetadata`` protobuf.
 
     When *clear_workspaces* is True (native ``outside-of-project`` chats), also removes
-    field 1 (``workspaces``) and field 7 (``workspace_uris``) — verified against live
-    Antigravity ``outside-of-project`` trajectory blobs.
+    field 1 (``workspaces``) and field 7 (``workspace_uris``) across all wire types.
     """
-    if not _SAFE_PROJECT_ID_RE.fullmatch(project_id) or project_id in {".", ".."}:
+    if not is_stampable_project_id(project_id):
         raise ValueError(f"Invalid project_id for protobuf rewrite: {project_id!r}")
     if not meta_blob:
         return meta_blob
     fields = _iter_proto_fields(meta_blob)
     proj_bytes = project_id.encode("utf-8")
     drop_fields = {18} | ({1, 7} if clear_workspaces else set())
-    filtered = [
-        (fno, wt, payload) for fno, wt, payload in fields if not (fno in drop_fields and wt == 2)
-    ]
+    filtered = [(fno, wt, payload) for fno, wt, payload in fields if fno not in drop_fields]
     filtered.append((18, 2, proj_bytes))
     encoded = _encode_proto_fields(filtered)
     _iter_proto_fields(encoded)
@@ -279,16 +573,18 @@ def rewrite_raw_summary_project_id(
     When *clear_workspaces* is True (native ``outside-of-project`` chats), also removes
     top-level field 9 (``workspaces``) alongside nested fields 1 and 7 inside field 17.
     """
-    if not _SAFE_PROJECT_ID_RE.fullmatch(project_id) or project_id in {".", ".."}:
+    if not is_stampable_project_id(project_id):
         raise ValueError(f"Invalid project_id for protobuf rewrite: {project_id!r}")
     if not raw_summary:
         return raw_summary
     fields = _iter_proto_fields(raw_summary)
     updated: list[tuple[int, int, bytes]] = []
     for fno, wt, payload in fields:
-        if clear_workspaces and fno == 9 and wt == 2:
+        if clear_workspaces and fno == 9:
             continue
-        if fno == 17 and wt == 2:
+        if fno == 17:
+            if wt != 2:
+                continue
             updated.append(
                 (
                     17,
@@ -307,62 +603,199 @@ def rewrite_raw_summary_project_id(
     return encoded
 
 
+def _validate_sqlite_sidecar_stat(
+    sc_st: os.stat_result,
+    sc_label: Path,
+    uid: int,
+) -> tuple[int, int]:
+    if stat.S_ISLNK(sc_st.st_mode) or not stat.S_ISREG(sc_st.st_mode):
+        raise ConversationServiceSecurityError(
+            f"Refusing symlinked or non-regular SQLite sidecar: {sc_label}"
+        )
+    if sc_st.st_uid != uid:
+        raise ConversationServiceSecurityError(
+            f"SQLite sidecar {sc_label} owned by uid={sc_st.st_uid}, expected {uid}."
+        )
+    if (sc_st.st_mode & 0o022) != 0:
+        raise ConversationServiceSecurityError(
+            f"SQLite sidecar {sc_label} is group- or world-writable."
+        )
+    if sc_st.st_nlink != 1:
+        raise ConversationServiceSecurityError(f"Refusing hardlinked SQLite sidecar: {sc_label}")
+    return (sc_st.st_dev, sc_st.st_ino)
+
+
 def _open_regular_sqlite_rw(
     db_path: Path,
     *,
     expected_uid: int | None = None,
 ) -> sqlite3.Connection | None:
     uid = os.geteuid() if expected_uid is None else expected_uid
-    for ancestor in (db_path.parent, db_path.parent.parent):
-        try:
-            anc_st = os.lstat(ancestor)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(anc_st.st_mode) or not stat.S_ISDIR(anc_st.st_mode):
-            raise ConversationServiceSecurityError(
-                f"Refusing symlinked or non-directory SQLite parent: {ancestor}"
-            )
-        if anc_st.st_uid != uid:
-            raise ConversationServiceSecurityError(
-                f"SQLite parent {ancestor} owned by uid={anc_st.st_uid}, expected {uid}."
-            )
-        if (anc_st.st_mode & 0o022) != 0:
-            raise ConversationServiceSecurityError(
-                f"SQLite parent {ancestor} is group- or world-writable."
-            )
+    if _has_symlink_ancestor(db_path.parent) or ".." in db_path.parts or "\x00" in str(db_path):
+        raise ConversationServiceSecurityError(
+            f"Refusing symlinked ancestor for SQLite DB: {db_path}"
+        )
+    abs_db = db_path if db_path.is_absolute() else Path(os.getcwd()) / db_path
     try:
-        st = os.lstat(db_path)
+        _verify_trusted_ancestor_chain(abs_db.parent, expected_uid=uid, require_strict_leaf=True)
     except FileNotFoundError:
         return None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        raise ConversationServiceSecurityError(f"Refusing non-regular SQLite DB: {db_path}")
-    if st.st_uid != uid:
+    except OSError as exc:
         raise ConversationServiceSecurityError(
-            f"SQLite DB {db_path} owned by uid={st.st_uid}, expected {uid}."
-        )
-    for sidecar in ("-wal", "-shm", "-journal"):
-        sidecar_path = Path(f"{db_path}{sidecar}")
-        try:
-            sc_st = os.lstat(sidecar_path)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(sc_st.st_mode) or not stat.S_ISREG(sc_st.st_mode):
-            raise ConversationServiceSecurityError(
-                f"Refusing symlinked or non-regular SQLite sidecar: {sidecar_path}"
-            )
-        if sc_st.st_uid != uid:
-            raise ConversationServiceSecurityError(
-                f"SQLite sidecar {sidecar_path} owned by uid={sc_st.st_uid}, expected {uid}."
-            )
-    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=rw"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            f"Cannot stat SQLite ancestor chain for {db_path}: {exc}"
+        ) from exc
+
     try:
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA trusted_schema = OFF;")
-    except Exception:
-        conn.close()
-        raise
-    return conn
+        parent_fd = os.open(
+            abs_db.parent,
+            os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC,
+        )
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ConversationServiceSecurityError(
+            f"Cannot open SQLite parent {abs_db.parent} (errno={exc.errno})."
+        ) from exc
+
+    db_fd: int | None = None
+    try:
+        parent_st = os.fstat(parent_fd)
+        if (
+            not stat.S_ISDIR(parent_st.st_mode)
+            or parent_st.st_uid != uid
+            or (parent_st.st_mode & 0o022) != 0
+        ):
+            raise ConversationServiceSecurityError(
+                f"SQLite parent failed descriptor validation: {abs_db.parent}"
+            )
+        try:
+            pre_lst = os.lstat(abs_db)
+            fd_lst = os.lstat(abs_db.name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ConversationServiceSecurityError(
+                f"Cannot stat SQLite DB {db_path} (errno={exc.errno})."
+            ) from exc
+        if (
+            stat.S_ISLNK(pre_lst.st_mode)
+            or stat.S_ISLNK(fd_lst.st_mode)
+            or not stat.S_ISREG(pre_lst.st_mode)
+            or (pre_lst.st_dev, pre_lst.st_ino) != (fd_lst.st_dev, fd_lst.st_ino)
+        ):
+            raise ConversationServiceSecurityError(f"Refusing non-regular SQLite DB: {db_path}")
+
+        try:
+            db_fd = os.open(
+                abs_db.name,
+                os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            raise ConversationServiceSecurityError(
+                f"Refusing unsafe SQLite DB open {db_path} (errno={exc.errno})."
+            ) from exc
+
+        st = os.fstat(db_fd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (
+            pre_lst.st_dev,
+            pre_lst.st_ino,
+        ):
+            raise ConversationServiceSecurityError(f"Refusing non-regular SQLite DB: {db_path}")
+        if st.st_uid != uid:
+            raise ConversationServiceSecurityError(
+                f"SQLite DB {db_path} owned by uid={st.st_uid}, expected {uid}."
+            )
+        if (st.st_mode & 0o022) != 0:
+            raise ConversationServiceSecurityError(
+                f"SQLite DB {db_path} is group- or world-writable."
+            )
+        if st.st_nlink != 1:
+            raise ConversationServiceSecurityError(f"Refusing hardlinked SQLite DB: {db_path}")
+
+        pre_sidecars: dict[str, tuple[int, int]] = {}
+        for sidecar in ("-wal", "-shm", "-journal"):
+            sc_name = f"{abs_db.name}{sidecar}"
+            sc_path = Path(f"{abs_db}{sidecar}")
+            try:
+                sc_st = os.lstat(sc_name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ConversationServiceSecurityError(
+                    f"Cannot stat SQLite sidecar {sc_path} (errno={exc.errno})."
+                ) from exc
+            pre_sidecars[sc_name] = _validate_sqlite_sidecar_stat(sc_st, sc_path, uid)
+
+        uri = f"file:{urllib.parse.quote(str(abs_db))}?mode=rw"
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA trusted_schema = OFF;")
+            with contextlib.suppress(sqlite3.DatabaseError):
+                conn.execute("PRAGMA schema_version;").fetchone()
+            try:
+                post_parent = os.lstat(abs_db.parent)
+                post_st = os.lstat(abs_db)
+                post_fd_st = os.lstat(abs_db.name, dir_fd=parent_fd)
+            except OSError as exc:
+                raise ConversationServiceSecurityError(
+                    f"SQLite DB disappeared or failed post-open stat: {db_path}"
+                ) from exc
+            if (
+                (post_parent.st_dev, post_parent.st_ino) != (parent_st.st_dev, parent_st.st_ino)
+                or (post_st.st_dev, post_st.st_ino) != (st.st_dev, st.st_ino)
+                or (post_fd_st.st_dev, post_fd_st.st_ino) != (st.st_dev, st.st_ino)
+            ):
+                raise ConversationServiceSecurityError(
+                    f"SQLite DB inode/dev changed during open: {db_path}"
+                )
+            if (
+                not stat.S_ISREG(post_st.st_mode)
+                or post_st.st_uid != uid
+                or (post_st.st_mode & 0o022) != 0
+                or post_st.st_nlink != 1
+            ):
+                raise ConversationServiceSecurityError(
+                    f"SQLite DB attributes changed during open: {db_path}"
+                )
+            for sidecar in ("-wal", "-shm", "-journal"):
+                sc_name = f"{abs_db.name}{sidecar}"
+                sc_path = Path(f"{abs_db}{sidecar}")
+                try:
+                    post_sc = os.lstat(sc_name, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise ConversationServiceSecurityError(
+                        f"Cannot stat SQLite sidecar post-open {sc_path} (errno={exc.errno})."
+                    ) from exc
+                post_id = _validate_sqlite_sidecar_stat(post_sc, sc_path, uid)
+                if sc_name in pre_sidecars and post_id != pre_sidecars[sc_name]:
+                    raise ConversationServiceSecurityError(
+                        f"SQLite sidecar swapped during open: {sc_path}"
+                    )
+        except Exception:
+            conn.close()
+            raise
+        return conn
+    finally:
+        if db_fd is not None:
+            os.close(db_fd)
+        os.close(parent_fd)
+
+
+def _resolve_conv_db_path(base: Path, raw_uuid: str, lower_uuid: str) -> Path:
+    lower_path = base / "conversations" / f"{lower_uuid}.db"
+    if raw_uuid != lower_uuid:
+        try:
+            os.lstat(lower_path)
+        except FileNotFoundError:
+            raw_path = base / "conversations" / f"{raw_uuid}.db"
+            with contextlib.suppress(FileNotFoundError):
+                os.lstat(raw_path)
+                return raw_path
+    return lower_path
 
 
 def stamp_project_id_and_read_title(
@@ -370,8 +803,9 @@ def stamp_project_id_and_read_title(
     *,
     project_id: str | None,
     app_data_dir: Path | None = None,
+    expected_uid: int | None = None,
 ) -> str | None:
-    """Stamp *project_id* onto post-ACP SQLite stores and return DB-generated title if any.
+    """Stamp *project_id* onto post-ACP SQLite stores and return sanitized DB title if any.
 
     Must be called AFTER the ephemeral ``agy acp`` worker exits and BEFORE ``PresenceLock``
     is released or ``LoadTrajectory`` is called on ``agy remote-control serve``, ensuring
@@ -384,8 +818,8 @@ def stamp_project_id_and_read_title(
     should_stamp = is_stampable_project_id(project_id)
     clear_ws = project_id == OUTSIDE_OF_PROJECT_ID
 
-    conv_db = base / "conversations" / f"{conv_id}.db"
-    conv_conn = _open_regular_sqlite_rw(conv_db)
+    conv_db = _resolve_conv_db_path(base, conversation_uuid, conv_id)
+    conv_conn = _open_regular_sqlite_rw(conv_db, expected_uid=expected_uid)
     if conv_conn is not None:
         try:
             if should_stamp and project_id is not None:
@@ -412,15 +846,15 @@ def stamp_project_id_and_read_title(
             logger.warning(
                 "conv_service.stamp_conv_db_failed uuid=%s project_id=%s err=%s",
                 conv_id,
-                project_id,
-                exc,
+                _safe_log_field(project_id, default="none"),
+                _safe_log_field(str(exc), default="error", max_len=256),
             )
         finally:
             conv_conn.close()
 
     db_title: str | None = None
     sum_db = base / "conversation_summaries.db"
-    sum_conn = _open_regular_sqlite_rw(sum_db)
+    sum_conn = _open_regular_sqlite_rw(sum_db, expected_uid=expected_uid)
     if sum_conn is not None:
         try:
             if should_stamp and project_id is not None:
@@ -433,14 +867,17 @@ def stamp_project_id_and_read_title(
                 has_ws_uris = "workspace_uris" in cols
                 sel_sql = (
                     "SELECT title, raw_summary FROM conversation_summaries "
-                    "WHERE conversation_id = ?;"
+                    "WHERE LOWER(conversation_id) = ?;"
                     if has_raw
-                    else "SELECT title FROM conversation_summaries WHERE conversation_id = ?;"
+                    else "SELECT title FROM conversation_summaries "
+                    "WHERE LOWER(conversation_id) = ?;"
                 )
                 srow = sum_conn.execute(sel_sql, (conv_id,)).fetchone()
+                updated_rows = 0
                 if srow is not None:
                     if isinstance(srow[0], str) and srow[0].strip():
-                        db_title = srow[0].strip()
+                        sanitized = _sanitize_conv_text(srow[0].strip())
+                        db_title = sanitized or None
                     if has_raw and len(srow) > 1 and isinstance(srow[1], bytes):
                         patched_raw = rewrite_raw_summary_project_id(
                             srow[1],
@@ -448,54 +885,57 @@ def stamp_project_id_and_read_title(
                             clear_workspaces=clear_ws,
                         )
                         if clear_ws and has_ws_uris:
-                            sum_conn.execute(
+                            cur = sum_conn.execute(
                                 "UPDATE conversation_summaries "
                                 "SET project_id = ?, workspace_uris = ?, raw_summary = ? "
-                                "WHERE conversation_id = ?;",
+                                "WHERE LOWER(conversation_id) = ?;",
                                 (project_id, "", patched_raw, conv_id),
                             )
                         else:
-                            sum_conn.execute(
+                            cur = sum_conn.execute(
                                 "UPDATE conversation_summaries "
                                 "SET project_id = ?, raw_summary = ? "
-                                "WHERE conversation_id = ?;",
+                                "WHERE LOWER(conversation_id) = ?;",
                                 (project_id, patched_raw, conv_id),
                             )
                     elif clear_ws and has_ws_uris:
-                        sum_conn.execute(
+                        cur = sum_conn.execute(
                             "UPDATE conversation_summaries "
                             "SET project_id = ?, workspace_uris = ? "
-                            "WHERE conversation_id = ?;",
+                            "WHERE LOWER(conversation_id) = ?;",
                             (project_id, "", conv_id),
                         )
                     else:
-                        sum_conn.execute(
+                        cur = sum_conn.execute(
                             "UPDATE conversation_summaries SET project_id = ? "
-                            "WHERE conversation_id = ?;",
+                            "WHERE LOWER(conversation_id) = ?;",
                             (project_id, conv_id),
                         )
+                    updated_rows = cur.rowcount if cur.rowcount is not None else 0
                 sum_conn.execute("COMMIT;")
-                logger.info(
-                    "conv_service.project_stamped uuid=%s project_id=%s db_title=%r",
-                    conv_id,
-                    project_id,
-                    db_title,
-                )
+                if updated_rows > 0:
+                    logger.info(
+                        "conv_service.project_stamped uuid=%s project_id=%s has_title=%s",
+                        conv_id,
+                        _safe_log_field(project_id, default="none"),
+                        db_title is not None,
+                    )
             else:
                 srow = sum_conn.execute(
-                    "SELECT title FROM conversation_summaries WHERE conversation_id = ?;",
+                    "SELECT title FROM conversation_summaries WHERE LOWER(conversation_id) = ?;",
                     (conv_id,),
                 ).fetchone()
                 if srow is not None and isinstance(srow[0], str) and srow[0].strip():
-                    db_title = srow[0].strip()
+                    sanitized = _sanitize_conv_text(srow[0].strip())
+                    db_title = sanitized or None
         except (sqlite3.Error, ValueError) as exc:
             with contextlib.suppress(sqlite3.Error):
                 sum_conn.execute("ROLLBACK;")
             logger.warning(
                 "conv_service.stamp_summary_db_failed uuid=%s project_id=%s err=%s",
                 conv_id,
-                project_id,
-                exc,
+                _safe_log_field(project_id, default="none"),
+                _safe_log_field(str(exc), default="error", max_len=256),
             )
         finally:
             sum_conn.close()
@@ -511,6 +951,7 @@ async def sync_new_conversation_to_daemon(
     title_formatter: object = None,
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
+    forbidden_ports: frozenset[int] = frozenset(),
 ) -> tuple[bool, str | None]:
     """Stamp *project_id* on disk and load the completed multi-step chat into live daemon.
 
@@ -524,17 +965,39 @@ async def sync_new_conversation_to_daemon(
 
     conv_id = conversation_uuid.lower()
     db_title = stamp_project_id_and_read_title(
-        conv_id,
+        conversation_uuid,
         project_id=project_id,
         app_data_dir=app_data_dir,
+        expected_uid=expected_uid,
     )
-    effective_title = db_title or (fallback_title.strip() if fallback_title else None)
+    raw_effective = db_title or (_sanitize_conv_text(fallback_title) if fallback_title else None)
+    effective_title = raw_effective
     if callable(title_formatter) and effective_title:
-        effective_title = str(title_formatter(effective_title))
+        effective_title = _sanitize_conv_text(str(title_formatter(effective_title)))
+    elif effective_title:
+        effective_title = _sanitize_conv_text(effective_title)
 
-    endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
+    endpoint = load_cli_server_endpoint(
+        app_data_dir,
+        expected_uid=expected_uid,
+        forbidden_ports=forbidden_ports,
+    )
     if endpoint is None:
         logger.info("conv_service.daemon_offline uuid=%s (skipped LoadTrajectory)", conv_id)
+        return False, db_title
+    if endpoint.pid is None:
+        logger.warning(
+            "conv_service.daemon_pid_missing uuid=%s port=%d (refusing unverified CSRF RPC)",
+            conv_id,
+            endpoint.port,
+        )
+        return False, db_title
+
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not _verify_loopback_listener_uid(
+        endpoint.port, uid, expected_pid=endpoint.pid, require_pid=True
+    ):
+        logger.info("conv_service.daemon_listener_offline uuid=%s port=%d", conv_id, endpoint.port)
         return False, db_title
 
     headers = {
@@ -550,34 +1013,42 @@ async def sync_new_conversation_to_daemon(
             follow_redirects=False,
             timeout=timeout,
         ) as client:
-            load_resp = await client.post(
-                f"{endpoint.ls_base_url}/LoadTrajectory",
-                headers=headers,
-                content=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
+            load_status = await asyncio.wait_for(
+                _post_json_bounded_async(
+                    client,
+                    f"{endpoint.ls_base_url}/LoadTrajectory",
+                    headers=headers,
+                    payload=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
+                ),
+                timeout=5.0,
             )
-            loaded_ok = load_resp.status_code == 200
+            loaded_ok = load_status == 200
             updated_ok = False
             if loaded_ok and effective_title:
-                upd_resp = await client.post(
-                    f"{endpoint.base_url}/UpdateConversation",
-                    headers=headers,
-                    content=json.dumps(
-                        {
-                            "conversationId": conv_id,
-                            "annotations": {"title": effective_title},
-                        }
-                    ).encode("utf-8"),
+                upd_status = await asyncio.wait_for(
+                    _post_json_bounded_async(
+                        client,
+                        f"{endpoint.base_url}/UpdateConversation",
+                        headers=headers,
+                        payload=json.dumps(
+                            {
+                                "conversationId": conv_id,
+                                "annotations": {"title": effective_title},
+                            }
+                        ).encode("utf-8"),
+                    ),
+                    timeout=5.0,
                 )
-                updated_ok = upd_resp.status_code == 200
+                updated_ok = upd_status == 200
             logger.info(
                 "conv_service.daemon_synced uuid=%s project_id=%s load_status=%d update_ok=%s",
                 conv_id,
-                project_id or "default-cli-project",
-                load_resp.status_code,
+                _safe_log_field(project_id),
+                load_status,
                 updated_ok,
             )
             return loaded_ok, db_title
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, TimeoutError) as exc:
         logger.warning(
             "conv_service.daemon_sync_http_error uuid=%s err=%s", conv_id, type(exc).__name__
         )
@@ -589,6 +1060,7 @@ async def sync_resumed_conversation_to_daemon(
     *,
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
+    forbidden_ports: frozenset[int] = frozenset(),
 ) -> bool:
     """WAL-checkpoint a resumed chat, reconcile summary step_count/recency, and call LoadTrajectory.
 
@@ -603,7 +1075,7 @@ async def sync_resumed_conversation_to_daemon(
     conv_id = conversation_uuid.lower()
     disk_steps: int | None = None
 
-    conv_db = base / "conversations" / f"{conv_id}.db"
+    conv_db = _resolve_conv_db_path(base, conversation_uuid, conv_id)
     conv_conn = _open_regular_sqlite_rw(conv_db, expected_uid=expected_uid)
     if conv_conn is not None:
         try:
@@ -628,17 +1100,18 @@ async def sync_resumed_conversation_to_daemon(
                 }
                 if "step_count" in cols and "last_modified_time" in cols:
                     srow = sum_conn.execute(
-                        "SELECT step_count FROM conversation_summaries WHERE conversation_id = ?;",
+                        "SELECT step_count FROM conversation_summaries "
+                        "WHERE LOWER(conversation_id) = ?;",
                         (conv_id,),
                     ).fetchone()
                     existing_steps = (
                         int(srow[0]) if (srow is not None and isinstance(srow[0], int)) else -1
                     )
                     if srow is not None and disk_steps > existing_steps:
-                        now_ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
+                        now_ts = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
                         sum_conn.execute(
                             "UPDATE conversation_summaries SET step_count = ?, "
-                            "last_modified_time = ? WHERE conversation_id = ?;",
+                            "last_modified_time = ? WHERE LOWER(conversation_id) = ?;",
                             (disk_steps, now_ts, conv_id),
                         )
                         logger.info(
@@ -655,14 +1128,36 @@ async def sync_resumed_conversation_to_daemon(
                 logger.warning(
                     "conv_service.resumed_summary_failed uuid=%s err=%s",
                     conv_id,
-                    exc,
+                    _safe_log_field(str(exc), default="error", max_len=256),
                 )
             finally:
                 sum_conn.close()
 
-    endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
+    endpoint = load_cli_server_endpoint(
+        app_data_dir,
+        expected_uid=expected_uid,
+        forbidden_ports=forbidden_ports,
+    )
     if endpoint is None:
         logger.info("conv_service.resumed_daemon_offline uuid=%s", conv_id)
+        return False
+    if endpoint.pid is None:
+        logger.warning(
+            "conv_service.resumed_daemon_pid_missing uuid=%s port=%d (refusing CSRF RPC)",
+            conv_id,
+            endpoint.port,
+        )
+        return False
+
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not _verify_loopback_listener_uid(
+        endpoint.port, uid, expected_pid=endpoint.pid, require_pid=True
+    ):
+        logger.info(
+            "conv_service.resumed_daemon_listener_offline uuid=%s port=%d",
+            conv_id,
+            endpoint.port,
+        )
         return False
 
     headers = {
@@ -678,19 +1173,23 @@ async def sync_resumed_conversation_to_daemon(
             follow_redirects=False,
             timeout=timeout,
         ) as client:
-            load_resp = await client.post(
-                f"{endpoint.ls_base_url}/LoadTrajectory",
-                headers=headers,
-                content=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
+            load_status = await asyncio.wait_for(
+                _post_json_bounded_async(
+                    client,
+                    f"{endpoint.ls_base_url}/LoadTrajectory",
+                    headers=headers,
+                    payload=json.dumps({"cascadeId": conv_id}).encode("utf-8"),
+                ),
+                timeout=5.0,
             )
         logger.info(
             "conv_service.resumed_daemon_synced uuid=%s disk_steps=%s load_status=%d",
             conv_id,
             disk_steps,
-            load_resp.status_code,
+            load_status,
         )
-        return load_resp.status_code == 200
-    except httpx.HTTPError as exc:
+        return load_status == 200
+    except (httpx.HTTPError, TimeoutError) as exc:
         logger.warning(
             "conv_service.resumed_daemon_http_error uuid=%s err=%s",
             conv_id,
@@ -704,21 +1203,31 @@ async def delete_conversation_best_effort(
     *,
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
+    forbidden_ports: frozenset[int] = frozenset(),
 ) -> bool:
     """Best-effort async ``DeleteConversation`` cleanup."""
     if not _UUID_RE.fullmatch(conversation_uuid):
         return False
-    try:
-        endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
-    except ConversationServiceSecurityError:
+    conv_id = conversation_uuid.lower()
+    endpoint = load_cli_server_endpoint(
+        app_data_dir,
+        expected_uid=expected_uid,
+        forbidden_ports=forbidden_ports,
+    )
+    if endpoint is None or endpoint.pid is None:
         return False
-    if endpoint is None:
+
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not _verify_loopback_listener_uid(
+        endpoint.port, uid, expected_pid=endpoint.pid, require_pid=True
+    ):
         return False
 
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": endpoint.csrf_token,
+        "x-codeium-csrf-token": endpoint.csrf_token,
     }
     timeout = httpx.Timeout(connect=1.0, read=2.5, write=1.5, pool=1.0)
     try:
@@ -727,13 +1236,17 @@ async def delete_conversation_best_effort(
             follow_redirects=False,
             timeout=timeout,
         ) as client:
-            resp = await client.post(
-                f"{endpoint.base_url}/DeleteConversation",
-                headers=headers,
-                content=json.dumps({"conversationId": conversation_uuid}).encode("utf-8"),
+            status_code = await asyncio.wait_for(
+                _post_json_bounded_async(
+                    client,
+                    f"{endpoint.base_url}/DeleteConversation",
+                    headers=headers,
+                    payload=json.dumps({"conversationId": conv_id}).encode("utf-8"),
+                ),
+                timeout=5.0,
             )
-        return resp.status_code == 200
-    except httpx.HTTPError:
+        return status_code == 200
+    except (httpx.HTTPError, TimeoutError):
         return False
 
 
@@ -742,21 +1255,31 @@ def delete_conversation_sync_best_effort(
     *,
     app_data_dir: Path | None = None,
     expected_uid: int | None = None,
+    forbidden_ports: frozenset[int] = frozenset(),
 ) -> bool:
     """Best-effort synchronous ``DeleteConversation`` cleanup for ``doctor`` probe turns."""
     if not _UUID_RE.fullmatch(conversation_uuid):
         return False
-    try:
-        endpoint = load_cli_server_endpoint(app_data_dir, expected_uid=expected_uid)
-    except ConversationServiceSecurityError:
+    conv_id = conversation_uuid.lower()
+    endpoint = load_cli_server_endpoint(
+        app_data_dir,
+        expected_uid=expected_uid,
+        forbidden_ports=forbidden_ports,
+    )
+    if endpoint is None or endpoint.pid is None:
         return False
-    if endpoint is None:
+
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not _verify_loopback_listener_uid(
+        endpoint.port, uid, expected_pid=endpoint.pid, require_pid=True
+    ):
         return False
 
     headers = {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": endpoint.csrf_token,
+        "x-codeium-csrf-token": endpoint.csrf_token,
     }
     timeout = httpx.Timeout(connect=1.0, read=2.0, write=1.5, pool=1.0)
     try:
@@ -765,11 +1288,12 @@ def delete_conversation_sync_best_effort(
             follow_redirects=False,
             timeout=timeout,
         ) as client:
-            resp = client.post(
+            status_code = _post_json_bounded_sync(
+                client,
                 f"{endpoint.base_url}/DeleteConversation",
                 headers=headers,
-                content=json.dumps({"conversationId": conversation_uuid}).encode("utf-8"),
+                payload=json.dumps({"conversationId": conv_id}).encode("utf-8"),
             )
-        return resp.status_code == 200
+        return status_code == 200
     except httpx.HTTPError:
         return False

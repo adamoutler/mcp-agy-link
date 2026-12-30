@@ -38,7 +38,10 @@ class ConversationRef:
 
 def provisional_slug(message: str) -> str:
     """Derive a deterministic 5-6 word title from a user message, never 'Untitled'."""
-    cleaned = _PUNCT_AND_SPACE_RE.sub(" ", message.replace("\r", " ").replace("\n", " "))
+    from mcp_agy_link.security.redactor import redact
+
+    safe_message = redact(message)
+    cleaned = _PUNCT_AND_SPACE_RE.sub(" ", safe_message.replace("\r", " ").replace("\n", " "))
     words = [w for w in _WHITESPACE_RE.split(cleaned.strip()) if any(ch.isalnum() for ch in w)]
     if not words:
         return _DEFAULT_CHAT_TITLE
@@ -64,6 +67,8 @@ class JobRecord:
     created_at: str = ""
     updated_at: str = ""
     error_message: str | None = None
+    caller_client_id: str | None = None
+    caller_token_family: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +78,7 @@ class ClientAuthContext:
     client_id: str
     scopes: frozenset[str]
     supports_elicitation: bool = False
+    token_family: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

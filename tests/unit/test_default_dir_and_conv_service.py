@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -44,6 +45,7 @@ from mcp_agy_link.agy.conv_service import (
     stamp_project_id_and_read_title,
     sync_new_conversation_to_daemon,
 )
+from mcp_agy_link.agy.proc_safety import safe_terminate_sync
 from mcp_agy_link.agy.sandbox import SandboxError, build_default_sandbox_spec
 from mcp_agy_link.config import (
     AppConfig,
@@ -173,14 +175,34 @@ def _start_realistic_antigravity_daemon(
     return srv, calls, loaded_trajectories
 
 
-def _write_cli_server_json(app_data_dir: Path, port: int, csrf_token: str) -> Path:
+def _write_cli_server_json(
+    app_data_dir: Path,
+    port: int,
+    csrf_token: str,
+    *,
+    pid: int | None = None,
+) -> Path:
     daemon_dir = app_data_dir / "daemon"
     daemon_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(daemon_dir, 0o700)
     meta = daemon_dir / "cli-server.json"
-    meta.write_text(json.dumps({"port": port, "csrfToken": csrf_token}), encoding="utf-8")
+    payload: dict[str, object] = {"port": port, "csrfToken": csrf_token}
+    if pid is not None:
+        payload["pid"] = pid
+    meta.write_text(json.dumps(payload), encoding="utf-8")
     os.chmod(meta, 0o600)
     return meta
+
+
+def _spawn_socket_holder_child(sock_fd: int) -> subprocess.Popen[bytes]:
+    """Spawn a quiet child process inheriting *sock_fd* so /proc/<pid>/fd owns the socket inode."""
+    return subprocess.Popen(  # noqa: S603
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=(sock_fd,),
+    )
 
 
 def test_5_tier_default_workspace_precedence_and_vault_guards(tmp_path: Path) -> None:
@@ -266,7 +288,10 @@ def test_5_tier_default_workspace_precedence_and_vault_guards(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
-    assert resolve_default_workspace_dir(env={}, home_dir=fake_home, cwd=new_folder) == new_folder
+    assert (
+        resolve_default_workspace_dir(env={}, home_dir=fake_home, cwd=new_folder)
+        == (fake_home / "Antigravity").resolve()
+    )
 
     id_file.write_text("", encoding="utf-8")
     assert read_system_default_project_id(fake_home) == "default-cli-project"
@@ -498,7 +523,7 @@ async def test_acp_worker_reproduces_and_fixes_0_step_ui_visibility_with_structu
                 "        c.commit(); c.close()",
                 "        emit({'jsonrpc':'2.0','id':mid,'result':{'sessionId':cid}})",
                 "    elif m == 'session/set_mode':",
-                "        emit({'jsonrpc':'2.0','id':mid,'result':{}})",
+                "        emit({'jsonrpc':'2.0','id':mid,'result':{'modeId':'plan'}})",
                 "    elif m == 'session/prompt':",
                 "        cdb = app_data / 'conversations' / f'{cid}.db'",
                 "        c = sqlite3.connect(cdb)",
@@ -529,8 +554,9 @@ async def test_acp_worker_reproduces_and_fixes_0_step_ui_visibility_with_structu
         app_data_dir=app_data,
         expected_csrf=csrf,
     )
+    holder = _spawn_socket_holder_child(srv.fileno())
     try:
-        _write_cli_server_json(app_data, int(srv.server_address[1]), csrf)
+        _write_cli_server_json(app_data, int(srv.server_address[1]), csrf, pid=holder.pid)
 
         res = await run_acp_turn(
             AcpTurnRequest(
@@ -587,6 +613,7 @@ async def test_acp_worker_reproduces_and_fixes_0_step_ui_visibility_with_structu
         assert await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data) is True
         assert delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data) is True
     finally:
+        safe_terminate_sync(holder)
         srv.shutdown()
         srv.server_close()
 
@@ -655,11 +682,15 @@ async def test_acp_worker_reproduces_and_fixes_0_step_ui_visibility_with_structu
 
     srv_redir = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
     threading.Thread(target=srv_redir.serve_forever, daemon=True).start()
+    holder_redir = _spawn_socket_holder_child(srv_redir.fileno())
     try:
-        _write_cli_server_json(app_data, int(srv_redir.server_address[1]), csrf)
+        _write_cli_server_json(
+            app_data, int(srv_redir.server_address[1]), csrf, pid=holder_redir.pid
+        )
         assert delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data) is False
         assert not any("/leak" in p for p in redirect_hits)
     finally:
+        safe_terminate_sync(holder_redir)
         srv_redir.shutdown()
         srv_redir.server_close()
 
@@ -803,13 +834,13 @@ async def test_stale_mcp_session_id_whitespace_send_msg_recovers_with_structured
                 get_resp = await client.get("/mcp", headers=base_headers)
                 assert get_resp.status_code == 404
 
-                # 3b. Stale POST malformed JSON returns 404 & oversized (>4 MiB) returns 413
+                # 3b. Stale POST malformed JSON -> 400 (SEC-MCPV1-004); >4 MiB -> 413
                 bad_json_resp = await client.post(
                     "/mcp",
                     headers=base_headers,
                     content=b"{not-json",
                 )
-                assert bad_json_resp.status_code == 404
+                assert bad_json_resp.status_code == 400
                 too_big_resp = await client.post(
                     "/mcp",
                     headers=base_headers,
@@ -864,7 +895,7 @@ async def test_stale_mcp_session_id_whitespace_send_msg_recovers_with_structured
     logs = "\n".join(r.getMessage() for r in caplog.records)
     assert "mcp.http.stale_session_404" in logs
     assert "mcp.http.stale_initialize_reset" in logs
-    assert "mcp.tool.call tool=send_msg" in logs
+    assert "mcp.tool.call tool='send_msg'" in logs
     assert "mcp.tool.rejected_empty_message" in logs
     assert "mcp.http.stale_session_delete" in logs
     assert raw_token not in logs
@@ -1005,10 +1036,21 @@ def test_catalog_brain_logging_filter_and_redactor_guards(
     (brain_dir / c_named).mkdir(parents=True)
     (brain_dir / c_named / "notes.md").write_text("unique_cli_token in meatloaf", encoding="utf-8")
 
+    # SEC-AGYV3-014: CLI Project requires default_cli URIs to match project_entry.path.resolve()
+    assert (
+        list_conversations(
+            cfg_meatloaf,
+            project="CLI Project",
+            cli_db_path=cli_db,
+            desktop_db_path=tmp_path / "missing.db",
+            projects_dir=projects_dir,
+        )
+        == []
+    )
     assert [
         c.conversation_id
         for c in list_conversations(
-            cfg_meatloaf,
+            cfg_unreg,
             project="CLI Project",
             cli_db_path=cli_db,
             desktop_db_path=tmp_path / "missing.db",
@@ -1016,12 +1058,25 @@ def test_catalog_brain_logging_filter_and_redactor_guards(
         )
     ] == [c_cli]
 
+    assert (
+        search_brain(
+            "unique_cli_token",
+            project="CLI Project",
+            config=cfg_meatloaf,
+            cli_db_path=cli_db,
+            desktop_db_path=tmp_path / "missing.db",
+            cli_brain_dir=brain_dir,
+            desktop_brain_dir=tmp_path / "missing-brain",
+            projects_dir=projects_dir,
+        )
+        == []
+    )
     assert [
         h.ref.uuid
         for h in search_brain(
             "unique_cli_token",
             project="CLI Project",
-            config=cfg_meatloaf,
+            config=cfg_unreg,
             cli_db_path=cli_db,
             desktop_db_path=tmp_path / "missing.db",
             cli_brain_dir=brain_dir,
@@ -1142,22 +1197,26 @@ async def test_conv_service_sidecar_and_log_filter_edge_cases(tmp_path: Path) ->
         == "Bad Summary Proto"
     )
 
-    # DeleteConversation returns False cleanly on missing daemon, symlinked daemon, and dead port
+    # Missing daemon -> False; symlinked daemon & invalid port -> SecurityError
     assert await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data) is False
     assert delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data) is False
 
     sym_daemon = app_data / "daemon"
     sym_daemon.symlink_to(tmp_path)
-    assert await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data) is False
-    assert delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data) is False
+    with pytest.raises(ConversationServiceSecurityError):
+        await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data)
+    with pytest.raises(ConversationServiceSecurityError):
+        delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data)
     sym_daemon.unlink()
 
     sym_daemon.mkdir(mode=0o700)
     meta = sym_daemon / "cli-server.json"
     meta.write_text('{"port": 1, "csrfToken": "dead-port-csrf-token-1234"}', encoding="utf-8")
     meta.chmod(0o600)
-    assert await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data) is False
-    assert delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data) is False
+    with pytest.raises(ConversationServiceSecurityError):
+        await delete_conversation_best_effort(chat_uuid, app_data_dir=app_data)
+    with pytest.raises(ConversationServiceSecurityError):
+        delete_conversation_sync_best_effort(chat_uuid, app_data_dir=app_data)
 
     # RedactingLogFilter handles broken % formatting + pre-populated exc_text cleanly
     filt = RedactingLogFilter()
@@ -1403,12 +1462,19 @@ async def test_outside_of_project_isolation_protobuf_and_resume(
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ResumeHandler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
+    holder_res = _spawn_socket_holder_child(srv.fileno())
     try:
         daemon_dir = app_data / "daemon"
         daemon_dir.mkdir(mode=0o700)
         meta = daemon_dir / "cli-server.json"
         meta.write_text(
-            json.dumps({"port": srv.server_port, "csrfToken": "resume-csrf-token-value-1234"}),
+            json.dumps(
+                {
+                    "port": srv.server_port,
+                    "csrfToken": "resume-csrf-token-value-1234",
+                    "pid": holder_res.pid,
+                }
+            ),
             encoding="utf-8",
         )
         meta.chmod(0o600)
@@ -1424,6 +1490,7 @@ async def test_outside_of_project_isolation_protobuf_and_resume(
         assert new_steps == 4
         assert kept_title == "Disposable Title"
     finally:
+        safe_terminate_sync(holder_res)
         srv.shutdown()
         srv.server_close()
 
@@ -1478,7 +1545,7 @@ for line in sys.stdin:
         }})
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
     elif m == "session/set_mode":
-        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"modeId": "plan"}}}})
     elif m == "session/prompt":
         emit(chunk_ev("other-session", "CROSS-SESSION-"))
         emit(chunk_ev("{chat_uuid}", "AGYLINK-RESUME-OK"))
@@ -1511,7 +1578,7 @@ for line in sys.stdin:
     assert res.status is JobStatus.COMPLETED
     assert res.response_text == "AGYLINK-RESUME-OK"
     assert chunks_seen == ["AGYLINK-RESUME-OK"]
-    assert res.denied_permissions == 1
+    assert res.denied_permissions == 0
 
 
 @pytest.mark.asyncio
@@ -1613,7 +1680,7 @@ async def test_http_fail_closed_session_binding_lru_eviction_and_sse_revocation(
                 )
                 assert evicted.status_code == 404
 
-                # Live session with missing _session_bindings entry fails closed (403)
+                # Live session with missing _session_bindings entry fails closed (404)
                 endpoint = app.app.routes[-2].endpoint  # type: ignore[attr-defined]
                 endpoint._session_bindings.pop(sids[1], None)
                 missing_bind = await client.post(
@@ -1621,7 +1688,7 @@ async def test_http_fail_closed_session_binding_lru_eviction_and_sse_revocation(
                     headers={**headers, "Mcp-Session-Id": sids[1]},
                     json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
                 )
-                assert missing_bind.status_code == 403
+                assert missing_bind.status_code == 404
 
                 # Revoking token causes active GET /mcp SSE monitor to terminate cleanly
                 revoke_task = asyncio.create_task(
@@ -1808,7 +1875,7 @@ for line in sys.stdin:
     elif m == "session/new":
         emit({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "{u_unstamped}"}}}})
     elif m == "session/set_mode":
-        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"modeId": "plan"}}}})
     elif m == "session/prompt":
         emit(ev(12345, "BAD-SID-"))
         emit(ev("{u_unstamped}", "0123456789"))

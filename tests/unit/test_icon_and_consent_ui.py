@@ -140,9 +140,10 @@ def test_brand_icon_assets_sdf_rasterizer_and_determinism(tmp_path: Path) -> Non
     assert http_icons[4].sizes == ["512x512"]
     gcs_png = "https://storage.googleapis.com/dash-hackedyour-info-assets/mcp-agy-link/icon-192.png"
     gcs_icons = build_server_icons("https://agy.hackedyour.info/", logo_url=gcs_png)
-    assert len(gcs_icons) == 6
+    assert len(gcs_icons) == 3
     assert gcs_icons[0].src == gcs_png
     assert gcs_icons[0].mimeType == "image/png"
+    assert all("agy.hackedyour.info" not in icon.src for icon in gcs_icons)
     gcs_ico = build_server_icons(None, logo_url="https://storage.googleapis.com/b/favicon.ico")
     assert gcs_ico[0].mimeType == "image/x-icon"
     gcs_svg = build_server_icons(None, logo_url="https://storage.googleapis.com/b/icon.svg")

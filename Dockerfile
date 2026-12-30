@@ -44,6 +44,7 @@ ENV PYTHONSAFEPATH=1 \
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
+      bubblewrap \
       ca-certificates \
       curl \
       git \
@@ -77,4 +78,4 @@ USER 1000:1000
 EXPOSE 8787
 
 ENTRYPOINT ["mcp-agy-link"]
-CMD ["up", "--bind", "0.0.0.0", "--port", "8787"]
+CMD ["up", "--bind", "127.0.0.1", "--port", "8787"]

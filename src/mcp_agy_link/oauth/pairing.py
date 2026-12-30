@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import secrets
 import sys
 import time
@@ -18,6 +19,7 @@ from mcp_agy_link.tunnel.detect import IngressReport, detect_ingress
 
 PAIRING_TTL_SECONDS = 600.0
 _PAIRING_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+logger = logging.getLogger(__name__)
 
 
 def generate_pairing_code() -> str:
@@ -170,11 +172,12 @@ def run_pair_wizard(
         out_stream.flush()
 
         deadline = monotonic_fn() + ttl
-        consumed = False
+        final_status = "active"
         try:
             while True:
-                if sdb.is_pairing_session_consumed(session_id):
-                    consumed = True
+                cur_status = sdb.get_pairing_session_status(session_id)
+                if cur_status is not None and cur_status != "active":
+                    final_status = cur_status
                     break
                 remaining = deadline - monotonic_fn()
                 if remaining <= 0:
@@ -184,16 +187,32 @@ def run_pair_wizard(
             print("\nPairing cancelled via SIGINT; pairing window closed.", file=err_stream)
             return 130
         finally:
-            if not consumed:
+            if final_status == "active":
                 sdb.invalidate_pairing_session(session_id)
 
-        if consumed:
+        if final_status == "approved":
             print(
                 "\nPairing complete! Client linked persistently and pairing window closed.",
                 file=out_stream,
             )
             out_stream.flush()
             return 0
+
+        if final_status == "locked_out":
+            logger.warning("pairing.wizard_locked_out session_id=%s", session_id)
+            print(
+                "\nPairing FAILED: pairing session locked out after repeated invalid attempts.",
+                file=err_stream,
+            )
+            return 1
+
+        if final_status == "invalidated":
+            logger.warning("pairing.wizard_invalidated session_id=%s", session_id)
+            print(
+                "\nPairing FAILED: pairing session was invalidated before completion.",
+                file=err_stream,
+            )
+            return 1
 
         print(
             "\nPairing window timed out without authorization; pairing code invalidated.",

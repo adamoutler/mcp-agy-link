@@ -21,12 +21,52 @@ from mcp_agy_link.agy.acp_worker import (
 from mcp_agy_link.agy.catalog import list_conversations
 from mcp_agy_link.agy.locks import ConversationBusyError, PresenceLock
 from mcp_agy_link.config import AppConfig
+from mcp_agy_link.mcp_server.yolo_gate import build_yolo_approval_proof, pin_directory_stat
 from mcp_agy_link.models import JobStatus
 from mcp_agy_link.runner.client import RunnerClient, RunnerClientError
 from mcp_agy_link.runner.daemon import RunnerDaemon, _remove_stale_socket
 from mcp_agy_link.runner.spool import append_spool_event, read_spool_events, validate_job_id
 
 _FAKE_AGY = Path(__file__).resolve().parents[1] / "fake_agy" / "cli.py"
+
+
+def _yolo_proof_kwargs(
+    daemon: RunnerDaemon,
+    *,
+    message: str,
+    conversation_id: str | None = None,
+    enable_browser: bool = False,
+    slash_command: str | None = None,
+    when_quota_ready: bool = False,
+    wait_seconds: int = 8,
+    caller_client_id: str = "local-ipc",
+    pinned_project_id: str = "default-cli-project",
+) -> dict[str, Any]:
+    ws_str = str(daemon.config.default_dir.resolve())
+    st = pin_directory_stat(Path(ws_str))
+    assert st is not None
+    actual_pid = "" if conversation_id is not None else pinned_project_id
+    proof = build_yolo_approval_proof(
+        daemon.state_db.hmac_key,
+        message=message,
+        workspace_root=ws_str,
+        st_dev=st[0],
+        st_ino=st[1],
+        conversation_id=conversation_id,
+        enable_browser=enable_browser,
+        slash_command=slash_command,
+        caller_client_id=caller_client_id,
+        pinned_project_id=actual_pid,
+        when_quota_ready=when_quota_ready,
+        wait_seconds=wait_seconds,
+    )
+    return {
+        "pinned_workspace_root": ws_str,
+        "pinned_project_id": actual_pid,
+        "pinned_workspace_stat": st,
+        "approval_proof": proof,
+        "caller_client_id": caller_client_id,
+    }
 
 
 def _make_config(
@@ -160,6 +200,13 @@ async def test_runnerd_shared_history_low_new_then_yolo_continue_and_webhook(
             conversation_id=conv_uuid,
             enable_browser=True,
             wait_seconds=5,
+            **_yolo_proof_kwargs(
+                daemon,
+                message="execute plan",
+                conversation_id=conv_uuid,
+                enable_browser=True,
+                wait_seconds=5,
+            ),
         )
         assert yolo_res["ok"] is True, yolo_res
         assert yolo_res["status"] == JobStatus.COMPLETED.value
@@ -210,10 +257,15 @@ async def test_runnerd_shared_history_low_new_then_yolo_continue_and_webhook(
         second.state_db.close()
 
         # get_job & idempotent cancel on completed job
-        got = await client.get_job(low_res["job_id"])
+        got = await client.get_job(low_res["job_id"], caller_client_id="local-ipc")
         assert got["status"] == JobStatus.COMPLETED.value
-        assert (await client.get_job("job-does-not-exist"))["ok"] is False
-        cancelled_done = await client.cancel_turn(job_id=low_res["job_id"])
+        missing_job = await client.get_job("job-does-not-exist", caller_client_id="local-ipc")
+        assert missing_job["ok"] is False
+        cancelled_done = await client.cancel_turn(
+            job_id=low_res["job_id"],
+            caller_scopes=["agy:read", "agy:yolo"],
+            caller_client_id="local-ipc",
+        )
         assert cancelled_done["status"] == JobStatus.COMPLETED.value
     finally:
         await daemon.stop()
@@ -242,7 +294,7 @@ async def test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision
             pathway="low",
             conversation_uuid=None,
             existing_title=None,
-            log_file=tmp_path / "logs" / "deny.log",
+            log_file=tmp_path / "cache" / "deny.log",
             agy_bin=(sys.executable, str(_FAKE_AGY)),
             presence_dir=presence_dir,
             app_data_dir=app_data,
@@ -268,7 +320,7 @@ async def test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision
             pathway="yolo",
             conversation_uuid=None,
             existing_title=None,
-            log_file=tmp_path / "logs" / "eof.log",
+            log_file=tmp_path / "cache" / "eof.log",
             agy_bin=(sys.executable, str(_FAKE_AGY)),
             presence_dir=presence_dir,
             app_data_dir=app_data,
@@ -300,11 +352,14 @@ async def test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision
     )
     await daemon.start()
     try:
-        q_res = await daemon.dispatch_turn(
-            message="wedged sigterm",
-            pathway="yolo",
-            wait_seconds=5,
-        )
+        with monkeypatch.context() as mp_q:
+            mp_q.setattr("mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (False, "landlock"))
+            q_res = await daemon.dispatch_turn(
+                message="wedged sigterm",
+                pathway="yolo",
+                wait_seconds=5,
+                **_yolo_proof_kwargs(daemon, message="wedged sigterm", wait_seconds=5),
+            )
         assert q_res["status"] == JobStatus.FAILED.value
         assert "quarantined" in (q_res["error_message"] or "")
         # Let short-lived fake child (0.25s) exit naturally so quarantine releases cleanly
@@ -326,7 +381,7 @@ async def test_acp_worker_3_strike_deny_ignore_eof_quarantine_and_lock_collision
                 pathway="yolo",
                 conversation_uuid=busy_uuid,
                 existing_title="Busy Chat",
-                log_file=tmp_path / "logs" / "busy.log",
+                log_file=tmp_path / "cache" / "busy.log",
                 agy_bin=(sys.executable, str(_FAKE_AGY)),
                 presence_dir=presence_dir,
                 app_data_dir=app_data,
@@ -365,11 +420,16 @@ async def test_runnerd_wait_seconds_ack_cancel_active_and_queued(
             message="long running prompt",
             pathway="yolo",
             wait_seconds=0,
+            **_yolo_proof_kwargs(daemon, message="long running prompt", wait_seconds=0),
         )
         assert ack["status"] == JobStatus.RUNNING.value
         job_id = ack["job_id"]
         await asyncio.sleep(0.15)
-        cancelled = await client.cancel_turn(job_id=job_id)
+        cancelled = await client.cancel_turn(
+            job_id=job_id,
+            caller_scopes=["agy:read", "agy:yolo"],
+            caller_client_id="local-ipc",
+        )
         assert cancelled["status"] in (JobStatus.CANCELLED.value, JobStatus.COMPLETED.value)
 
         # Queued when_quota_ready turn cancelled before dispatch
@@ -379,7 +439,11 @@ async def test_runnerd_wait_seconds_ack_cancel_active_and_queued(
             when_quota_ready=True,
         )
         assert queued["status"] == JobStatus.QUEUED.value
-        q_cancel = await client.cancel_turn(job_id=queued["job_id"])
+        q_cancel = await client.cancel_turn(
+            job_id=queued["job_id"],
+            caller_scopes=["agy:read", "agy:yolo"],
+            caller_client_id="local-ipc",
+        )
         assert q_cancel["status"] == JobStatus.CANCELLED.value
     finally:
         await daemon.stop()
@@ -468,7 +532,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
             pathway="low",
             conversation_uuid=None,
             existing_title=None,
-            log_file=tmp_path / "spec.log",
+            log_file=tmp_path / "logs" / "spec.log",
             agy_bin=(sys.executable, "-u", str(_FAKE_AGY)),
             home_dir=tmp_path / "home",
             app_data_dir=app_data,
@@ -477,7 +541,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
         with monkeypatch.context() as mp:
             mp.setattr("mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (True, "ok"))
             bwrap_cmd, _, use_ll = _build_low_spawn_spec(req, ov, ["agy", "acp"])
-            assert bwrap_cmd[0] == "bwrap" and use_ll is False
+            assert Path(bwrap_cmd[0]).name == "bwrap" and use_ll is False
 
             mp.setattr("mcp_agy_link.agy.acp_worker.probe_landlock", lambda: 0)
             req_fb = AcpTurnRequest(
@@ -487,15 +551,18 @@ async def test_acp_worker_and_daemon_branch_coverage(
                 pathway="low",
                 conversation_uuid=None,
                 existing_title=None,
-                log_file=tmp_path / "fb.log",
+                log_file=tmp_path / "logs" / "fb.log",
                 home_dir=tmp_path / "home",
                 app_data_dir=app_data,
             )
             fb_cmd, _, fb_ll = _build_low_spawn_spec(req_fb, ov, ["agy", "acp"])
-            assert fb_cmd[0] == "bwrap" and fb_ll is False
+            assert Path(fb_cmd[0]).name == "bwrap" and fb_ll is False
 
             mp.setattr("mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (False, "no"))
-            with pytest.raises(RuntimeError, match="No supported read-only sandbox"):
+            with pytest.raises(
+                RuntimeError,
+                match="No network-isolating read-only sandbox|No supported read-only sandbox",
+            ):
                 _build_low_spawn_spec(req_fb, ov, ["agy", "acp"])
 
             mp.setattr("mcp_agy_link.agy.acp_worker.sys.platform", "darwin")
@@ -652,7 +719,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
         )
         assert q_turn["status"] == JobStatus.QUEUED.value
         for _ in range(30):
-            polled = await nyc.get_job(q_turn["job_id"])
+            polled = await nyc.get_job(q_turn["job_id"], caller_client_id="local-ipc")
             if polled.get("status") == JobStatus.COMPLETED.value:
                 break
             await asyncio.sleep(0.05)
@@ -663,13 +730,17 @@ async def test_acp_worker_and_daemon_branch_coverage(
         assert ny_daemon.active_conversation_ref("missing") is None
 
         # cancel_turn by conversation_id when idle -> NO_ACTIVE_TURN
-        idle_cancel = await nyc.cancel_turn(conversation_id=conv_id)
+        idle_cancel = await nyc.cancel_turn(
+            conversation_id=conv_id,
+            caller_scopes=["agy:read", "agy:yolo"],
+            caller_client_id="local-ipc",
+        )
         assert idle_cancel["status"] == "NO_ACTIVE_TURN"
         assert (await nyc.cancel_turn(job_id="missing-job"))["ok"] is False
 
         # Evict in-memory cache so get_job_payload reads from disk spool
         ny_daemon._job_outputs.clear()
-        from_spool = ny_daemon.get_job_payload(q_turn["job_id"])
+        from_spool = ny_daemon.get_job_payload(q_turn["job_id"], caller_client_id="local-ipc")
         assert "Ack:" in from_spool["response_text"]
     finally:
         await ny_daemon.stop()
@@ -704,7 +775,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
         "            sid = '22222222-3333-4444-8555-666666666666'\n"
         "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': sid}}\n"
         "        elif m == 'session/set_mode':\n"
-        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {}}\n"
+        "            resp = {'jsonrpc': '2.0', 'id': rid, 'result': {'modeId': 'plan'}}\n"
         "        elif m == 'session/prompt':\n"
         "            if allow_path:\n"
         "                pr = {'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission', "
@@ -735,7 +806,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
                 pathway=pw,  # type: ignore[arg-type]
                 conversation_uuid=conv_arg,
                 existing_title="Existing" if conv_arg else None,
-                log_file=tmp_path / "rpc_fail.log",
+                log_file=tmp_path / "cache" / "rpc_fail.log",
                 agy_bin=(sys.executable, str(rpc_helper)),
                 app_data_dir=app_data,
                 home_dir=tmp_path / "home",
@@ -755,7 +826,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
             pathway="low",
             conversation_uuid=None,
             existing_title=None,
-            log_file=tmp_path / "rpc_allow.log",
+            log_file=tmp_path / "cache" / "rpc_allow.log",
             agy_bin=(sys.executable, str(rpc_helper)),
             app_data_dir=app_data,
             home_dir=tmp_path / "home",
@@ -819,7 +890,7 @@ async def test_acp_worker_and_daemon_branch_coverage(
         assert q_stat.raw_mode == "pro"
         sent_hooks: list[str] = []
 
-        async def _patched_send_hook(url: str, payload: dict[str, Any]) -> int:
+        async def _patched_send_hook(url: str, payload: dict[str, Any], **_kwargs: Any) -> int:
             sent_hooks.append(url)
             return 200
 
@@ -832,7 +903,12 @@ async def test_acp_worker_and_daemon_branch_coverage(
         busy_id = "33333333-4444-4555-8666-777777777777"
         mm_cli_db.parent.mkdir(parents=True, exist_ok=True)
         # Seed conversation in cli_db so resolve_conversation finds it
-        first = await mm_daemon.dispatch_turn(message="seed", pathway="yolo", wait_seconds=5)
+        first = await mm_daemon.dispatch_turn(
+            message="seed",
+            pathway="yolo",
+            wait_seconds=5,
+            **_yolo_proof_kwargs(mm_daemon, message="seed", wait_seconds=5),
+        )
         seeded_uuid = first["conversation_uuid"]
         with PresenceLock.acquire(mm_app_data / "presence", seeded_uuid):
             busy_res = await mm_daemon.dispatch_turn(
@@ -840,6 +916,12 @@ async def test_acp_worker_and_daemon_branch_coverage(
                 pathway="yolo",
                 conversation_id=seeded_uuid,
                 wait_seconds=5,
+                **_yolo_proof_kwargs(
+                    mm_daemon,
+                    message="collide",
+                    conversation_id=seeded_uuid,
+                    wait_seconds=5,
+                ),
             )
         assert busy_res["status"] == JobStatus.FAILED.value
         _ = busy_id
@@ -851,7 +933,10 @@ async def test_acp_worker_and_daemon_branch_coverage(
 
             mp.setattr("mcp_agy_link.runner.daemon.run_acp_turn", _boom)
             crash_res = await mm_daemon.dispatch_turn(
-                message="crash", pathway="yolo", wait_seconds=5
+                message="crash",
+                pathway="yolo",
+                wait_seconds=5,
+                **_yolo_proof_kwargs(mm_daemon, message="crash", wait_seconds=5),
             )
             assert crash_res["status"] == JobStatus.FAILED.value
             assert "synthetic worker crash" in (crash_res["error_message"] or "")
@@ -863,14 +948,29 @@ async def test_acp_worker_and_daemon_branch_coverage(
             pathway="yolo",
             conversation_id=seeded_uuid,
             wait_seconds=0,
+            **_yolo_proof_kwargs(
+                mm_daemon,
+                message="long for conv cancel",
+                conversation_id=seeded_uuid,
+                wait_seconds=0,
+            ),
         )
         await asyncio.sleep(0.15)
-        by_conv = await mm_daemon.cancel_turn(conversation_id=seeded_uuid)
+        by_conv = await mm_daemon.cancel_turn(
+            conversation_id=seeded_uuid,
+            caller_scopes=["agy:read", "agy:yolo"],
+            caller_client_id="local-ipc",
+        )
         assert by_conv["status"] in (JobStatus.CANCELLED.value, JobStatus.COMPLETED.value)
         _ = long_turn
 
         # Start another slow turn and let stop() cancel active tasks + serve_forever cancellation
-        await mm_daemon.dispatch_turn(message="stop while active", pathway="yolo", wait_seconds=0)
+        await mm_daemon.dispatch_turn(
+            message="stop while active",
+            pathway="yolo",
+            wait_seconds=0,
+            **_yolo_proof_kwargs(mm_daemon, message="stop while active", wait_seconds=0),
+        )
         await asyncio.sleep(0.1)
     finally:
         await mm_daemon.stop()
@@ -961,9 +1061,16 @@ async def test_acp_worker_and_daemon_branch_coverage(
             monkeypatch.setenv("FAKE_AGY_IGNORE_EOF", "1")
             monkeypatch.setenv("FAKE_AGY_IGNORE_EOF_SECONDS", "0.35")
             monkeypatch.setenv("FAKE_AGY_IGNORE_SIGTERM", "1")
-            q_active = await q_daemon.dispatch_turn(
-                message="q stop", pathway="yolo", wait_seconds=5
-            )
+            with monkeypatch.context() as mp_q2:
+                mp_q2.setattr(
+                    "mcp_agy_link.agy.acp_worker.probe_bwrap", lambda: (False, "landlock")
+                )
+                q_active = await q_daemon.dispatch_turn(
+                    message="q stop",
+                    pathway="yolo",
+                    wait_seconds=5,
+                    **_yolo_proof_kwargs(q_daemon, message="q stop", wait_seconds=5),
+                )
             assert q_active["status"] == JobStatus.FAILED.value
         finally:
             await q_daemon.stop()
@@ -1080,6 +1187,7 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
             state_db_path=state_dir / "state.db",
             cache_dir=custom_cache,
             allow_yolo=True,
+            allow_unattended_yolo=True,
             wait_seconds=8,
         )
         with StateDB(cfg.state_db_path) as pre_db:
@@ -1090,6 +1198,7 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
                     title="Pre Crash",
                     pathway="low",
                     status=JobStatus.RUNNING,
+                    caller_client_id="local-ipc",
                 )
             )
 
@@ -1129,7 +1238,7 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
         await daemon.start()
         try:
             # Pre-crash RUNNING job was reconciled on start()
-            reconciled = daemon.get_job_payload("job-pre-crash")
+            reconciled = daemon.get_job_payload("job-pre-crash", caller_client_id="local-ipc")
             assert reconciled["status"] == JobStatus.FAILED.value
 
             # Orphaned RUNNING job inserted without in-memory task is cancelled deterministically
@@ -1140,9 +1249,14 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
                     title="Orphan Cancel",
                     pathway="low",
                     status=JobStatus.RUNNING,
+                    caller_client_id="local-ipc",
                 )
             )
-            c_orphan = await daemon.cancel_turn(job_id="job-orphan-cancel")
+            c_orphan = await daemon.cancel_turn(
+                job_id="job-orphan-cancel",
+                caller_scopes=["agy:read", "agy:yolo"],
+                caller_client_id="local-ipc",
+            )
             assert c_orphan["status"] == JobStatus.CANCELLED.value
 
             # Queued YOLO turn with enable_browser=True
@@ -1151,6 +1265,12 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
                 pathway="yolo",
                 when_quota_ready=True,
                 enable_browser=True,
+                **_yolo_proof_kwargs(
+                    daemon,
+                    message="inspect gemini devmode",
+                    enable_browser=True,
+                    when_quota_ready=True,
+                ),
             )
             # Queued YOLO turn with slash_command="/plan"
             q_slash = await daemon.dispatch_turn(
@@ -1158,20 +1278,26 @@ async def test_reality_checker_regressions_queued_yolo_custom_cache_and_orphan_r
                 pathway="yolo",
                 when_quota_ready=True,
                 slash_command="/plan",
+                **_yolo_proof_kwargs(
+                    daemon,
+                    message="outline architecture",
+                    slash_command="/plan",
+                    when_quota_ready=True,
+                ),
             )
             for jid in (q_browser["job_id"], q_slash["job_id"]):
                 for _ in range(40):
-                    got = daemon.get_job_payload(jid)
+                    got = daemon.get_job_payload(jid, caller_client_id="local-ipc")
                     if got["status"] == JobStatus.COMPLETED.value:
                         break
                     await asyncio.sleep(0.05)
 
-            got_browser = daemon.get_job_payload(q_browser["job_id"])
+            got_browser = daemon.get_job_payload(q_browser["job_id"], caller_client_id="local-ipc")
             assert got_browser["status"] == JobStatus.COMPLETED.value
             assert "/browser inspect gemini devmode" in got_browser["response_text"]
             assert (custom_cache / f"{q_browser['job_id']}.log").is_file()
 
-            got_slash = daemon.get_job_payload(q_slash["job_id"])
+            got_slash = daemon.get_job_payload(q_slash["job_id"], caller_client_id="local-ipc")
             assert got_slash["status"] == JobStatus.COMPLETED.value
             assert "/plan outline architecture" in got_slash["response_text"]
         finally:
