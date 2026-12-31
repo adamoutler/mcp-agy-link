@@ -160,6 +160,7 @@ def test_sec_runtime_004_uvicorn_proxy_headers_false_and_wildcard_cidr_rejected(
     ws.mkdir()
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("MCP_AGY_TRUSTED_PROXIES", raising=False)
 
     captured_kwargs: dict[str, object] = {}
     captured_proxies: list[tuple[str, ...]] = []

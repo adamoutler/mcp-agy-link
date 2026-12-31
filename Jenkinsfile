@@ -57,7 +57,7 @@ pipeline {
                         uv run ruff check src tests scripts
                         uv run ruff format --check src tests scripts
                         uv run mypy --strict src tests scripts
-                        unset MCP_AGY_DEFAULT_DIR
+                        unset MCP_AGY_DEFAULT_DIR MCP_AGY_TRUSTED_PROXIES MCP_AGY_PUBLISH_HOST MCP_AGY_ALLOW_UNATTENDED_YOLO MCP_AGY_PUBLIC_URL MCP_AGY_LOGO_URL MCP_AGY_PORT
                         timeout --foreground 300 uv run pytest -W error --cov=mcp_agy_link --cov-branch --cov-fail-under=95 </dev/null
                     fi
                 '''
