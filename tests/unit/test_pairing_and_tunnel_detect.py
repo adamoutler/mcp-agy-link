@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -245,7 +246,14 @@ def test_detect_ingress_tailscale_funnel_and_cloudflared_probes(tmp_path: Path) 
     assert rep_cf_warn.ok is True
     assert rep_cf_warn.kind == "cloudflare_named"
     assert rep_cf_warn.mcp_url == "https://agy.example.org/mcp"
-    assert any("trycloudflare.com" in w for w in rep_cf_warn.warnings)
+    assert any(
+        "ephemeral" in w
+        and any(
+            urlparse(f"https://{tok.lstrip('*.')}").hostname == "trycloudflare.com"
+            for tok in re.findall(r"[A-Za-z0-9*.-]+\.[A-Za-z]{2,}", w)
+        )
+        for w in rep_cf_warn.warnings
+    )
     assert any("httpHostHeader" in w for w in rep_cf_warn.warnings)
 
     cf_with_hdr = tmp_path / "cf_hdr.yml"
@@ -518,7 +526,7 @@ def test_dockerfile_and_release_workflow_security_contracts() -> None:
     release_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert '"v*"' in release_yml
     assert "id-token: write" in release_yml
-    assert "pypa/gh-action-pypi-publish@release/v1" in release_yml
+    assert re.search(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}\s+#\s*release/v1", release_yml)
     assert "uv build --wheel" in release_yml
     assert "py3-none-any.whl" in release_yml
     assert "platforms: linux/amd64,linux/arm64" in release_yml
