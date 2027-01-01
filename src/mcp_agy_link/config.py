@@ -402,6 +402,10 @@ def _validate_workspace_root_rules(
     return resolved
 
 
+class WorkspaceNotFoundError(ValueError):
+    """Raised when a safe workspace root path does not exist on disk."""
+
+
 def validate_safe_workspace_root(
     candidate: Path,
     *,
@@ -409,19 +413,42 @@ def validate_safe_workspace_root(
     state_dir: Path | None = None,
     cache_dir: Path | None = None,
     env: Mapping[str, str] | None = None,
+    require_exists: bool = True,
 ) -> Path:
-    """Validate that *candidate* is an existing directory disjoint from $HOME and vaults.
+    """Validate that *candidate* is disjoint from $HOME, OS roots, and vaults.
+
+    When ``require_exists=True`` (the default), *candidate* must also exist on disk as a
+    directory (raising :class:`WorkspaceNotFoundError` if absent). When
+    ``require_exists=False``, all safety rules still run and any existing non-directory or
+    inaccessible path is still rejected.
 
     Prevents Pathway 1 additive Landlock/bwrap/Seatbelt rules from ever collapsing onto
     ``$HOME`` (or any ancestor of ``$HOME`` or credential vaults like ``~/.ssh``,
     ``~/.aws``, ``~/.gnupg``, ``~/.config/gcloud``, ``~/.kube``, or ``state_dir``).
     """
-    resolved = candidate.expanduser().resolve()
-    if not resolved.exists() or not resolved.is_dir():
-        raise ValueError(f"default_dir does not exist or is not a directory: {resolved}")
-    return _validate_workspace_root_rules(
+    try:
+        resolved = candidate.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve workspace root {candidate}: {exc}") from exc
+
+    validated = _validate_workspace_root_rules(
         resolved, home_dir=home_dir, state_dir=state_dir, cache_dir=cache_dir, env=env
     )
+
+    try:
+        st = os.stat(validated)
+    except FileNotFoundError as exc:
+        if require_exists:
+            raise WorkspaceNotFoundError(
+                f"default_dir does not exist or is not a directory: {validated}"
+            ) from exc
+        return validated
+    except OSError as exc:
+        raise ValueError(f"Cannot access workspace root {validated}: {exc}") from exc
+
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"default_dir does not exist or is not a directory: {validated}")
+    return validated
 
 
 _BIDI_AND_C1_RE = re.compile(r"[\x80-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")

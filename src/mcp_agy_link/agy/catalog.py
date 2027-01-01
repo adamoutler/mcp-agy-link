@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from mcp_agy_link.agy.locks import _has_symlink_ancestor, _verify_trusted_ancestor_chain
 from mcp_agy_link.config import (
     AppConfig,
+    WorkspaceNotFoundError,
     no_project_dir_path,
     validate_safe_workspace_root,
 )
@@ -254,6 +255,7 @@ def _validate_catalog_workspace_root(
     home_dir: Path | None = None,
     state_dir: Path | None = None,
     cache_dir: Path | None = None,
+    require_exists: bool = True,
 ) -> Path:
     """Validate *candidate* against ``validate_safe_workspace_root`` plus OS subtrees & keyrings."""
     resolved = validate_safe_workspace_root(
@@ -261,6 +263,7 @@ def _validate_catalog_workspace_root(
         home_dir=home_dir,
         state_dir=state_dir,
         cache_dir=cache_dir,
+        require_exists=False,
     )
     if cache_dir is not None:
         for protected_cache in (cache_dir, cache_dir.parent / "tmp"):
@@ -283,6 +286,15 @@ def _validate_catalog_workspace_root(
         raise ValueError(
             f"Workspace root overlaps protected keyring vault ({keyrings}): {resolved}"
         )
+    if require_exists:
+        try:
+            st = os.stat(resolved)
+        except FileNotFoundError as exc:
+            raise WorkspaceNotFoundError(f"Workspace root does not exist: {resolved}") from exc
+        except OSError as exc:
+            raise ValueError(f"Cannot access workspace root {resolved}: {exc}") from exc
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Workspace root is not a directory: {resolved}")
     return resolved
 
 
@@ -965,6 +977,7 @@ def list_conversations(
     state_db: StateDB | None = None,
     projects_dir: Path | None = None,
     pathway: Pathway = "low",
+    require_workspace_exists: bool = True,
 ) -> list[ConversationSummary]:
     """List top-level, non-killed conversations across CLI and optional Desktop DBs."""
     if pathway not in ("low", "yolo"):
@@ -1036,6 +1049,7 @@ def list_conversations(
                 pathway=pathway,
                 explicit_workspace=explicit_ws,
                 explicit_project_id=explicit_pid,
+                require_workspace_exists=require_workspace_exists,
             )
         except ProjectConversationMismatchError:
             continue
@@ -1082,6 +1096,7 @@ def _to_existing_target(
     pathway: Pathway = "low",
     explicit_workspace: Path | None = None,
     explicit_project_id: str | None = None,
+    require_workspace_exists: bool = True,
 ) -> ExistingConversationTarget:
     if pathway not in ("low", "yolo"):
         raise ValueError(f"Unsupported pathway: {pathway!r}")
@@ -1134,8 +1149,14 @@ def _to_existing_target(
                         home_dir=eff_home,
                         state_dir=config.state_dir if config is not None else None,
                         cache_dir=config.cache_dir if config is not None else None,
+                        require_exists=require_workspace_exists,
                     )
                 )
+            except WorkspaceNotFoundError as exc:
+                raise ProjectConversationMismatchError(
+                    f"Conversation {summary.conversation_id} workspace directory does not exist "
+                    "or is not mounted in this environment."
+                ) from exc
             except ValueError as exc:
                 raise ProjectConversationMismatchError(
                     f"Conversation {summary.conversation_id} points to unsafe workspace root."
@@ -1178,6 +1199,7 @@ def resolve_conversation(
     state_db: StateDB | None = None,
     projects_dir: Path | None = None,
     pathway: Pathway = "low",
+    require_workspace_exists: bool = True,
 ) -> NewConversationTarget | ExistingConversationTarget:
     """Resolve a conversation query to a New or Existing conversation target.
 
@@ -1267,6 +1289,7 @@ def resolve_conversation(
             pathway=pathway,
             explicit_workspace=explicit_workspace,
             explicit_project_id=explicit_project_id,
+            require_workspace_exists=require_workspace_exists,
         )
 
     all_convs = list_conversations(
@@ -1278,6 +1301,7 @@ def resolve_conversation(
         state_db=state_db,
         projects_dir=projects_dir,
         pathway=pathway,
+        require_workspace_exists=False,
     )
 
     scoped_convs = (
@@ -1307,6 +1331,7 @@ def resolve_conversation(
             pathway=pathway,
             explicit_workspace=explicit_workspace,
             explicit_project_id=explicit_project_id,
+            require_workspace_exists=require_workspace_exists,
         )
 
     if _HEX_PREFIX_RE.match(stripped):
@@ -1320,6 +1345,7 @@ def resolve_conversation(
                 pathway=pathway,
                 explicit_workspace=explicit_workspace,
                 explicit_project_id=explicit_project_id,
+                require_workspace_exists=require_workspace_exists,
             )
         if len(matches) > 1:
             raise AmbiguousConversationError([c.to_ref().format_canonical() for c in matches[:3]])
@@ -1334,6 +1360,7 @@ def resolve_conversation(
             pathway=pathway,
             explicit_workspace=explicit_workspace,
             explicit_project_id=explicit_project_id,
+            require_workspace_exists=require_workspace_exists,
         )
     if len(exact_title_matches) > 1:
         raise AmbiguousConversationError(
@@ -1349,6 +1376,7 @@ def resolve_conversation(
             pathway=pathway,
             explicit_workspace=explicit_workspace,
             explicit_project_id=explicit_project_id,
+            require_workspace_exists=require_workspace_exists,
         )
     if len(substring_matches) > 1:
         raise AmbiguousConversationError(
@@ -1365,6 +1393,7 @@ def resolve_conversation(
             pathway=pathway,
             explicit_workspace=explicit_workspace,
             explicit_project_id=explicit_project_id,
+            require_workspace_exists=require_workspace_exists,
         )
     if len(token_matches) > 1:
         raise AmbiguousConversationError([c.to_ref().format_canonical() for c in token_matches[:3]])

@@ -16,13 +16,14 @@ from mcp_agy_link.agy.catalog import (
     NewConversationTarget,
     ProjectConversationMismatchError,
     UnknownProjectError,
+    _validate_catalog_workspace_root,
     discover_projects,
     list_conversations,
     open_readonly_summary_db,
     resolve_conversation,
     resolve_workspace,
 )
-from mcp_agy_link.config import AppConfig
+from mcp_agy_link.config import AppConfig, WorkspaceNotFoundError, validate_safe_workspace_root
 from mcp_agy_link.models import JobRecord, JobStatus
 from mcp_agy_link.store.state_db import StateDB
 
@@ -866,3 +867,195 @@ def test_catalog_edge_branches_for_coverage(tmp_path: Path) -> None:
         with pytest.raises(sqlite3.OperationalError):
             open_readonly_summary_db(db_path)
     assert boom.closed is True
+
+
+def test_validate_safe_workspace_root_require_exists_and_security_order(tmp_path: Path) -> None:
+    """Safety rules must run before existence checks and reject non-dirs / symlink loops."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    missing_safe = tmp_path / "DegenerativePixels"
+
+    # Safe nonexistent path: allowed only when require_exists=False
+    assert (
+        validate_safe_workspace_root(missing_safe, home_dir=fake_home, require_exists=False)
+        == missing_safe.resolve()
+    )
+    assert (
+        _validate_catalog_workspace_root(missing_safe, home_dir=fake_home, require_exists=False)
+        == missing_safe.resolve()
+    )
+    with pytest.raises(WorkspaceNotFoundError):
+        validate_safe_workspace_root(missing_safe, home_dir=fake_home, require_exists=True)
+    with pytest.raises(WorkspaceNotFoundError):
+        _validate_catalog_workspace_root(missing_safe, home_dir=fake_home, require_exists=True)
+
+    # Unsafe nonexistent paths must raise plain ValueError (never WorkspaceNotFoundError)
+    for unsafe_missing in (
+        Path("/etc/nonexistent-subdir"),
+        fake_home / ".ssh" / "nonexistent-subdir",
+        fake_home / ".local" / "share" / "keyrings" / "nonexistent-subdir",
+    ):
+        for req in (False, True):
+            with pytest.raises(ValueError) as exc_info:
+                _validate_catalog_workspace_root(
+                    unsafe_missing, home_dir=fake_home, require_exists=req
+                )
+            assert not isinstance(exc_info.value, WorkspaceNotFoundError)
+
+    # Existing regular file and NotADirectoryError child must fail even with require_exists=False
+    reg_file = tmp_path / "not_a_dir.txt"
+    reg_file.write_text("hi", encoding="utf-8")
+    with pytest.raises(ValueError) as exc_file:
+        validate_safe_workspace_root(reg_file, home_dir=fake_home, require_exists=False)
+    assert not isinstance(exc_file.value, WorkspaceNotFoundError)
+    with pytest.raises(ValueError) as exc_notdir:
+        validate_safe_workspace_root(reg_file / "child", home_dir=fake_home, require_exists=False)
+    assert not isinstance(exc_notdir.value, WorkspaceNotFoundError)
+
+    # Symlink loop must raise ValueError (not unhandled RuntimeError)
+    loop_a = tmp_path / "loop_a"
+    loop_b = tmp_path / "loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    with pytest.raises(ValueError) as exc_loop:
+        validate_safe_workspace_root(loop_a, home_dir=fake_home, require_exists=False)
+    assert not isinstance(exc_loop.value, WorkspaceNotFoundError)
+
+
+def test_unmounted_workspace_conversation_read_vs_exec(tmp_path: Path) -> None:
+    """Unmounted host-workspace chats are readable/listable but fail closed on execution."""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    default_dir = tmp_path / "MeatloafBot"
+    default_dir.mkdir()
+    state_dir = tmp_path / "state"
+    cache_dir = tmp_path / "cache"
+    config = AppConfig(
+        default_dir=default_dir,
+        state_dir=state_dir,
+        state_db_path=state_dir / "state.db",
+        cache_dir=cache_dir,
+        home_dir=fake_home,
+    )
+
+    unmounted_ws = tmp_path / "DegenerativePixels"
+    unsafe_missing_ws = fake_home / ".ssh" / "missing-vault-sub"
+    u_mounted = "11111111-1111-1111-1111-111111111111"
+    u_unmounted = "c9a23bab-d3ac-424a-9dcd-c7d167878657"
+    u_unsafe = "22222222-2222-2222-2222-222222222222"
+
+    cli_db = tmp_path / "cli.db"
+    missing_desktop = tmp_path / "missing-desktop.db"
+    _create_summary_db(
+        cli_db,
+        [
+            (
+                u_mounted,
+                "Mounted Chat",
+                "preview mounted",
+                3,
+                "2027-01-01T10:00:00Z",
+                json.dumps([f"file://{default_dir}"]),
+                "IDLE",
+                "cli",
+                "proj-mounted",
+                None,
+                0,
+                0,
+                0,
+                "",
+            ),
+            (
+                u_unmounted,
+                "Plan animated video for ActuallyReviewed",
+                "preview video",
+                57,
+                "2027-01-01T16:04:53Z",
+                json.dumps([f"file://{unmounted_ws}"]),
+                "IDLE",
+                "cli",
+                "899850b1-9b6b-4243-bbfa-b10dae98dd41",
+                None,
+                0,
+                0,
+                0,
+                "",
+            ),
+            (
+                u_unsafe,
+                "Unsafe Vault Chat",
+                "preview unsafe",
+                1,
+                "2027-01-01T17:00:00Z",
+                json.dumps([f"file://{unsafe_missing_ws}"]),
+                "IDLE",
+                "cli",
+                "proj-unsafe",
+                None,
+                0,
+                0,
+                0,
+                "",
+            ),
+        ],
+    )
+
+    # Read-only listing includes unmounted safe chat, excludes unsafe vault chat
+    listed_read = list_conversations(
+        config,
+        limit=10,
+        cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
+        require_workspace_exists=False,
+    )
+    assert [c.conversation_id for c in listed_read] == [u_unmounted, u_mounted]
+
+    # Default (fail-closed) listing includes only mounted chats
+    listed_exec = list_conversations(
+        config,
+        limit=10,
+        cli_db_path=cli_db,
+        desktop_db_path=missing_desktop,
+    )
+    assert [c.conversation_id for c in listed_exec] == [u_mounted]
+
+    # Read-only resolution by exact UUID and fuzzy title succeeds for unmounted safe chat
+    for q in (u_unmounted, "animated video", "latest"):
+        target = resolve_conversation(
+            q,
+            config,
+            default_to_new=False,
+            cli_db_path=cli_db,
+            desktop_db_path=missing_desktop,
+            require_workspace_exists=False,
+        )
+        assert isinstance(target, ExistingConversationTarget)
+        assert target.ref.uuid == u_unmounted
+        assert target.workspace_root == unmounted_ws.resolve()
+
+    # Execution-mode resolution fails closed with accurate unmounted error (never "unsafe")
+    for q in (u_unmounted, "latest"):
+        with pytest.raises(
+            ProjectConversationMismatchError,
+            match="does not exist or is not mounted",
+        ):
+            resolve_conversation(
+                q,
+                config,
+                default_to_new=False,
+                cli_db_path=cli_db,
+                desktop_db_path=missing_desktop,
+                require_workspace_exists=True,
+            )
+
+    # Unsafe nonexistent vault chat is ALWAYS rejected as "unsafe workspace root"
+    for req in (False, True):
+        with pytest.raises(ProjectConversationMismatchError, match="unsafe workspace root"):
+            resolve_conversation(
+                u_unsafe,
+                config,
+                default_to_new=False,
+                cli_db_path=cli_db,
+                desktop_db_path=missing_desktop,
+                require_workspace_exists=req,
+            )

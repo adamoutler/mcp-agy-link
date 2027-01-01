@@ -1247,6 +1247,7 @@ def create_mcp_server(
                             desktop_db_path=desktop_db_path,
                             state_db=sdb,
                             projects_dir=projects_dir,
+                            require_workspace_exists=False,
                         ),
                     )
                     active_job = sdb.find_active_or_queued_job_for_conversation(target.ref.uuid)
@@ -1352,6 +1353,7 @@ def create_mcp_server(
                     cli_db_path=cli_db_path,
                     desktop_db_path=desktop_db_path,
                     projects_dir=projects_dir,
+                    require_workspace_exists=False,
                 )
                 preview = next(
                     (c.preview for c in convs if c.conversation_id == target.ref.uuid),
@@ -1403,6 +1405,7 @@ def create_mcp_server(
                             desktop_db_path=desktop_db_path,
                             state_db=sdb,
                             projects_dir=projects_dir,
+                            require_workspace_exists=False,
                         ),
                     )
                     active_job = sdb.find_active_or_queued_job_for_conversation(target.ref.uuid)
@@ -1482,6 +1485,7 @@ def create_mcp_server(
                             desktop_db_path=desktop_db_path,
                             state_db=temp_sdb,
                             projects_dir=projects_dir,
+                            require_workspace_exists=False,
                         )
                     finally:
                         if temp_sdb is not None:

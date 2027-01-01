@@ -1440,6 +1440,7 @@ class RunnerDaemon:
                 cli_db_path=self.cli_db_path,
                 state_db=self._state_db,
                 projects_dir=self.projects_dir,
+                require_workspace_exists=False,
             )
             if isinstance(target, ExistingConversationTarget):
                 conv_uuid = target.ref.uuid
