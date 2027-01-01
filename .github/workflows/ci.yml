@@ -6,18 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  test-and-build:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-        python-version: ["3.11", "3.12", "3.13"]
+  lint-and-build:
+    name: Lint, Typecheck & Wheel (Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -26,7 +26,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.12"
           enable-cache: true
 
       - name: Install dependencies
@@ -44,9 +44,6 @@ jobs:
       - name: Mypy strict type check
         run: uv run mypy --strict src tests scripts
 
-      - name: Run unit tests with coverage
-        run: uv run pytest -W error --cov=src/mcp_agy_link --cov=scripts --cov-report=term-missing
-
       - name: Build wheel
         run: uv build --wheel
 
@@ -59,9 +56,163 @@ jobs:
 
       - name: Verify --no-build wheel install and licenses in isolated venv
         run: |
-          uv venv .isolated-venv --python "${{ matrix.python-version }}"
+          uv venv .isolated-venv --python "3.12"
           uv pip install --python .isolated-venv/bin/python --no-build dist/*py3-none-any.whl
           .isolated-venv/bin/mcp-agy-link --version
           .isolated-venv/bin/python -P -s -m mcp_agy_link --version
           .isolated-venv/bin/python scripts/check_licenses.py
           rm -rf .isolated-venv
+
+  unit-tests:
+    name: Unit Tests & Coverage (Python 3.12, 4x Parallel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Run unit tests in 4 parallel shards with combined coverage
+        run: |
+          set -euo pipefail
+          unset MCP_AGY_DEFAULT_DIR MCP_AGY_TRUSTED_PROXIES MCP_AGY_PUBLISH_HOST MCP_AGY_ALLOW_UNATTENDED_YOLO MCP_AGY_PUBLIC_URL MCP_AGY_LOGO_URL MCP_AGY_PORT
+          python3 - <<'PY' 2>&1 | tee ci-unit-tests.log
+          import glob, os, subprocess, sys, time
+
+          t0 = time.monotonic()
+          files = sorted(glob.glob("tests/**/test_*.py", recursive=True))
+          n_shards = min(4, max(1, os.cpu_count() or 2))
+          shards = [files[i::n_shards] for i in range(n_shards)]
+          procs = []
+          for idx, sfiles in enumerate(shards):
+              if not sfiles:
+                  continue
+              env = os.environ.copy()
+              env["COVERAGE_FILE"] = f".coverage.shard.{idx}"
+              procs.append(
+                  (
+                      idx,
+                      subprocess.Popen(
+                          [
+                              "uv",
+                              "run",
+                              "pytest",
+                              "-W",
+                              "error",
+                              "-q",
+                              "--cov=src/mcp_agy_link",
+                              "--cov=scripts",
+                              "--cov-fail-under=0",
+                              "--cov-report=",
+                              *sfiles,
+                          ],
+                          env=env,
+                      ),
+                  )
+              )
+          failed = [(idx, p.wait()) for idx, p in procs]
+          print(f"Shards completed in {time.monotonic() - t0:.1f}s: {failed}", flush=True)
+          bad = [rc for _, rc in failed if rc != 0]
+          if bad:
+              sys.exit(bad[0])
+          PY
+          uv run coverage combine .coverage.shard.* 2>&1 | tee -a ci-unit-tests.log
+          uv run coverage report --fail-under=95 --show-missing 2>&1 | tee -a ci-unit-tests.log
+
+      - name: Upload Forgejo CI log to Dash
+        if: always() && github.server_url != 'https://github.com'
+        env:
+          DASH_API_URL: ${{ secrets.DASH_API_URL }}
+          DASH_API_TOKEN: ${{ secrets.DASH_API_TOKEN }}
+        run: |
+          if [ -n "${DASH_API_URL:-}" ] && [ -n "${DASH_API_TOKEN:-}" ] && [ -f ci-unit-tests.log ]; then
+            curl -fsS -X POST "${DASH_API_URL}/api/logs?provider=forgejo&owner=${GITHUB_REPOSITORY_OWNER}&repo=${GITHUB_EVENT_REPOSITORY_NAME:-mcp-agy-link}&workflow_id=ci.yml&sha=${GITHUB_SHA}" \
+              -H "Authorization: Bearer ${DASH_API_TOKEN}" \
+              -H "Content-Type: text/plain" \
+              --data-binary @ci-unit-tests.log || true
+          fi
+
+  compat-matrix:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    if: github.server_url == 'https://github.com'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-24.04-arm
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Run unit tests in parallel shards
+        run: |
+          set -euo pipefail
+          unset MCP_AGY_DEFAULT_DIR MCP_AGY_TRUSTED_PROXIES MCP_AGY_PUBLISH_HOST MCP_AGY_ALLOW_UNATTENDED_YOLO MCP_AGY_PUBLIC_URL MCP_AGY_LOGO_URL MCP_AGY_PORT
+          python3 - <<'PY'
+          import glob, os, subprocess, sys, time
+
+          t0 = time.monotonic()
+          files = sorted(glob.glob("tests/**/test_*.py", recursive=True))
+          n_shards = min(4, max(1, os.cpu_count() or 2))
+          shards = [files[i::n_shards] for i in range(n_shards)]
+          procs = []
+          for idx, sfiles in enumerate(shards):
+              if not sfiles:
+                  continue
+              env = os.environ.copy()
+              env["COVERAGE_FILE"] = f".coverage.shard.{idx}"
+              procs.append(
+                  (
+                      idx,
+                      subprocess.Popen(
+                          [
+                              "uv",
+                              "run",
+                              "pytest",
+                              "-W",
+                              "error",
+                              "-q",
+                              "--cov=src/mcp_agy_link",
+                              "--cov=scripts",
+                              "--cov-fail-under=0",
+                              "--cov-report=",
+                              *sfiles,
+                          ],
+                          env=env,
+                      ),
+                  )
+              )
+          failed = [(idx, p.wait()) for idx, p in procs]
+          print(f"Shards completed in {time.monotonic() - t0:.1f}s: {failed}", flush=True)
+          bad = [rc for _, rc in failed if rc != 0]
+          if bad:
+              sys.exit(bad[0])
+          PY
+          uv run coverage combine .coverage.shard.*
+          uv run coverage report --fail-under=95 --skip-covered
