@@ -230,6 +230,11 @@ async def test_http_icon_endpoints_mcp_initialize_icons_and_consent_xss_csp(
                 "https://storage.googleapis.com/dash-hackedyour-info-assets/"
                 "mcp-agy-link/icon-192.png"
             )
+            prm_gcs = (await cl_gcs.get("/.well-known/oauth-protected-resource")).json()
+            assert prm_gcs["logo_uri"] == (
+                "https://storage.googleapis.com/dash-hackedyour-info-assets/"
+                "mcp-agy-link/icon-192.png"
+            )
 
         app_reopen = create_http_app(
             cfg,

@@ -1372,6 +1372,7 @@ def build_oauth_routes(
     issuer = provider.public_issuer
 
     async def protected_resource_metadata(_request: Request) -> JSONResponse:
+        logo_uri = provider.config.logo_url or f"{issuer}/icon.svg"
         return JSONResponse(
             {
                 "resource": canonical_mcp_resource(issuer),
@@ -1379,6 +1380,7 @@ def build_oauth_routes(
                 "scopes_supported": provider.supported_scopes(),
                 "bearer_methods_supported": ["header"],
                 "resource_name": "mcp-agy-link",
+                "logo_uri": logo_uri,
             }
         )
 
