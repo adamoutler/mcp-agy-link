@@ -1555,7 +1555,16 @@ async def run_acp_turn(
                 else:
                     msg = await _next_msg()
                 if msg is None:
-                    raise RuntimeError(f"ACP child closed stdout during {method}")
+                    stderr_detail = ""
+                    if stderr_task is not None:
+                        with contextlib.suppress(Exception):
+                            raw_err = await asyncio.wait_for(
+                                asyncio.shield(stderr_task), timeout=0.25
+                            )
+                            clean_err = _safe_error_text(raw_err.strip())
+                            if clean_err:
+                                stderr_detail = f" (stderr: {clean_err[:256]})"
+                    raise RuntimeError(f"ACP child closed stdout during {method}{stderr_detail}")
                 if msg is _CANCELLED_SENTINEL:
                     raise asyncio.CancelledError("Turn cancelled")
                 if not isinstance(msg, dict) or not msg:

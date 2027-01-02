@@ -637,7 +637,7 @@ def test_sec_agyv2_005_yolo_bwrap_preference_multi_state_and_nondumpable(
             side_effect=_mark_nondump,
         ),
     ):
-        tramp_argv, _ = _build_yolo_spawn_spec(req, ["agy", "acp"])
+        tramp_argv, _ = _build_yolo_spawn_spec(req, [sys.executable, "-c", "pass"])
         assert nondump_called == [True]
         assert tramp_argv.count("--yolo-state-dir") >= 2
         assert str(cfg.state_dir.resolve()) in tramp_argv

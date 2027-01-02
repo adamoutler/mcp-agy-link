@@ -135,7 +135,7 @@ jobs:
           DASH_API_TOKEN: ${{ secrets.DASH_API_TOKEN }}
         run: |
           if [ -n "${DASH_API_URL:-}" ] && [ -n "${DASH_API_TOKEN:-}" ] && [ -f ci-unit-tests.log ]; then
-            curl -fsS -X POST "${DASH_API_URL}/api/logs?provider=forgejo&owner=${GITHUB_REPOSITORY_OWNER}&repo=${GITHUB_EVENT_REPOSITORY_NAME:-mcp-agy-link}&workflow_id=ci.yml&sha=${GITHUB_SHA}" \
+            curl -fsS -X POST "${DASH_API_URL}/api/logs?provider=forgejo&owner=${GITHUB_REPOSITORY_OWNER}&repo=${GITHUB_EVENT_REPOSITORY_NAME:-mcp-agy-link}&workflow_id=ci.yml&run_id=${GITHUB_RUN_ID}&sha=${GITHUB_SHA}" \
               -H "Authorization: Bearer ${DASH_API_TOKEN}" \
               -H "Content-Type: text/plain" \
               --data-binary @ci-unit-tests.log || true
