@@ -178,6 +178,9 @@ jobs:
           if ! command -v bwrap >/dev/null 2>&1; then
             sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
           fi
+          if ! bwrap --unshare-net --ro-bind / / /bin/true >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fi
 
       - name: Install dependencies
         run: uv sync --frozen --dev
