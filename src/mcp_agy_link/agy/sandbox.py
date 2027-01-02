@@ -771,7 +771,7 @@ def build_bwrap_argv(
     if not spec.allow_network:
         argv.append("--unshare-net")
 
-    seen_ro: set[Path] = set()
+    seen_ro: set[tuple[Path, Path]] = set()
     for path in spec.read_paths:
         if path in (Path("/proc"), Path("/dev")):
             continue
@@ -786,10 +786,18 @@ def build_bwrap_argv(
         if resolved is None:
             continue
         _assert_safe_resolved_read(resolved, spec)
-        if resolved in seen_ro:
-            continue
-        seen_ro.add(resolved)
-        argv.extend(["--ro-bind", str(resolved), str(resolved)])
+        if (resolved, resolved) not in seen_ro:
+            seen_ro.add((resolved, resolved))
+            argv.extend(["--ro-bind", str(resolved), str(resolved)])
+        if (
+            path.is_absolute()
+            and ".." not in path.parts
+            and path != resolved
+            and (resolved, path) not in seen_ro
+        ):
+            _assert_safe_resolved_read(path, spec)
+            seen_ro.add((resolved, path))
+            argv.extend(["--ro-bind", str(resolved), str(path)])
     seen_rw: set[Path] = set()
     for path in spec.write_paths:
         resolved = _resolve_checked_path(path, check_symlink=True)
@@ -803,6 +811,25 @@ def build_bwrap_argv(
     argv.append("--")
     argv.extend(inner_cmd)
     return argv
+
+
+def _python_runtime_read_paths(real_home: Path) -> list[Path]:
+    """Collect Python venv/base prefixes and intermediate symlink-chain prefixes safely."""
+    candidates: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    cur = Path(sys.executable)
+    for _ in range(16):
+        try:
+            if not cur.is_symlink():
+                break
+            raw_target = os.readlink(cur)
+        except OSError:
+            break
+        nxt = Path(os.path.normpath(os.path.join(str(cur.parent), raw_target)))
+        prefix = nxt.parent.parent if nxt.parent.name == "bin" else nxt.parent
+        if prefix not in (Path("/"), Path("/home"), Path("/Users"), real_home):
+            candidates.append(prefix)
+        cur = nxt
+    return list(dict.fromkeys(candidates))
 
 
 def build_default_sandbox_spec(
@@ -887,8 +914,7 @@ def build_default_sandbox_spec(
         agy_cli_dir / "builtin",
         agy_cli_dir / "skills",
         agy_cli_dir / "installation_id",
-        Path(sys.prefix),
-        Path(sys.base_prefix),
+        *_python_runtime_read_paths(real_home),
         Path("/usr"),
         Path("/bin"),
         Path("/lib"),
