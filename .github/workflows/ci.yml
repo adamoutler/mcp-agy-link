@@ -16,7 +16,7 @@ permissions:
 jobs:
   lint-and-build:
     name: Lint, Typecheck & Wheel (Python 3.12)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'inferrence1' }}
     timeout-minutes: 5
 
     steps:
@@ -65,7 +65,7 @@ jobs:
 
   unit-tests:
     name: Unit Tests & Coverage (Python 3.12, 4x Parallel)
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'inferrence1' }}
     timeout-minutes: 8
 
     steps:
@@ -137,8 +137,8 @@ jobs:
       - name: Upload Forgejo CI log to Dash
         if: always() && github.server_url != 'https://github.com'
         env:
-          DASH_API_URL: ${{ secrets.DASH_API_URL }}
-          DASH_API_TOKEN: ${{ secrets.DASH_API_TOKEN }}
+          DASH_API_URL: ${{ secrets.DASH_API_URL || 'https://dash.hackedyour.info' }}
+          DASH_API_TOKEN: ${{ secrets.DASH_TOKEN || secrets.DASH_API_TOKEN }}
         run: |
           if [ -n "${DASH_API_URL:-}" ] && [ -n "${DASH_API_TOKEN:-}" ] && [ -f ci-unit-tests.log ]; then
             curl -fsS -X POST "${DASH_API_URL}/api/logs?provider=forgejo&owner=${GITHUB_REPOSITORY_OWNER}&repo=${GITHUB_EVENT_REPOSITORY_NAME:-mcp-agy-link}&workflow_id=ci.yml&run_id=${GITHUB_RUN_ID}&sha=${GITHUB_SHA}" \
