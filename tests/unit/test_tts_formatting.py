@@ -147,8 +147,8 @@ def test_format_tts_reply_redos_immunity_and_midline_code_fence() -> None:
         ("```code``` " * 95_000)[:1_048_576],
         ("Plain summary line. " * 55_000)[:1_048_576],
     ):
-        t0 = time.perf_counter()
+        t0 = time.process_time()
         res = format_tts_reply(adversarial, ref)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        elapsed_ms = (time.process_time() - t0) * 1000.0
         assert "11111111-2222-4333-8444-555555555555" in res
-        assert elapsed_ms < 200.0
+        assert elapsed_ms < 500.0

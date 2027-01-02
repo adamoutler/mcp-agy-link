@@ -78,6 +78,12 @@ jobs:
           python-version: "3.12"
           enable-cache: true
 
+      - name: Ensure bubblewrap is installed
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          fi
+
       - name: Install dependencies
         run: uv sync --frozen --dev
 
@@ -166,6 +172,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           enable-cache: true
+
+      - name: Ensure bubblewrap is installed
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          fi
 
       - name: Install dependencies
         run: uv sync --frozen --dev
