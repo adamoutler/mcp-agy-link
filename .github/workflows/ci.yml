@@ -16,7 +16,7 @@ permissions:
 jobs:
   lint-and-build:
     name: Lint, Typecheck & Wheel (Python 3.12)
-    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'inferrence1' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
@@ -65,7 +65,7 @@ jobs:
 
   unit-tests:
     name: Unit Tests & Coverage (Python 3.12, 4x Parallel)
-    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-latest' || 'inferrence1' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 8
 
     steps:
@@ -91,7 +91,8 @@ jobs:
         run: |
           set -euo pipefail
           unset MCP_AGY_DEFAULT_DIR MCP_AGY_TRUSTED_PROXIES MCP_AGY_PUBLISH_HOST MCP_AGY_ALLOW_UNATTENDED_YOLO MCP_AGY_PUBLIC_URL MCP_AGY_LOGO_URL MCP_AGY_PORT
-          python3 - <<'PY' 2>&1 | tee ci-unit-tests.log
+          run_shards() {
+            python3 - <<'PY' 2>&1 | tee ci-unit-tests.log
           import glob, os, subprocess, sys, time
 
           t0 = time.monotonic()
@@ -131,8 +132,19 @@ jobs:
           if bad:
               sys.exit(bad[0])
           PY
-          uv run coverage combine .coverage.shard.* 2>&1 | tee -a ci-unit-tests.log
-          uv run coverage report --fail-under=95 --show-missing 2>&1 | tee -a ci-unit-tests.log
+            uv run coverage combine .coverage.shard.* 2>&1 | tee -a ci-unit-tests.log
+            uv run coverage report --fail-under=95 --show-missing 2>&1 | tee -a ci-unit-tests.log
+          }
+          if [ "$(id -u)" -eq 0 ]; then
+            id -u ci >/dev/null 2>&1 || useradd -m -s /bin/bash ci
+            chown -R ci:ci "$PWD"
+            chmod a+x /root /root/.local /root/.local/share /root/.cache 2>/dev/null || true
+            chmod -R a+rX /root/.local/share/uv /root/.cache/uv /root/.local/bin 2>/dev/null || true
+            UV_BIN="$(command -v uv)"
+            su -s /bin/bash ci -c "export PATH=\"$(dirname "$UV_BIN"):\$PATH\"; cd \"$PWD\" && $(declare -f run_shards); run_shards"
+          else
+            run_shards
+          fi
 
       - name: Upload Forgejo CI log to Dash
         if: always() && github.server_url != 'https://github.com'
